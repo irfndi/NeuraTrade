@@ -102,10 +102,10 @@ class FakeRepo implements PaperTradingRepositoryService {
   getPortfolio = () => Effect.die(new Error("unused"));
   setPortfolio = () => Effect.die(new Error("unused"));
   listRecentTrades = () => Effect.die(new Error("unused"));
-  countTradesForDate: PaperTradingRepositoryService["countTradesForDate"] = () =>
-    Effect.succeed(this.tradesToday);
-  getTodayRealizedPnl: PaperTradingRepositoryService["getTodayRealizedPnl"] = () =>
-    Effect.succeed(money(this.realizedPnlToday));
+  countTradesForDate: PaperTradingRepositoryService["countTradesForDate"] =
+    () => Effect.succeed(this.tradesToday);
+  getTodayRealizedPnl: PaperTradingRepositoryService["getTodayRealizedPnl"] =
+    () => Effect.succeed(money(this.realizedPnlToday));
   getStartOfDayCapital = (
     _date: Date,
     currentCapital: ReturnType<typeof money>,
@@ -853,10 +853,14 @@ describe("flow-trade engine", () => {
       const { gateway, repo } = longFixture();
       if (failAt === "pnl") {
         repo.getTodayRealizedPnl = () =>
-          Effect.fail(new PaperTradingRepositoryError("db gone (test injection)"));
+          Effect.fail(
+            new PaperTradingRepositoryError("db gone (test injection)"),
+          );
       } else {
         repo.countTradesForDate = () =>
-          Effect.fail(new PaperTradingRepositoryError("db gone (test injection)"));
+          Effect.fail(
+            new PaperTradingRepositoryError("db gone (test injection)"),
+          );
       }
       const adapter = new FakeAdapter();
       let caughtError: PaperTradingRepositoryError | null = null;
