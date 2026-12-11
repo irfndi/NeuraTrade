@@ -50,6 +50,7 @@ import { Decimal, money, toNumber, type Money } from "../utils/money.js";
 import {
   PaperTradingRepository,
   PaperTradingRepositoryError,
+  type BreakerNotificationPending,
   type PaperTradingRepositoryService,
 } from "./repository.js";
 import {
@@ -2119,10 +2120,12 @@ function drainPendingLadderBreakerNotifications(
     if (Option.isNone(services.circuitBreaker)) return;
     const pending = yield* repo.listPendingBreakerNotifications();
     for (const notification of pending) {
+      // Original UTC day, not today (finding 5).
       yield* services.circuitBreaker.value.recordTradeResult(
         toNumber(notification.realizedPnl),
         toNumber(notification.startOfDayCapital),
         notification.id,
+        notification.date,
       );
       yield* repo.deleteBreakerNotification(notification.id);
     }
@@ -2143,19 +2146,29 @@ function recordLadderCloseWithRetry(
   breakerPnl: Decimal,
   notificationId: string,
   failReason: string,
-): Effect.Effect<boolean, KillSwitchError> {
+): Effect.Effect<
+  readonly BreakerNotificationPending[] | null,
+  KillSwitchError
+> {
   return Effect.gen(function* () {
     for (let attempt = 0; attempt < 3; attempt++) {
       const saved = yield* repo
         .recordLadderClose(state, trades, breakerPnl, notificationId)
         .pipe(Effect.result);
-      if (saved._tag === "Success") return true;
+      if (saved._tag === "Success") return saved.success;
+      console.warn(
+        `[ladder] recordLadderClose ${notificationId} attempt ${attempt + 1} failed: ${
+          saved.failure instanceof Error
+            ? saved.failure.message
+            : String(saved.failure)
+        }`,
+      );
       if (attempt < 2) yield* Effect.sleep(200 * (attempt + 1));
     }
     if (Option.isSome(killSwitch)) {
       yield* killSwitch.value.engage(failReason);
     }
-    return false;
+    return null;
   });
 }
 
@@ -2600,6 +2613,13 @@ export function runLadderPaperTradingIteration(
     const repo = yield* PaperTradingRepository;
     const gateway = yield* MarketDataGateway;
     yield* repo.ensureTables();
+    // Drain BEFORE any market-data early return (finding 10): a committed
+    // close whose breaker apply failed already advanced the persisted
+    // candle timestamp, so "no new candle" iterations used to skip the
+    // drain forever and the breaker never saw the loss. Entry gating is
+    // unchanged — entries still wait for a new candle below.
+    const services = yield* loadLadderOptionalServices();
+    yield* drainPendingLadderBreakerNotifications(repo, services);
     const loaded = yield* loadLadderState(repo, gateway, options);
     if (loaded.earlyResult) return loaded.earlyResult;
     const state = loaded.state;
@@ -2626,11 +2646,6 @@ export function runLadderPaperTradingIteration(
 
     const w = stateToWorking(state);
 
-    const services = yield* loadLadderOptionalServices();
-    // Replay any committed-but-unnotified closes BEFORE the guard reads
-    // isOpen, so a recovered loss blocks this iteration's entries
-    // (PR #490 findings 1 and 3).
-    yield* drainPendingLadderBreakerNotifications(repo, services);
     const guard = yield* guardLadderIteration(
       options,
       state,
@@ -2650,10 +2665,6 @@ export function runLadderPaperTradingIteration(
         : null;
     const openBefore = openRungCount(w);
     const snapshot = cloneWorking(w);
-    const startOfDayCapital = yield* repo.getStartOfDayCapital(
-      new Date(),
-      w.capital,
-    );
     let closedThisIteration = 0;
     const iterationFills: LadderFillEvent[] = [];
     const iterationCloses: LadderCloseEvent[] = [];
@@ -2703,7 +2714,7 @@ export function runLadderPaperTradingIteration(
       );
       const breakerPnl = w.capital.minus(snapshot.capital);
       const notificationId = `ladder:${trades.map((t) => t.id).join("|")}`;
-      const persisted = yield* recordLadderCloseWithRetry(
+      const committed = yield* recordLadderCloseWithRetry(
         repo,
         services.killSwitch,
         nextState,
@@ -2712,7 +2723,7 @@ export function runLadderPaperTradingIteration(
         notificationId,
         "ladder close persistence failed after a confirmed fill",
       );
-      if (!persisted) {
+      if (committed === null) {
         return ladderHoldResult(
           nextState,
           "KILL SWITCH ENGAGED: ladder close persistence failed after a confirmed fill",
@@ -2721,13 +2732,21 @@ export function runLadderPaperTradingIteration(
           options,
         );
       }
+      // Immediate delivery from the COMMITTED per-day notifications
+      // (findings 3+4): anchored baseline + original date, identical to
+      // what the next drain would replay. A failure here propagates; the
+      // pending rows survive and the pre-candle drain retries them next
+      // iteration (finding 10).
       if (Option.isSome(services.circuitBreaker)) {
-        yield* services.circuitBreaker.value.recordTradeResult(
-          toNumber(breakerPnl),
-          toNumber(startOfDayCapital),
-          notificationId,
-        );
-        yield* repo.deleteBreakerNotification(notificationId);
+        for (const notification of committed) {
+          yield* services.circuitBreaker.value.recordTradeResult(
+            toNumber(notification.realizedPnl),
+            toNumber(notification.startOfDayCapital),
+            notification.id,
+            notification.date,
+          );
+          yield* repo.deleteBreakerNotification(notification.id);
+        }
       }
     } else {
       const persisted = yield* saveLadderStateWithRetry(

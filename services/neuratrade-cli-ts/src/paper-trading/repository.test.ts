@@ -3,7 +3,10 @@ import { Database } from "bun:sqlite";
 import { Effect } from "effect";
 import { money } from "../utils/money.js";
 import { PaperTradingRepositorySQLite } from "./repository.js";
-import type { WatchlistEntry } from "./repository.js";
+import type {
+  PaperTradingRepositoryService,
+  WatchlistEntry,
+} from "./repository.js";
 import type {
   GridPaperState,
   GridPaperTrade,
@@ -240,6 +243,7 @@ describe("PaperTradingRepositorySQLite", () => {
         money("70500.98765432109876543210"),
         "take_profit",
         new Date("2026-08-01T00:01:00.000Z"),
+        money("1000"),
       ),
     );
     const trades = await Effect.runPromise(repository.listRecentTrades(1));
@@ -307,7 +311,9 @@ describe("PaperTradingRepositorySQLite", () => {
   it("includes closed grid trades in daily risk accounting", async () => {
     const db = new Database(":memory:");
     const repository = new PaperTradingRepositorySQLite(db);
-    const closedAt = new Date();
+    // One explicit UTC date for both assertions (finding 11): never rely on
+    // SQLite date('now') vs the JS clock agreeing across UTC midnight.
+    const closedAt = new Date("2026-08-02T01:00:00.000Z");
     const trade: GridPaperTrade = {
       id: "grid-risk-1",
       exchange: "bitget-futures",
@@ -331,7 +337,9 @@ describe("PaperTradingRepositorySQLite", () => {
       await Effect.runPromise(repository.countTradesForDate(closedAt)),
     ).toBe(1);
     expect(
-      (await Effect.runPromise(repository.getTodayRealizedPnl())).toString(),
+      (
+        await Effect.runPromise(repository.getTodayRealizedPnl(closedAt))
+      ).toString(),
     ).toBe("2");
     db.close();
   });
@@ -811,6 +819,148 @@ describe("PaperTradingRepositorySQLite", () => {
     db.close();
   });
 
+  // PR #490 re-review finding 4: a catch-up batch spanning UTC midnight
+  // anchors EACH day from its first close's capitalBefore and writes one
+  // breaker notification per day — day 2's baseline is 990 (pre-close),
+  // not 980 (post-close), which the old trades[0]-only anchor returned.
+  it("recordLadderClose anchors every UTC day in a midnight-spanning batch", async () => {
+    const db = new Database(":memory:");
+    const repository = new PaperTradingRepositorySQLite(db);
+    await Effect.runPromise(repository.ensureTables());
+    const options: LadderPaperTradingOptions = {
+      exchange: "bybit-futures",
+      symbol: "ENA/USDT:USDT",
+      timeframe: "15m",
+      rungs: 2,
+      gridStepPct: 1,
+      gridMaxGrids: 5,
+      gridPauseAfterLossBars: 0,
+      feePct: 0.05,
+      slippageBps: 0,
+      initialCapital: 1000,
+      trendFilterPeriod: 0,
+      leverage: 1,
+    };
+    const day1 = new Date("2026-08-20T23:45:00.000Z");
+    const day2 = new Date("2026-08-21T00:15:00.000Z");
+    const base = freshLadderState(options);
+    await Effect.runPromise(repository.saveLadderState(base));
+    const mkTrade = (
+      id: string,
+      closedAt: Date,
+      capitalBefore: string,
+      capitalAfter: string,
+    ): LadderPaperTrade => ({
+      id,
+      exchange: "bybit-futures",
+      symbol: "ENA/USDT:USDT",
+      timeframe: "15m",
+      side: "long",
+      rungIndex: 1,
+      entryPrice: money("100"),
+      exitPrice: money("95"),
+      capitalBefore: money(capitalBefore),
+      capitalAfter: money(capitalAfter),
+      pnl: money(capitalAfter).minus(money(capitalBefore)),
+      pnlPct: money("-1"),
+      exitReason: "stop",
+      openedAt: new Date(closedAt.getTime() - 900_000),
+      closedAt,
+    });
+    const committed = await Effect.runPromise(
+      repository.recordLadderClose(
+        {
+          ...base,
+          capital: money("980"),
+          lastTimestamp: day2,
+          updatedAt: day2,
+        },
+        [
+          mkTrade("ladder-midnight-1", day1, "1000", "990"),
+          mkTrade("ladder-midnight-2", day2, "990", "980"),
+        ],
+        money("-20"),
+        "ladder:ladder-midnight-1|ladder-midnight-2",
+      ),
+    );
+    expect(committed).toHaveLength(2);
+    expect(committed.map((n) => n.date)).toEqual(["2026-08-20", "2026-08-21"]);
+    expect(committed.map((n) => n.startOfDayCapital.toString())).toEqual([
+      "1000",
+      "990",
+    ]);
+    expect(committed.map((n) => n.realizedPnl.toString())).toEqual([
+      "-10",
+      "-10",
+    ]);
+    expect(
+      (
+        await Effect.runPromise(
+          repository.getStartOfDayCapital(day2, money("980")),
+        )
+      ).toString(),
+    ).toBe("990");
+    expect(
+      await Effect.runPromise(repository.listPendingBreakerNotifications()),
+    ).toHaveLength(2);
+    db.close();
+  });
+
+  // PR #490 re-review finding 12: close/scale-out without pre-trade capital
+  // must fail closed instead of succeeding with no day anchor when no
+  // portfolio row exists (the old portfolio-capital fallback returned null
+  // and the transaction committed anchorless).
+  it("closePosition and scaleOutPosition fail closed without preTradeCapital", async () => {
+    const db = new Database(":memory:");
+    const repository = new PaperTradingRepositorySQLite(db);
+    await Effect.runPromise(repository.ensureTables());
+    const position: PaperPosition = {
+      id: "pos-no-anchor",
+      exchange: "bitget-futures",
+      symbol: "BTC/USDT:USDT",
+      timeframe: "15m",
+      side: "long",
+      entryPrice: money("70000"),
+      size: money("0.01"),
+      stopLoss: money("69000"),
+      takeProfit: money("71000"),
+      openedAt: new Date("2026-08-01T00:00:00.000Z"),
+      signalId: "s1",
+      scaledOut: false,
+      scaleOutPrice: money(0),
+    };
+    await Effect.runPromise(repository.saveOpenPosition(position));
+    const closedAt = new Date("2026-08-02T01:00:00.000Z");
+    const closeWithoutCapital = repository.closePosition as (
+      p: PaperPosition,
+      exit: ReturnType<typeof money>,
+      reason: "take_profit",
+      at: Date,
+    ) => ReturnType<PaperTradingRepositoryService["closePosition"]>;
+    const closeResult = await Effect.runPromise(
+      closeWithoutCapital
+        .call(repository, position, money("70500"), "take_profit", closedAt)
+        .pipe(Effect.result),
+    );
+    expect(closeResult._tag).toBe("Failure");
+    const scaleWithoutCapital = repository.scaleOutPosition as (
+      p: PaperPosition,
+      exit: ReturnType<typeof money>,
+      pct: number,
+      at: Date,
+    ) => ReturnType<PaperTradingRepositoryService["scaleOutPosition"]>;
+    const scaleResult = await Effect.runPromise(
+      scaleWithoutCapital
+        .call(repository, position, money("70500"), 40, closedAt)
+        .pipe(Effect.result),
+    );
+    expect(scaleResult._tag).toBe("Failure");
+    expect(
+      await Effect.runPromise(repository.listRecentTrades(10)),
+    ).toHaveLength(0);
+    db.close();
+  });
+
   // PR #490 finding 5: recordFlowClose persists a flat state carrying
   // capitalAfter; two consecutive losses book 1000→990 then 990→980, not
   // 1000→990 twice (the old delete reset the account to opts.capital).
@@ -882,7 +1032,8 @@ describe("PaperTradingRepositorySQLite", () => {
     const db = new Database(":memory:");
     const repository = new PaperTradingRepositorySQLite(db);
     await Effect.runPromise(repository.ensureTables());
-    const closedAt = new Date();
+    // One explicit UTC date for both assertions (finding 11).
+    const closedAt = new Date("2026-08-02T01:00:00.000Z");
     await Effect.runPromise(
       repository.recordFlowClose!(
         {
@@ -910,8 +1061,125 @@ describe("PaperTradingRepositorySQLite", () => {
       await Effect.runPromise(repository.countTradesForDate(closedAt)),
     ).toBe(1);
     expect(
-      (await Effect.runPromise(repository.getTodayRealizedPnl())).toString(),
+      (
+        await Effect.runPromise(repository.getTodayRealizedPnl(closedAt))
+      ).toString(),
     ).toBe("-3");
+    db.close();
+  });
+
+  // PR #490 re-review findings 6+14: the flow high-water mark persists
+  // across closes (1000→1250→1100 keeps peak 1250, a 12% drawdown — not
+  // peak=current capital), and sub-cent PnL survives via the TEXT decimal
+  // column instead of rounding to 0 in the REAL column.
+  it("recordFlowClose persists the peak high-water mark and exact decimal PnL", async () => {
+    const db = new Database(":memory:");
+    const repository = new PaperTradingRepositorySQLite(db);
+    await Effect.runPromise(repository.ensureTables());
+    const closedAt = new Date("2026-08-02T01:00:00.000Z");
+    const mkClose = (
+      id: string,
+      before: number,
+      after: number,
+      extra: Partial<import("./types.js").FlowTradeRecord> = {},
+    ) =>
+      repository.recordFlowClose!(
+        {
+          id,
+          exchange: "bybit-futures",
+          symbol: "BTCUSDT",
+          timeframe: "5m",
+          side: "LONG",
+          entryPrice: 100,
+          exitPrice: 100,
+          qty: 1,
+          capitalBefore: before,
+          capitalAfter: after,
+          pnl: after - before,
+          pnlPct: 0,
+          exitReason: "time",
+          openedAt: new Date(closedAt.getTime() - 600_000),
+          closedAt,
+          ...extra,
+        },
+        "bybit-futures",
+        "BTCUSDT",
+      );
+    await Effect.runPromise(mkClose("flow-peak-1", 1000, 1250));
+    const afterGain = await Effect.runPromise(
+      repository.getFlowTradeState("bybit-futures", "BTCUSDT"),
+    );
+    expect(afterGain?.peakCapital).toBe(1250);
+    await Effect.runPromise(mkClose("flow-peak-2", 1250, 1100));
+    const afterLoss = await Effect.runPromise(
+      repository.getFlowTradeState("bybit-futures", "BTCUSDT"),
+    );
+    expect(afterLoss?.capital).toBe(1100);
+    expect(afterLoss?.peakCapital).toBe(1250);
+    expect(afterLoss?.peakCapitalDecimal).toBe("1250");
+    // Sub-cent: numeric pnl rounds to 0, the Decimal TEXT keeps the loss.
+    await Effect.runPromise(
+      mkClose("flow-peak-3", 1100, 1100, {
+        pnl: 0,
+        pnlDecimal: "-0.000000004",
+        capitalBeforeDecimal: "1100",
+        capitalAfterDecimal: "1099.999999996",
+      }),
+    );
+    expect(
+      (
+        await Effect.runPromise(repository.getTodayRealizedPnl(closedAt))
+      ).toString(),
+    ).toBe("99.999999996");
+    db.close();
+  });
+
+  // PR #490 re-review findings 2+8 (repository half): confirmed-close
+  // recovery payloads round-trip and delete by id.
+  it("confirmed-close recoveries round-trip by engine/exchange/symbol", async () => {
+    const db = new Database(":memory:");
+    const repository = new PaperTradingRepositorySQLite(db);
+    await Effect.runPromise(repository.ensureTables());
+    await Effect.runPromise(
+      repository.saveConfirmedCloseRecovery!({
+        id: "flow-close:flow-trade-1",
+        engine: "flow",
+        exchange: "bybit-futures",
+        symbol: "BTCUSDT",
+        payload: '{"trade":{"id":"flow-trade-1"}}',
+        createdAt: "2026-08-02T01:00:00.000Z",
+      }),
+    );
+    const listed = await Effect.runPromise(
+      repository.listConfirmedCloseRecoveries!(
+        "flow",
+        "bybit-futures",
+        "BTCUSDT",
+      ),
+    );
+    expect(listed).toHaveLength(1);
+    expect(listed[0]?.payload).toContain("flow-trade-1");
+    expect(
+      await Effect.runPromise(
+        repository.listConfirmedCloseRecoveries!(
+          "grid",
+          "bybit-futures",
+          "BTCUSDT",
+        ),
+      ),
+    ).toHaveLength(0);
+    await Effect.runPromise(
+      repository.deleteConfirmedCloseRecovery!("flow-close:flow-trade-1"),
+    );
+    expect(
+      await Effect.runPromise(
+        repository.listConfirmedCloseRecoveries!(
+          "flow",
+          "bybit-futures",
+          "BTCUSDT",
+        ),
+      ),
+    ).toHaveLength(0);
     db.close();
   });
 
@@ -1480,6 +1748,7 @@ describe("PaperTradingRepositorySQLite", () => {
         money("70500.98765432109876543210"),
         40,
         new Date("2026-08-01T00:01:00.000Z"),
+        money("1000"),
       ),
     );
 

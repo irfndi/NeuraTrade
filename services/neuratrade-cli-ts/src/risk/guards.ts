@@ -1,4 +1,5 @@
 import { Context, Effect, Layer } from "effect";
+import { Decimal, type Money } from "../utils/money.js";
 
 /**
  * Error raised when a pre-trade risk guard blocks an order.
@@ -49,6 +50,19 @@ export interface RiskContext {
   readonly windowFeesPaid?: number;
   readonly startOfDayCapital: number;
   readonly dailyRealizedPnl: number;
+  /**
+   * Exact Decimal forms of the monetary inputs above. When supplied (the
+   * flow/grid engines pass Decimal ledger values), the percent limits are
+   * compared in Decimal BEFORE any division, so the inclusive daily-loss
+   * boundary is exact: -2.26 against 113 trips 2% (float division yields
+   * 1.9999999999999998 and silently passed). Number-only contexts fall back
+   * to `new Decimal(String(value))`, which is still exact for the decimal
+   * values JS prints. (PR #490 re-review finding 13.)
+   */
+  readonly capitalDecimal?: Money;
+  readonly peakCapitalDecimal?: Money;
+  readonly startOfDayCapitalDecimal?: Money;
+  readonly dailyRealizedPnlDecimal?: Money;
   readonly tradesTodayCount: number;
   readonly positionValue: number;
   /** Gross order notional; unlike positionValue, this is not margin-adjusted. */
@@ -104,6 +118,12 @@ export function defaultRiskLimits(isLive: boolean): RiskLimits {
   };
 }
 
+/** Exact Decimal for a guard input: the supplied Decimal, else the number's
+ *  shortest decimal string (never its binary float expansion). */
+function decimalOf(value: number, decimal?: Money): Decimal {
+  return decimal ?? new Decimal(String(value));
+}
+
 /**
  * Build a risk guard from explicit limits.
  */
@@ -120,27 +140,49 @@ function basicRiskViolations(
       `capital ${context.capital.toFixed(2)} is below minimum ${limits.minCapital}`,
     );
   }
-  const drawdownPct =
-    context.peakCapital > 0
-      ? ((context.peakCapital - context.capital) / context.peakCapital) * 100
-      : 0;
-  if (drawdownPct > limits.maxDrawdownPct) {
-    violations.push(
-      `drawdown ${drawdownPct.toFixed(2)}% exceeds max ${limits.maxDrawdownPct}%`,
-    );
+  // Percent limits are compared in Decimal BEFORE division (cross-multiplied):
+  // float (-2.26/113)*100 = 1.9999999999999998 misses the inclusive 2% trip.
+  const peakDec = decimalOf(context.peakCapital, context.peakCapitalDecimal);
+  const capitalDec = decimalOf(context.capital, context.capitalDecimal);
+  if (peakDec.greaterThan(0)) {
+    const drawdownAmount = peakDec.minus(capitalDec);
+    if (
+      drawdownAmount
+        .times(100)
+        .greaterThan(new Decimal(String(limits.maxDrawdownPct)).times(peakDec))
+    ) {
+      const drawdownPct = drawdownAmount.div(peakDec).times(100);
+      violations.push(
+        `drawdown ${drawdownPct.toFixed(2)}% exceeds max ${limits.maxDrawdownPct}%`,
+      );
+    }
   }
-  if (context.startOfDayCapital <= 0) {
+  const startOfDayDec = decimalOf(
+    context.startOfDayCapital,
+    context.startOfDayCapitalDecimal,
+  );
+  if (startOfDayDec.lessThanOrEqualTo(0)) {
     violations.push(
       `start-of-day capital ${context.startOfDayCapital.toFixed(2)} is not positive`,
     );
   } else {
-    const dailyLossPct =
-      (-context.dailyRealizedPnl / context.startOfDayCapital) * 100;
-    // `>=`, matching the circuit breaker's latch boundary: a day already at
-    // exactly the limit is a halted day, not a licence for one more entry
-    // (PR #490 finding 1 — the old `>` let exactly-2% losses slip the guard
-    // while the breaker, correctly, tripped).
-    if (dailyLossPct >= limits.maxDailyLossPct) {
+    const dailyDec = decimalOf(
+      context.dailyRealizedPnl,
+      context.dailyRealizedPnlDecimal,
+    );
+    // `>=` cross-multiplied in Decimal, matching the circuit breaker's latch
+    // boundary: a day already at exactly the limit is a halted day, not a
+    // licence for one more entry (PR #490 finding 1; exact arithmetic per
+    // re-review finding 13 — 2.25 stays eligible, 2.26/2.27 trip vs 113).
+    if (
+      dailyDec
+        .negated()
+        .times(100)
+        .greaterThanOrEqualTo(
+          new Decimal(String(limits.maxDailyLossPct)).times(startOfDayDec),
+        )
+    ) {
+      const dailyLossPct = dailyDec.negated().div(startOfDayDec).times(100);
       violations.push(
         `daily loss ${dailyLossPct.toFixed(2)}% reaches or exceeds max ${limits.maxDailyLossPct}%`,
       );

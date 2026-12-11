@@ -154,12 +154,57 @@ class FakeRepo implements PaperTradingRepositoryService {
     readonly symbol: string;
     readonly closedAt: Date;
     readonly pnl: number;
+    readonly qty?: number;
+    readonly pnlDecimal?: string;
+    readonly capitalAfterDecimal?: string;
+    readonly exitOrderId?: string;
   }>;
+  /** Number of recordFlowClose calls to fail first (finding 8 tests). */
+  recordFlowCloseFailsRemaining = 0;
+  /** Confirmed-close recovery payloads (finding 8). */
+  recoveries: Array<{
+    id: string;
+    engine: string;
+    exchange: string;
+    symbol: string;
+    payload: string;
+    createdAt: string;
+  }> = [];
+  saveConfirmedCloseRecovery = (recovery: (typeof this.recoveries)[number]) =>
+    Effect.sync(() => {
+      this.recoveries.push(recovery);
+    });
+  listConfirmedCloseRecoveries = (
+    engine: string,
+    exchange: string,
+    symbol: string,
+  ) =>
+    Effect.succeed(
+      this.recoveries.filter(
+        (r) =>
+          r.engine === engine && r.exchange === exchange && r.symbol === symbol,
+      ),
+    );
+  deleteConfirmedCloseRecovery = (id: string) =>
+    Effect.sync(() => {
+      this.recoveries = this.recoveries.filter((r) => r.id !== id);
+    });
   // Mirror the real repository: the close persists a FLAT state carrying
   // capitalAfter (PR #490 finding 5), so getFlowTradeState after a close
   // returns capitalAfter rather than null.
-  recordFlowClose = (trade: (typeof this.flowTrades)[number]) =>
-    Effect.sync(() => {
+  recordFlowClose = (
+    trade: (typeof this.flowTrades)[number],
+    _exchange?: string,
+    _symbol?: string,
+    peakDec?: ReturnType<typeof money>,
+  ) => {
+    if (this.recordFlowCloseFailsRemaining > 0) {
+      this.recordFlowCloseFailsRemaining--;
+      return Effect.fail(
+        new PaperTradingRepositoryError("db gone (test injection)"),
+      );
+    }
+    return Effect.sync(() => {
       this.flowTrades.push(trade);
       this.state = {
         exchange: trade.exchange,
@@ -173,6 +218,12 @@ class FakeRepo implements PaperTradingRepositoryService {
         exitAt: null,
         orderId: null,
         capital: trade.capitalAfter,
+        capitalDecimal: trade.capitalAfterDecimal,
+        peakCapital:
+          peakDec === undefined
+            ? trade.capitalAfter
+            : Number(peakDec.toString()),
+        peakCapitalDecimal: peakDec?.toString(),
         atr: null,
         stage: null,
         entryOfiSign: null,
@@ -181,6 +232,7 @@ class FakeRepo implements PaperTradingRepositoryService {
         updatedAt: trade.closedAt.getTime(),
       };
     });
+  };
   recordLadderTrades = () => Effect.die(new Error("unused"));
   recordLadderClose = () => Effect.die(new Error("unused"));
   listPendingBreakerNotifications = () => Effect.succeed([]);
@@ -226,6 +278,8 @@ class FakeAdapter implements FuturesExchangeAdapterService {
   closePrice = 100;
   closeFee = money(0);
   closeReturnsNull = false;
+  /** When set, the venue fills only this qty of the close (partial fill). */
+  closeFillQty: number | null = null;
   closePosition = (request: ClosePositionRequest) => {
     const self = this;
     return Effect.sync(() => {
@@ -233,14 +287,20 @@ class FakeAdapter implements FuturesExchangeAdapterService {
       if (self.closeReturnsNull) return null;
       const pos = self.positions.get(request.symbol);
       if (!pos) return null;
-      self.positions.delete(request.symbol);
+      const filled = self.closeFillQty ?? Number(request.size.toString());
+      const remaining = pos.quantity - filled;
+      if (remaining > 1e-12) {
+        self.positions.set(request.symbol, { ...pos, quantity: remaining });
+      } else {
+        self.positions.delete(request.symbol);
+      }
       return {
         orderId: `close-${self.closed.length}`,
         symbol: request.symbol,
         side: request.side,
         productType: request.productType,
         marginMode: request.marginMode,
-        filledQty: money(Number(request.size)),
+        filledQty: money(filled),
         filledPrice: money(self.closePrice),
         fee: self.closeFee,
         timestamp: new Date(),
@@ -276,14 +336,17 @@ class FakeAdapter implements FuturesExchangeAdapterService {
 
 class FakeRiskGuard implements RiskGuardService {
   blocked = false;
-  check = (ctx: RiskContext) =>
-    this.blocked
+  contexts: RiskContext[] = [];
+  check = (ctx: RiskContext) => {
+    this.contexts.push(ctx);
+    return this.blocked
       ? Effect.fail(
           new RiskError(`risk blocked: capital ${ctx.capital} below minimum`, [
             "capital below minimum",
           ]),
         )
       : Effect.void;
+  };
 }
 
 class FakeKillSwitch implements KillSwitchService {
@@ -454,6 +517,29 @@ function run(
       opts,
     ),
   );
+}
+
+/** Push the gateway 60 bars past the entry series so the time exit fires. */
+function advancePastEntry(gateway: FakeGateway, repo: FakeRepo): void {
+  const lastTs =
+    gateway.candles[gateway.candles.length - 1]!.timestamp.getTime();
+  const base = gateway.candles[gateway.candles.length - 1]!.close;
+  const later: CandleLike[] = [];
+  let price = base;
+  for (let i = 0; i < 60; i++) {
+    const close = price * 1.0005;
+    later.push({
+      open: price,
+      high: price * 1.001,
+      low: price * 0.999,
+      close,
+      volume: 1000,
+      timestamp: new Date(lastTs + (i + 1) * 300_000),
+    });
+    price = close;
+  }
+  gateway.load(later);
+  repo.oi = [];
 }
 
 const SPEC: ContractSizeSpec = {
@@ -990,5 +1076,236 @@ describe("flow-trade engine", () => {
     expect(result.state.side).toBeNull();
     expect(freshFlowTradeState(baseOptions(), 0).side).toBeNull();
     expect(result.state.capital).toBe(1000);
+  });
+
+  // PR #490 re-review finding 6: the drawdown guard must see the persisted
+  // high-water mark. Seed capital 1100 with a remembered peak of 1250 (the
+  // account went 1000→1250→1100); the entry guard must receive peak 1250,
+  // and the opened state must preserve it (not reseed from config 1000).
+  it("passes the persisted capital peak to the drawdown guard", async () => {
+    const { gateway, repo } = longFixture();
+    repo.state = {
+      ...freshFlowTradeState(baseOptions(), Date.now()),
+      side: null,
+      capital: 1100,
+      peakCapital: 1250,
+      peakCapitalDecimal: "1250",
+    };
+    const adapter = new FakeAdapter();
+    const guard = new FakeRiskGuard();
+    const result = await run(
+      repo,
+      gateway,
+      adapter,
+      guard,
+      new FakeKillSwitch(),
+      new FakeCircuitBreaker(),
+      baseOptions(),
+    );
+    expect(result.action).toBe("opened");
+    expect(guard.contexts[0]?.peakCapital).toBe(1250);
+    expect(guard.contexts[0]?.peakCapitalDecimal?.toString()).toBe("1250");
+    expect(result.state.peakCapital).toBe(1250);
+  });
+
+  // Finding 7: a partial venue fill (0.4 of 1) is a CONFIRMED fill — persist
+  // it, track only the remainder, retry the residual next iteration, and
+  // finalize once cumulative fills cover the position. Pre-fix, the partial
+  // was discarded, the full qty re-requested, and the capped retry rejected
+  // again until the mismatch kill switch dropped both fills.
+  it("books a partial close fill and finalizes on the remainder", async () => {
+    const { gateway, repo } = longFixture();
+    const adapter = new FakeAdapter();
+    const killSwitch = new FakeKillSwitch();
+    const opened = await run(
+      repo,
+      gateway,
+      adapter,
+      new FakeRiskGuard(),
+      killSwitch,
+      new FakeCircuitBreaker(),
+      baseOptions({ holdMinutes: 0 }),
+    );
+    expect(opened.action).toBe("opened");
+    const entryPrice = opened.state.entryPrice!;
+    const qty = opened.state.qty!;
+    adapter.closePrice = entryPrice + 10;
+    adapter.closeFillQty = qty * 0.4;
+    advancePastEntry(gateway, repo);
+
+    const partial = await run(
+      repo,
+      gateway,
+      adapter,
+      new FakeRiskGuard(),
+      killSwitch,
+      new FakeCircuitBreaker(),
+      baseOptions({ holdMinutes: 0 }),
+    );
+    expect(partial.action).toBe("hold");
+    expect(partial.note).toContain("partial close confirmed");
+    expect(repo.flowTrades).toHaveLength(0); // not finalized yet
+    expect(repo.state?.qty).toBeCloseTo(qty * 0.6, 6);
+    expect(repo.state?.partialFilledQty).toBeCloseTo(qty * 0.4, 6);
+    expect(adapter.positions.get("TESTUSDT")?.quantity).toBeCloseTo(
+      qty * 0.6,
+      6,
+    );
+
+    // Venue now fills the remainder; the close finalizes with cumulative PnL.
+    adapter.closeFillQty = null;
+    const final = await run(
+      repo,
+      gateway,
+      adapter,
+      new FakeRiskGuard(),
+      killSwitch,
+      new FakeCircuitBreaker(),
+      baseOptions({ holdMinutes: 0 }),
+    );
+    expect(final.action).toBe("closed");
+    expect(repo.flowTrades).toHaveLength(1);
+    const booked = repo.flowTrades[0]!;
+    expect(booked.qty).toBeCloseTo(qty, 6);
+    expect(booked.pnl).toBeCloseTo(10 * qty, 6);
+    // The second close requested ONLY the remainder.
+    expect(adapter.closed[1]?.size).toBeCloseTo(qty * 0.6, 6);
+  });
+
+  // Finding 8 (retry leg): recordFlowClose failing twice must be retried
+  // locally with the same trade — no second venue close order.
+  it("retries the local commit of a confirmed flow close without re-ordering", async () => {
+    const { gateway, repo } = longFixture();
+    const adapter = new FakeAdapter();
+    const killSwitch = new FakeKillSwitch();
+    const opened = await run(
+      repo,
+      gateway,
+      adapter,
+      new FakeRiskGuard(),
+      killSwitch,
+      new FakeCircuitBreaker(),
+      baseOptions({ holdMinutes: 0 }),
+    );
+    expect(opened.action).toBe("opened");
+    adapter.closePrice = opened.state.entryPrice! + 5;
+    repo.recordFlowCloseFailsRemaining = 2;
+    advancePastEntry(gateway, repo);
+
+    const result = await run(
+      repo,
+      gateway,
+      adapter,
+      new FakeRiskGuard(),
+      killSwitch,
+      new FakeCircuitBreaker(),
+      baseOptions({ holdMinutes: 0 }),
+    );
+    expect(result.action).toBe("closed");
+    expect(repo.flowTrades).toHaveLength(1);
+    expect(adapter.closed).toHaveLength(1);
+    expect(killSwitch.engaged).toBe(false);
+  });
+
+  // Finding 8 (recovery leg): if every commit attempt fails, the confirmed
+  // close is persisted as a recovery payload and the kill switch engages
+  // with the order identity — then a later iteration books it from the
+  // recovery WITHOUT a new venue order (instead of mismatch-killing).
+  it("recovers a confirmed flow close from its persisted payload after restart", async () => {
+    const { gateway, repo } = longFixture();
+    const adapter = new FakeAdapter();
+    const killSwitch = new FakeKillSwitch();
+    const opened = await run(
+      repo,
+      gateway,
+      adapter,
+      new FakeRiskGuard(),
+      killSwitch,
+      new FakeCircuitBreaker(),
+      baseOptions({ holdMinutes: 0 }),
+    );
+    expect(opened.action).toBe("opened");
+    adapter.closePrice = opened.state.entryPrice! + 5;
+    repo.recordFlowCloseFailsRemaining = 99;
+    advancePastEntry(gateway, repo);
+
+    const failed = await run(
+      repo,
+      gateway,
+      adapter,
+      new FakeRiskGuard(),
+      killSwitch,
+      new FakeCircuitBreaker(),
+      baseOptions({ holdMinutes: 0 }),
+    );
+    expect(failed.action).toBe("hold");
+    expect(failed.note).toContain("KILL SWITCH ENGAGED");
+    expect(killSwitch.engaged).toBe(true);
+    expect(repo.recoveries).toHaveLength(1);
+    expect(repo.flowTrades).toHaveLength(0);
+    const closesBefore = adapter.closed.length;
+
+    // DB healthy again; a fresh kill switch (operator cleared the latch
+    // after inspecting) — the next iteration books the recovery locally.
+    repo.recordFlowCloseFailsRemaining = 0;
+    const recovered = await run(
+      repo,
+      gateway,
+      adapter,
+      new FakeRiskGuard(),
+      new FakeKillSwitch(),
+      new FakeCircuitBreaker(),
+      baseOptions({ holdMinutes: 0 }),
+    );
+    expect(["hold", "opened"]).toContain(recovered.action); // flat again
+    expect(repo.flowTrades).toHaveLength(1);
+    expect(repo.recoveries).toHaveLength(0);
+    expect(adapter.closed).toHaveLength(closesBefore); // no venue re-order
+    expect(repo.state?.side).toBeNull();
+  });
+
+  // Finding 14: ledger amounts travel as exact Decimal strings. Force a
+  // sub-cent PnL by using a venue price epsilon above entry: the numeric
+  // pnl mirror rounds at 8dp, but pnlDecimal must keep full precision and
+  // capitalAfterDecimal must feed the next state.
+  it("persists flow ledger amounts as exact decimal strings", async () => {
+    const { gateway, repo } = longFixture();
+    const adapter = new FakeAdapter();
+    const killSwitch = new FakeKillSwitch();
+    const opened = await run(
+      repo,
+      gateway,
+      adapter,
+      new FakeRiskGuard(),
+      killSwitch,
+      new FakeCircuitBreaker(),
+      baseOptions({ holdMinutes: 0 }),
+    );
+    expect(opened.action).toBe("opened");
+    const entryPrice = opened.state.entryPrice!;
+    const qty = opened.state.qty!;
+    adapter.closePrice = entryPrice + 0.000000001;
+    advancePastEntry(gateway, repo);
+
+    const result = await run(
+      repo,
+      gateway,
+      adapter,
+      new FakeRiskGuard(),
+      killSwitch,
+      new FakeCircuitBreaker(),
+      baseOptions({ holdMinutes: 0 }),
+    );
+    expect(result.action).toBe("closed");
+    const booked = repo.flowTrades[0]!;
+    expect(booked.pnlDecimal).toBeDefined();
+    expect(Number(booked.pnlDecimal)).toBeCloseTo(qty * 1e-9, 12);
+    expect(booked.pnlDecimal).not.toBe("0");
+    expect(booked.capitalAfterDecimal).toBeDefined();
+    expect(Number(booked.capitalAfterDecimal)).toBeCloseTo(
+      1000 + qty * 1e-9,
+      9,
+    );
+    expect(booked.exitOrderId).toBeTruthy();
   });
 });

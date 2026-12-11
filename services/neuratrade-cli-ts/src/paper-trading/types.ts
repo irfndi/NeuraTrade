@@ -350,4 +350,20 @@ export interface FlowTradeRecord {
   readonly exitReason: "stop" | "emergency" | "time";
   readonly openedAt: Date;
   readonly closedAt: Date;
+  /**
+   * Exact Decimal strings for the monetary fields (PR #490 re-review
+   * finding 14): the REAL columns above are display/compat mirrors; every
+   * risk read prefers these TEXT columns so sub-cent PnL (e.g. -0.000000004)
+   * is not rounded to zero before the ledger sees it. Absent on legacy
+   * records — the repository falls back to the number's string form.
+   */
+  readonly entryPriceDecimal?: string;
+  readonly exitPriceDecimal?: string;
+  readonly qtyDecimal?: string;
+  readonly capitalBeforeDecimal?: string;
+  readonly capitalAfterDecimal?: string;
+  readonly pnlDecimal?: string;
+  readonly pnlPctDecimal?: string;
+  /** Confirmed venue close order identity (recovery/reconciliation). */
+  readonly exitOrderId?: string;
 }

@@ -21,7 +21,7 @@
  */
 
 import { Effect } from "effect";
-import { money, toNumber } from "../utils/money.js";
+import { Decimal, money, toNumber } from "../utils/money.js";
 import type { ExchangeError } from "../exchange/adapter.js";
 import type {
   FuturesExchangeAdapterService,
@@ -94,6 +94,25 @@ export interface FlowTradeState {
   readonly exitAt: number | null;
   readonly orderId: string | null;
   readonly capital: number;
+  /**
+   * Account capital high-water mark (finding 6): persisted with every
+   * close (recordFlowClose) and every state save, reloaded for the next
+   * entry's drawdown guard. Seeded from configured capital ONLY for a
+   * genuinely new account (freshFlowTradeState). Undefined on legacy rows.
+   */
+  readonly peakCapital?: number;
+  /** Exact Decimal form of peakCapital when the engine holds one. */
+  readonly peakCapitalDecimal?: string;
+  /** Exact Decimal form of capital when known (finding 14). */
+  readonly capitalDecimal?: string;
+  /**
+   * Cumulative CONFIRMED partial-close fill already taken from this
+   * position (finding 7): qty closed so far + its exact Decimal PnL
+   * (price move × filled qty − fees). The remaining tracked qty stays in
+   * `qty`; the close finalizes once partial + remainder are booked.
+   */
+  readonly partialFilledQty?: number;
+  readonly partialPnlDecimal?: string;
   /** ATR15 at entry (stop/trail distance anchor). */
   readonly atr: number | null;
   readonly stage: FlowTradeStage | null;
@@ -170,6 +189,7 @@ export function freshFlowTradeState(
     exitAt: null,
     orderId: null,
     capital: opts.capital,
+    peakCapital: opts.capital,
     atr: null,
     stage: null,
     entryOfiSign: null,
@@ -377,12 +397,27 @@ function openFlowTrade(
     const dailyRealizedPnl = yield* repo.getTodayRealizedPnl();
     const tradesTodayCount = yield* repo.countTradesForDate(new Date(now));
 
+    // True persisted high-water mark (finding 6): 1000→1250→1100 must read
+    // as a 12% drawdown. Seeded from configured capital only for a genuinely
+    // new account (no persisted state row / no peak); a legacy row without
+    // a peak falls back to its own capital, never to the config constant.
+    const peakDec = Decimal.max(
+      state.peakCapitalDecimal !== undefined
+        ? money(state.peakCapitalDecimal)
+        : money(state.peakCapital ?? accountCapital),
+      money(accountCapital),
+    );
+
     yield* riskGuard.check({
       isLive: opts.isLive,
       capital: accountCapital,
-      peakCapital: Math.max(accountCapital, opts.capital),
+      peakCapital: toNumber(peakDec),
+      capitalDecimal: money(accountCapital),
+      peakCapitalDecimal: peakDec,
       startOfDayCapital: toNumber(startOfDayCapital),
       dailyRealizedPnl: toNumber(dailyRealizedPnl),
+      startOfDayCapitalDecimal: startOfDayCapital,
+      dailyRealizedPnlDecimal: dailyRealizedPnl,
       tradesTodayCount,
       positionValue: accountCapital * (opts.maxPositionSizePct / 100),
       symbol: opts.symbol,
@@ -454,6 +489,11 @@ function openFlowTrade(
       exitAt: now + opts.holdMinutes * 60_000,
       orderId: fill.orderId,
       capital: accountCapital,
+      // freshFlowTradeState above reseeds peak from config; restore the
+      // persisted high-water mark so opening a position cannot erase it.
+      peakCapital: toNumber(peakDec),
+      peakCapitalDecimal: peakDec.toString(),
+      capitalDecimal: money(accountCapital).toString(),
       atr,
       stage: "initial",
       entryOfiSign:
@@ -596,6 +636,126 @@ function resolveFlowExit(
   return null;
 }
 
+/**
+ * Retry the LOCAL flow-close commit (never a second venue order) with the
+ * same trade id. Every failed attempt logs — silent retries are forbidden.
+ */
+function recordFlowCloseWithRetries(
+  repo: PaperTradingRepositoryService,
+  trade: FlowTradeRecord,
+  exchange: string,
+  symbol: string,
+  peakDec: Decimal,
+): Effect.Effect<boolean, never> {
+  return Effect.gen(function* () {
+    for (let attempt = 0; attempt < 3; attempt++) {
+      const saved = yield* repo
+        .recordFlowClose(trade, exchange, symbol, peakDec)
+        .pipe(Effect.result);
+      if (saved._tag === "Success") return true;
+      console.warn(
+        `[flow] recordFlowClose ${trade.id} attempt ${attempt + 1} failed: ${
+          saved.failure instanceof Error
+            ? saved.failure.message
+            : String(saved.failure)
+        }`,
+      );
+      if (attempt < 2) yield* Effect.sleep(200 * (attempt + 1));
+    }
+    return false;
+  });
+}
+
+interface FlowRecoveryPayload {
+  readonly trade: FlowTradeRecord;
+  readonly peakCapitalDecimal?: string;
+}
+
+function parseFlowRecoveryPayload(payload: string): FlowRecoveryPayload | null {
+  try {
+    const raw = JSON.parse(payload) as {
+      trade: FlowTradeRecord & { openedAt: string; closedAt: string };
+      peakCapitalDecimal?: string;
+    };
+    return {
+      trade: {
+        ...raw.trade,
+        openedAt: new Date(raw.trade.openedAt),
+        closedAt: new Date(raw.trade.closedAt),
+      },
+      peakCapitalDecimal: raw.peakCapitalDecimal,
+    };
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Replay persisted confirmed-close recoveries BEFORE any gate/mismatch
+ * logic (finding 8): booking the fill locally is recovery, not new risk,
+ * and must not be pre-empted by the position-mismatch kill switch. A
+ * recovery that still cannot book stays persisted and fails the iteration
+ * closed with its identity in the note.
+ */
+function recoverFlowConfirmedCloses(
+  repo: PaperTradingRepositoryService,
+  opts: FlowTradeOptions,
+  state: FlowTradeState,
+  now: number,
+): Effect.Effect<FlowGateResult, FlowTradeError> {
+  return Effect.gen(function* () {
+    if (repo.listConfirmedCloseRecoveries === undefined) return { state };
+    const recoveries = yield* repo.listConfirmedCloseRecoveries(
+      "flow",
+      opts.exchange,
+      opts.symbol,
+    );
+    let nextState = state;
+    for (const recovery of recoveries) {
+      const parsed = parseFlowRecoveryPayload(recovery.payload);
+      if (parsed === null) {
+        console.warn(
+          `[flow] confirmed-close recovery ${recovery.id} payload is unparseable; failing closed until an operator clears it`,
+        );
+        return {
+          state: nextState,
+          earlyResult: flowHoldResult(
+            nextState,
+            `confirmed-close recovery ${recovery.id} is unparseable — manual reconciliation required`,
+          ),
+        };
+      }
+      const peakDec =
+        parsed.peakCapitalDecimal !== undefined
+          ? money(parsed.peakCapitalDecimal)
+          : money(parsed.trade.capitalAfter);
+      const booked = yield* recordFlowCloseWithRetries(
+        repo,
+        parsed.trade,
+        opts.exchange,
+        opts.symbol,
+        peakDec,
+      );
+      if (!booked) {
+        return {
+          state: nextState,
+          earlyResult: flowHoldResult(
+            nextState,
+            `confirmed close ${parsed.trade.id} (order ${parsed.trade.exitOrderId ?? "unknown"}) still cannot be booked; recovery ${recovery.id} retained`,
+          ),
+        };
+      }
+      if (repo.deleteConfirmedCloseRecovery !== undefined) {
+        yield* repo.deleteConfirmedCloseRecovery(recovery.id);
+      }
+      nextState =
+        (yield* repo.getFlowTradeState(opts.exchange, opts.symbol)) ??
+        nextState;
+    }
+    return { state: { ...nextState, updatedAt: now } };
+  });
+}
+
 function closeFlowPosition(
   input: FlowPositionInput,
   side: FlowTradeSide,
@@ -637,32 +797,73 @@ function closeFlowPosition(
     if (!close.filledQty.greaterThan(0)) {
       return yield* unconfirmed("venue filled qty 0");
     }
-    if (close.filledQty.lessThan(money(qty))) {
-      return yield* unconfirmed(
-        `partial close fill ${close.filledQty.toString()} of ${qty}`,
-      );
-    }
     if (!close.filledPrice.greaterThan(0)) {
       return yield* unconfirmed(
         `venue fill price ${close.filledPrice.toString()} is not positive`,
       );
     }
-    const exitPrice = toNumber(close.filledPrice);
+    const exitPriceDec = close.filledPrice;
+    const exitPrice = toNumber(exitPriceDec);
     const entryPrice = input.state.entryPrice ?? exitPrice;
-    const grossPnl = (
+    const entryPriceDec = money(entryPrice);
+    const priceDiff =
       side === "LONG"
-        ? money(exitPrice).minus(entryPrice)
-        : money(entryPrice).minus(exitPrice)
-    ).times(qty);
-    const pnlDec = grossPnl.minus(close.fee);
-    const pnl = toNumber(pnlDec);
-    const capitalBefore = input.state.capital;
-    const capitalAfter = toNumber(money(capitalBefore).plus(pnlDec));
+        ? exitPriceDec.minus(entryPriceDec)
+        : entryPriceDec.minus(exitPriceDec);
+    // Partial fills are CONFIRMED fills (finding 7): persist the filled
+    // quantity + its exact PnL and keep tracking only the remainder, so the
+    // next iteration retries the residual instead of re-requesting the full
+    // tracked qty the venue already closed part of. (The old code saved the
+    // original qty and discarded the fill; the venue then capped retries at
+    // the remainder, which Flow rejected again, until a flat venue tripped
+    // the mismatch kill switch with neither fill booked.)
+    const requestedDec = money(qty);
+    const filledDec = Decimal.min(close.filledQty, requestedDec);
+    const fillPnlDec = priceDiff.times(filledDec).minus(close.fee);
+    const priorPartialQtyDec = money(input.state.partialFilledQty ?? 0);
+    const priorPartialPnlDec =
+      input.state.partialPnlDecimal !== undefined
+        ? money(input.state.partialPnlDecimal)
+        : money(0);
+    if (close.filledQty.lessThan(requestedDec)) {
+      const cumulativeDec = priorPartialQtyDec.plus(filledDec);
+      const remainderDec = requestedDec.minus(filledDec);
+      const held = {
+        ...input.state,
+        qty: toNumber(remainderDec),
+        partialFilledQty: toNumber(cumulativeDec),
+        partialPnlDecimal: priorPartialPnlDec.plus(fillPnlDec).toString(),
+        lastPrice: exitPrice,
+        updatedAt: now,
+      };
+      yield* repo.saveFlowTradeState(held);
+      return flowHoldResult(
+        held,
+        `partial close confirmed for ${side} (${reason}): filled ${filledDec.toString()} of ${qty.toString()} @ ${exitPriceDec.toString()} (order ${close.orderId}); remainder ${remainderDec.toString()} still tracked`,
+      );
+    }
+    // Full close of the remainder: finalize ONCE with cumulative partial
+    // PnL + this fill's PnL over the original quantity. All ledger amounts
+    // stay Decimal end-to-end (finding 14); numbers are only the REAL
+    // display mirrors on the record.
+    const pnlDec = priorPartialPnlDec.plus(fillPnlDec);
+    const totalQtyDec = priorPartialQtyDec.plus(requestedDec);
+    const capitalBeforeDec =
+      input.state.capitalDecimal !== undefined
+        ? money(input.state.capitalDecimal)
+        : money(input.state.capital);
+    const capitalAfterDec = capitalBeforeDec.plus(pnlDec);
+    const peakDec = Decimal.max(
+      input.state.peakCapitalDecimal !== undefined
+        ? money(input.state.peakCapitalDecimal)
+        : money(input.state.peakCapital ?? toNumber(capitalBeforeDec)),
+      capitalAfterDec,
+    );
     const note = `closed ${side} (${reason}) @ ${exitPrice.toFixed(4)} (venue fill, fee ${close.fee.toString()})`;
     // The exit is booked in the ledger, not just forgotten: flow PnL has to be
     // visible to the daily-loss limit and the trade count (state-machines.md
-    // RISK-03). The row and the flat state (with capitalAfter) commit in one
-    // transaction (PR #490 finding 5).
+    // RISK-03). The row and the flat state (with capitalAfter + peak) commit
+    // in one transaction (PR #490 finding 5).
     const trade: FlowTradeRecord = {
       id: `flow-trade-${now}-${Math.random().toString(36).slice(2, 8)}`,
       exchange: opts.exchange,
@@ -671,19 +872,86 @@ function closeFlowPosition(
       side,
       entryPrice,
       exitPrice,
-      qty,
-      capitalBefore,
-      capitalAfter,
-      pnl,
-      pnlPct: capitalBefore > 0 ? (pnl / capitalBefore) * 100 : 0,
+      qty: toNumber(totalQtyDec),
+      capitalBefore: toNumber(capitalBeforeDec),
+      capitalAfter: toNumber(capitalAfterDec),
+      pnl: toNumber(pnlDec),
+      pnlPct: capitalBeforeDec.greaterThan(0)
+        ? toNumber(pnlDec.div(capitalBeforeDec).times(100))
+        : 0,
       exitReason: reason,
       openedAt: new Date(input.state.entryTime ?? now),
       closedAt: new Date(now),
+      entryPriceDecimal: entryPriceDec.toString(),
+      exitPriceDecimal: exitPriceDec.toString(),
+      qtyDecimal: totalQtyDec.toString(),
+      capitalBeforeDecimal: capitalBeforeDec.toString(),
+      capitalAfterDecimal: capitalAfterDec.toString(),
+      pnlDecimal: pnlDec.toString(),
+      pnlPctDecimal: capitalBeforeDec.greaterThan(0)
+        ? pnlDec.div(capitalBeforeDec).times(100).toString()
+        : "0",
+      exitOrderId: close.orderId,
     };
-    yield* repo.recordFlowClose(trade, opts.exchange, opts.symbol);
+    // Finding 8: a venue-confirmed close whose ledger write fails must stay
+    // recoverable by order identity — retry the LOCAL commit (never a second
+    // venue order), then persist a recovery payload, then kill-switch.
+    const recorded = yield* recordFlowCloseWithRetries(
+      repo,
+      trade,
+      opts.exchange,
+      opts.symbol,
+      peakDec,
+    );
+    if (!recorded) {
+      const recoveryId = `flow-close:${trade.id}`;
+      const payload = JSON.stringify({
+        trade: {
+          ...trade,
+          openedAt: trade.openedAt.toISOString(),
+          closedAt: trade.closedAt.toISOString(),
+        },
+        peakCapitalDecimal: peakDec.toString(),
+      });
+      let recoverySaved = false;
+      if (repo.saveConfirmedCloseRecovery !== undefined) {
+        const saved = yield* repo
+          .saveConfirmedCloseRecovery({
+            id: recoveryId,
+            engine: "flow",
+            exchange: opts.exchange,
+            symbol: opts.symbol,
+            payload,
+            createdAt: new Date(now).toISOString(),
+          })
+          .pipe(Effect.result);
+        recoverySaved = saved._tag === "Success";
+        if (!recoverySaved) {
+          console.warn(
+            `[flow] confirmed close ${trade.id} (order ${close.orderId}) commit AND recovery save failed; manual reconciliation required`,
+          );
+        }
+      }
+      const killReason = `confirmed flow close ${trade.id} (venue order ${close.orderId}) could not be booked locally; recovery ${recoverySaved ? `saved as ${recoveryId}` : "NOT saved — manual reconciliation required"}`;
+      yield* input.killSwitch.engage(killReason);
+      const killedState = {
+        ...input.state,
+        killed: true,
+        lastPrice: exitPrice,
+        updatedAt: now,
+      };
+      yield* repo.saveFlowTradeState(killedState).pipe(Effect.ignore);
+      return flowHoldResult(
+        killedState,
+        `KILL SWITCH ENGAGED: ${killReason}; PnL not yet booked`,
+      );
+    }
     const state = {
       ...freshFlowTradeState(opts, now),
-      capital: capitalAfter,
+      capital: toNumber(capitalAfterDec),
+      capitalDecimal: capitalAfterDec.toString(),
+      peakCapital: toNumber(peakDec),
+      peakCapitalDecimal: peakDec.toString(),
       lastPrice: exitPrice,
       updatedAt: now,
     };
@@ -779,11 +1047,21 @@ export function iterateFlowTrade(
     const loadedState =
       (yield* repo.getFlowTradeState(opts.exchange, opts.symbol)) ??
       freshFlowTradeState(opts, now);
+    // Book any persisted confirmed-close recovery first (finding 8): it is a
+    // local ledger repair for an already-confirmed fill, not new risk, and
+    // the mismatch guard must not kill-switch over it again.
+    const recovered = yield* recoverFlowConfirmedCloses(
+      repo,
+      opts,
+      loadedState,
+      now,
+    );
+    if (recovered.earlyResult) return recovered.earlyResult;
     const gate = yield* guardFlowState(
       repo,
       killSwitch,
       circuitBreaker,
-      loadedState,
+      recovered.state,
       now,
     );
     if (gate.earlyResult) return gate.earlyResult;

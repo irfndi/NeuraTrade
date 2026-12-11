@@ -1,5 +1,6 @@
 import { Context, Effect, Layer } from "effect";
 import type { Database } from "bun:sqlite";
+import { Decimal } from "../utils/money.js";
 
 export class CircuitBreakerError {
   readonly _tag = "CircuitBreakerError" as const;
@@ -21,11 +22,18 @@ export interface CircuitBreakerService {
    * ledger (risk_circuit_breaker_applied) turns the replay into a no-op
    * instead of double-counting or losing the loss (PR #490 finding 1/3).
    * Calls without an id keep the legacy fire-and-forget behavior.
+   *
+   * `dateKey` (YYYY-MM-DD, UTC) applies the result to that ORIGINAL day
+   * instead of today. Pending notifications committed before midnight but
+   * drained after must not move the new day's PnL: yesterday's loss halting
+   * today (or yesterday's profit offsetting today's losses) was the
+   * replay-day bug (PR #490 re-review finding 5). Omitted = today.
    */
   readonly recordTradeResult: (
     realizedPnl: number,
     startOfDayCapital: number,
     notificationId?: string,
+    dateKey?: string,
   ) => Effect.Effect<void, CircuitBreakerError, never>;
   readonly isOpen: () => Effect.Effect<boolean, CircuitBreakerError, never>;
   readonly getReason: () => Effect.Effect<string, CircuitBreakerError, never>;
@@ -169,7 +177,7 @@ ON CONFLICT(date) DO UPDATE SET
   updated_at = excluded.updated_at
 `;
 
-  private openBreaker(reason: string): void {
+  private openBreaker(reason: string, dateKey: string = todayKey()): void {
     // Preserves the accumulated daily_pnl while forcing the breaker open.
     this.db
       .query(
@@ -182,8 +190,8 @@ ON CONFLICT(date) DO UPDATE SET
              ELSE excluded.reason END,
            updated_at = excluded.updated_at`,
       )
-      .run(todayKey(), reason);
-    this.observedRowDate = todayKey();
+      .run(dateKey, reason);
+    if (dateKey === todayKey()) this.observedRowDate = dateKey;
   }
 
   private readRow(): DailyBreakerRow | null {
@@ -214,9 +222,16 @@ ON CONFLICT(date) DO UPDATE SET
     realizedPnl: number,
     startOfDayCapital: number,
     notificationId?: string,
+    dateKey?: string,
   ): Effect.Effect<void, CircuitBreakerError, never> {
     return Effect.try({
       try: () => {
+        const targetDate = dateKey ?? todayKey();
+        if (!/^\d{4}-\d{2}-\d{2}$/.test(targetDate)) {
+          throw new Error(
+            `invalid breaker date key ${JSON.stringify(targetDate)}; expected YYYY-MM-DD`,
+          );
+        }
         const apply = () => {
           // Idempotent replay guard: claim the notification id first, inside
           // the same transaction as the accumulation, so a replay after a
@@ -231,7 +246,7 @@ ON CONFLICT(date) DO UPDATE SET
                  (trade_id, date, pnl_pct, applied_at)
                  VALUES (?, ?, ?, datetime('now'))`,
               )
-              .run(notificationId, todayKey(), pnlPct);
+              .run(notificationId, targetDate, pnlPct);
             return result.changes > 0;
           };
           if (startOfDayCapital <= 0) {
@@ -241,17 +256,24 @@ ON CONFLICT(date) DO UPDATE SET
             if (!claim(0)) return;
             this.openBreaker(
               `Start-of-day capital ${startOfDayCapital} is not positive; trading halted`,
+              targetDate,
             );
             return;
           }
-          const pnlPct = (realizedPnl / startOfDayCapital) * 100;
+          // Decimal division: float (2.26/113)*100 is 1.9999999999999998 and
+          // would miss a 2% trip at the exact boundary (mirrors guards.ts).
+          const pnlPct = new Decimal(String(realizedPnl))
+            .div(new Decimal(String(startOfDayCapital)))
+            .times(100)
+            .toNumber();
           if (!claim(pnlPct)) return;
           this.db
             .query(this.accumulateSQL)
-            .run(todayKey(), pnlPct, this.maxDailyLossPct);
-          // The UPSERT guarantees today's row exists; remember that so a later
-          // disappearance is detected as vanished state by the read paths.
-          this.observedRowDate = todayKey();
+            .run(targetDate, pnlPct, this.maxDailyLossPct);
+          // The UPSERT guarantees the target day's row exists; remember
+          // TODAY's row only, so a later disappearance is detected as
+          // vanished state by the read paths (which only read today).
+          if (targetDate === todayKey()) this.observedRowDate = targetDate;
         };
         if (notificationId === undefined) {
           apply();

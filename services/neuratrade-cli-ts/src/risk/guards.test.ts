@@ -5,6 +5,7 @@ import {
   makeRiskGuard,
   type RiskContext,
 } from "./guards.js";
+import { money } from "../utils/money.js";
 
 function baseContext(overrides: Partial<RiskContext> = {}): RiskContext {
   return {
@@ -71,6 +72,41 @@ describe("makeRiskGuard", () => {
             startOfDayCapital: 10_000,
           }),
         )
+        .pipe(Effect.flip),
+    );
+    expect(error.violations.some((v) => v.includes("daily loss"))).toBe(true);
+  });
+
+  // PR #490 re-review finding 13: the inclusive 2% boundary in exact
+  // Decimal. Float (-2.26/113)*100 = 1.9999999999999998 passed the guard;
+  // 2.25 stays eligible, 2.26 and 2.27 against 113 must block.
+  it("enforces the inclusive daily-loss boundary in decimal arithmetic", async () => {
+    const guard = makeRiskGuard(defaultRiskLimits(true));
+    const at113 = (pnl: number) =>
+      baseContext({
+        isLive: true,
+        capital: 113,
+        peakCapital: 113,
+        startOfDayCapital: 113,
+        dailyRealizedPnl: pnl,
+        positionValue: 10,
+        productType: "USDT-FUTURES",
+      });
+    await Effect.runPromise(guard.check(at113(-2.25)));
+    for (const pnl of [-2.26, -2.27]) {
+      const error = await Effect.runPromise(
+        guard.check(at113(pnl)).pipe(Effect.flip),
+      );
+      expect(error.violations.some((v) => v.includes("daily loss"))).toBe(true);
+    }
+    // Same boundary via the Decimal ledger fields the flow engine passes.
+    const error = await Effect.runPromise(
+      guard
+        .check({
+          ...at113(-2.26),
+          dailyRealizedPnlDecimal: money("-2.26"),
+          startOfDayCapitalDecimal: money("113"),
+        })
         .pipe(Effect.flip),
     );
     expect(error.violations.some((v) => v.includes("daily loss"))).toBe(true);

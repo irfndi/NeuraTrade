@@ -76,6 +76,15 @@ class InMemoryPaperRepository implements PaperTradingRepositoryService {
   private gridTrades: GridPaperTrade[] = [];
   /** Mirrors breaker_notifications_pending in the real repository. */
   pendingBreakerNotifications: BreakerNotificationPending[] = [];
+  /** Mirrors confirmed_close_recovery (finding 2 recovery tests). */
+  confirmedCloseRecoveries: Array<{
+    id: string;
+    engine: string;
+    exchange: string;
+    symbol: string;
+    payload: string;
+    createdAt: string;
+  }> = [];
   /** Number of saveGridState calls to fail first (negative = always fail). */
   private savesFailRemaining: number;
 
@@ -178,14 +187,42 @@ class InMemoryPaperRepository implements PaperTradingRepositoryService {
     return Effect.sync(() => {
       this.gridTrades.push(trade);
       this.gridState = state;
-      this.pendingBreakerNotifications.push({
+      const pending: BreakerNotificationPending = {
         id: trade.id,
         realizedPnl: trade.capitalAfter.minus(trade.capitalBefore),
         startOfDayCapital: trade.capitalBefore,
         date: trade.closedAt.toISOString().slice(0, 10),
-      });
+      };
+      this.pendingBreakerNotifications.push(pending);
+      return pending;
     });
   }
+
+  saveConfirmedCloseRecovery = (
+    recovery: (typeof this.confirmedCloseRecoveries)[number],
+  ) =>
+    Effect.sync(() => {
+      this.confirmedCloseRecoveries.push(recovery);
+    });
+
+  listConfirmedCloseRecoveries = (
+    engine: string,
+    exchange: string,
+    symbol: string,
+  ) =>
+    Effect.succeed(
+      this.confirmedCloseRecoveries.filter(
+        (r) =>
+          r.engine === engine && r.exchange === exchange && r.symbol === symbol,
+      ),
+    );
+
+  deleteConfirmedCloseRecovery = (id: string) =>
+    Effect.sync(() => {
+      this.confirmedCloseRecoveries = this.confirmedCloseRecoveries.filter(
+        (r) => r.id !== id,
+      );
+    });
 
   recordFlowClose() {
     return Effect.void;
@@ -206,12 +243,14 @@ class InMemoryPaperRepository implements PaperTradingRepositoryService {
     notificationId: string,
   ) {
     return Effect.sync(() => {
-      this.pendingBreakerNotifications.push({
+      const pending: BreakerNotificationPending = {
         id: notificationId,
         realizedPnl: breakerPnl,
         startOfDayCapital: trades[0]?.capitalBefore ?? money(0),
         date: (trades[0]?.closedAt ?? new Date()).toISOString().slice(0, 10),
-      });
+      };
+      this.pendingBreakerNotifications.push(pending);
+      return [pending];
     });
   }
 
@@ -1821,6 +1860,11 @@ describe("grid paper engine", () => {
         repo.listRecentGridTrades("binance", "ETH/USDT", "15m", 100),
       ),
     ).toHaveLength(0);
+    // Finding 2: the confirmed exit is retained as a recovery payload (with
+    // its venue order identity) instead of vanishing with the rollback.
+    expect(repo.confirmedCloseRecoveries).toHaveLength(1);
+    expect(repo.confirmedCloseRecoveries[0]?.id).toContain("grid-close:");
+    expect(repo.confirmedCloseRecoveries[0]?.payload).toContain("exitOrderId");
   });
 
   // PR #490 finding 1: the breaker write used to run AFTER the exit commit
@@ -1850,18 +1894,15 @@ describe("grid paper engine", () => {
       runWithRepo(opts, repo, candles, undefined, makeRiskGuard(), breaker);
 
     // Phase 1 (breaker down): the first closing iteration commits the exit
-    // and its pending notification, then fails at the breaker apply. The
-    // failure must surface — and the pending row must survive.
-    let sawFailure = false;
-    for (let i = 0; i < 10 && !sawFailure; i++) {
-      try {
-        await run();
-      } catch (error) {
-        if (error instanceof CircuitBreakerError) sawFailure = true;
-        else throw error;
-      }
+    // and its pending notification; the immediate breaker delivery fails
+    // but must NOT abort the iteration (finding 1 — entries blocked, exits
+    // still booked), and the pending row must survive for the next drain.
+    let sawClose = false;
+    for (let i = 0; i < 10 && !sawClose; i++) {
+      const result = await run();
+      if (result.action === "closed") sawClose = true;
     }
-    expect(sawFailure).toBe(true);
+    expect(sawClose).toBe(true);
     expect(repo.pendingBreakerNotifications).toHaveLength(1);
     const pendingId = repo.pendingBreakerNotifications[0]!.id;
     const pendingPnl = toNumber(
@@ -1882,6 +1923,179 @@ describe("grid paper engine", () => {
     // Phase 3: further iterations never re-apply the same notification.
     await run();
     expect(records.filter((r) => r.id === pendingId)).toHaveLength(1);
+  });
+
+  // PR #490 re-review finding 1: a failed breaker drain blocks ENTRIES, not
+  // stops. With a pending notification that cannot drain and an OPEN
+  // position, the iteration must still evaluate the exit and book it —
+  // pre-fix it threw CircuitBreakerError before ever loading the position.
+  it("evaluates exits for an open position when the breaker drain fails", async () => {
+    const repo = new InMemoryPaperRepository();
+    const candles = makeCandles(20, 1000, "oscillate");
+    const opts = makeOptions({ gridPauseAfterLossBars: 0 });
+    // Open a position with a healthy breaker first.
+    await runWithRepo(opts, repo, candles);
+    const opened = await Effect.runPromise(
+      repo.getGridState("binance", "ETH/USDT", "15m"),
+    );
+    expect(opened?.side).not.toBeNull();
+    // Seed an undrainable pending notification (as if symbol A's commit
+    // landed but its breaker write keeps failing).
+    repo.pendingBreakerNotifications.push({
+      id: "stuck-notification",
+      realizedPnl: money(-5),
+      startOfDayCapital: money(20),
+      date: new Date().toISOString().slice(0, 10),
+    });
+    const failingBreaker: CircuitBreakerService = {
+      isOpen: () => Effect.succeed(false),
+      getReason: () => Effect.succeed(""),
+      currentDailyLossPct: () => Effect.succeed(0),
+      recordTradeResult: () =>
+        Effect.fail(new CircuitBreakerError("disk full (test injection)")),
+      reset: () => Effect.void,
+    };
+    let closed = false;
+    for (let i = 0; i < 10 && !closed; i++) {
+      const result = await runWithRepo(
+        opts,
+        repo,
+        candles,
+        undefined,
+        makeRiskGuard(),
+        failingBreaker,
+      );
+      if (result.action === "closed") closed = true;
+    }
+    expect(closed).toBe(true);
+    // The stuck notification was retained, not dropped or applied.
+    expect(repo.pendingBreakerNotifications.map((n) => n.id)).toContain(
+      "stuck-notification",
+    );
+  });
+
+  it("blocks new entries while the breaker drain fails (flat)", async () => {
+    const repo = new InMemoryPaperRepository();
+    repo.pendingBreakerNotifications.push({
+      id: "stuck-flat",
+      realizedPnl: money(-5),
+      startOfDayCapital: money(20),
+      date: new Date().toISOString().slice(0, 10),
+    });
+    const failingBreaker: CircuitBreakerService = {
+      isOpen: () => Effect.succeed(false),
+      getReason: () => Effect.succeed(""),
+      currentDailyLossPct: () => Effect.succeed(0),
+      recordTradeResult: () =>
+        Effect.fail(new CircuitBreakerError("disk full (test injection)")),
+      reset: () => Effect.void,
+    };
+    const result = await runWithRepo(
+      makeOptions(),
+      repo,
+      makeCandles(20, 1000, "oscillate"),
+      undefined,
+      makeRiskGuard(),
+      failingBreaker,
+    );
+    expect(result.action).toBe("hold");
+    expect(result.note).toContain("new entries blocked");
+    const state = await Effect.runPromise(
+      repo.getGridState("binance", "ETH/USDT", "15m"),
+    );
+    expect(state?.side ?? null).toBeNull();
+  });
+
+  // Finding 2: a venue-confirmed close whose first commit attempts fail is
+  // booked by retrying the SAME trade — exactly one venue close order.
+  it("retries the local commit of a confirmed grid exit without a second venue order", async () => {
+    const repo = new InMemoryPaperRepository();
+    const { adapter, closes } = makeTrackingFuturesAdapter();
+    const candles = makeCandles(20, 1000, "oscillate");
+    const opts = makeOptions({ isLive: true, gridPauseAfterLossBars: 0 });
+    let failuresLeft = 2;
+    const flaky = Object.create(repo) as PaperTradingRepositoryService;
+    Object.assign(flaky, {
+      recordGridExit: (trade: GridPaperTrade, state: GridPaperState) =>
+        failuresLeft-- > 0
+          ? Effect.fail(
+              new PaperTradingRepositoryError("disk full (test injection)"),
+            )
+          : repo.recordGridExit(trade, state),
+    });
+    let closed = false;
+    for (let i = 0; i < 10 && !closed; i++) {
+      try {
+        const result = await runWithRepo(opts, flaky, candles, adapter);
+        if (result.action === "closed") closed = true;
+      } catch {
+        // Pre-fix the failed commit threw and the next iteration re-closed
+        // at the venue; the retry must make the first close stick.
+      }
+    }
+    expect(closed).toBe(true);
+    expect(closes).toHaveLength(1);
+    expect(
+      await Effect.runPromise(
+        repo.listRecentGridTrades("binance", "ETH/USDT", "15m", 100),
+      ),
+    ).toHaveLength(1);
+  });
+
+  // Finding 3: immediate breaker delivery uses the COMMITTED baseline from
+  // recordGridExit's transaction, not the stale pre-close fallback read
+  // (750 here) another grid had already superseded with 1000.
+  it("delivers the committed baseline on immediate breaker delivery", async () => {
+    const repo = new InMemoryPaperRepository();
+    const candles = makeCandles(20, 1000, "oscillate");
+    const opts = makeOptions({
+      gridPauseAfterLossBars: 0,
+      initialCapital: 1000,
+    });
+    const stale = Object.create(repo) as PaperTradingRepositoryService;
+    Object.assign(stale, {
+      getStartOfDayCapital: (
+        _date: Date,
+        _currentCapital: ReturnType<typeof money>,
+      ) => Effect.succeed(money(750)),
+    });
+    const delivered: Array<{
+      pnl: number;
+      baseline: number;
+      id?: string;
+      date?: string;
+    }> = [];
+    const breaker: CircuitBreakerService = {
+      isOpen: () => Effect.succeed(false),
+      getReason: () => Effect.succeed(""),
+      currentDailyLossPct: () => Effect.succeed(0),
+      recordTradeResult: (pnl, baseline, id, date) =>
+        Effect.sync(() => {
+          delivered.push({ pnl, baseline, id, date });
+        }),
+      reset: () => Effect.void,
+    };
+    let closedTrade: GridPaperTrade | undefined;
+    for (let i = 0; i < 10 && closedTrade === undefined; i++) {
+      await runWithRepo(
+        opts,
+        stale,
+        candles,
+        undefined,
+        makeRiskGuard(),
+        breaker,
+      );
+      const trades = await Effect.runPromise(
+        repo.listRecentGridTrades("binance", "ETH/USDT", "15m", 100),
+      );
+      closedTrade = trades[0];
+    }
+    expect(closedTrade).toBeDefined();
+    const record = delivered.find((d) => d.id === closedTrade!.id);
+    expect(record).toBeDefined();
+    expect(record!.baseline).toBe(toNumber(closedTrade!.capitalBefore));
+    expect(record!.baseline).not.toBe(750);
+    expect(record!.date).toBe(closedTrade!.closedAt.toISOString().slice(0, 10));
   });
 
   it("does not clear a live position when the close fill is on the wrong side", async () => {

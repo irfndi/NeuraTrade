@@ -186,7 +186,7 @@ class InMemRepo implements PaperTradingRepositoryService {
   }
 
   recordLadderClose() {
-    return Effect.void;
+    return Effect.succeed([]);
   }
 
   listPendingBreakerNotifications() {
@@ -212,6 +212,12 @@ class InMemRepo implements PaperTradingRepositoryService {
     return Effect.sync(() => {
       this.trades.push(trade);
       this.state = state;
+      return {
+        id: trade.id,
+        realizedPnl: trade.capitalAfter.minus(trade.capitalBefore),
+        startOfDayCapital: trade.capitalBefore,
+        date: trade.closedAt.toISOString().slice(0, 10),
+      };
     });
   }
 

@@ -38,6 +38,7 @@ import {
 import {
   PaperTradingRepository,
   PaperTradingRepositoryError,
+  type BreakerNotificationPending,
   type PaperTradingRepositoryService,
 } from "./repository.js";
 import type {
@@ -441,6 +442,12 @@ interface GridBarInput {
   readonly services: GridIterationServices;
   readonly market: GridMarketData;
   readonly note?: string;
+  /**
+   * The pending-breaker drain failed this iteration (finding 1): block NEW
+   * entries only. Open positions still reconcile and evaluate exits/stops;
+   * the failed notifications stay pending for the next iteration's drain.
+   */
+  readonly breakerDrainFailed?: boolean;
 }
 
 interface GridStateOperationResult {
@@ -1843,9 +1850,14 @@ function finalizeGridBar(
  * Replay committed exits whose breaker notification never landed (crash or
  * write failure after recordGridExit's transaction). Runs before any new
  * bar is processed, so a replayed loss trips the halt BEFORE another entry
- * can be taken; a drain failure fails the iteration closed rather than
- * trading on a breaker whose daily state is known-stale (PR #490 finding 1).
- * Idempotent: the breaker claims each notification id at most once.
+ * can be taken. Idempotent: the breaker claims each notification id at
+ * most once, against its ORIGINAL UTC day (finding 5).
+ *
+ * A drain failure no longer aborts the iteration (finding 1): the caller
+ * captures it and blocks new entries while still evaluating exits for open
+ * positions — previously symbol B's iteration died before its stop eval
+ * because symbol A's notification could not be delivered, and the CLI then
+ * stopped the whole loop with positions unmanaged.
  */
 function drainPendingBreakerNotifications(
   repo: PaperTradingRepositoryService,
@@ -1862,9 +1874,349 @@ function drainPendingBreakerNotifications(
         toNumber(notification.realizedPnl),
         toNumber(notification.startOfDayCapital),
         notification.id,
+        notification.date,
       );
       yield* repo.deleteBreakerNotification(notification.id);
     }
+  });
+}
+
+// ---------------------------------------------------------------------------
+// Confirmed-exit recovery (finding 2): a venue-confirmed close whose local
+// commit failed must be retryable/bookable without a second venue order.
+// ---------------------------------------------------------------------------
+
+interface GridTradeJson {
+  readonly id: string;
+  readonly exchange: string;
+  readonly symbol: string;
+  readonly timeframe: string;
+  readonly side: GridPaperTrade["side"];
+  readonly entryPrice: string;
+  readonly exitPrice: string;
+  readonly capitalBefore: string;
+  readonly capitalAfter: string;
+  readonly pnlPct: string;
+  readonly exitReason: GridPaperTrade["exitReason"];
+  readonly openedAt: string;
+  readonly closedAt: string;
+  readonly fillSource?: string;
+  readonly entryOrderId?: string;
+  readonly entryClientOid?: string;
+  readonly exitOrderId?: string;
+  readonly exitClientOid?: string;
+  readonly entryFilledQty?: string;
+  readonly exitFilledQty?: string;
+  readonly entryFee?: string;
+  readonly exitFee?: string;
+  readonly realizedPnlPct?: string;
+  readonly strategyConfigFingerprint?: string;
+  readonly cohortId?: string;
+  readonly candidateLockAt?: string;
+  readonly datasetCutoffAt?: string;
+  readonly entryOpenedAt?: string;
+  readonly executionEnvironment?: string;
+}
+
+interface GridStateJson {
+  readonly exchange: string;
+  readonly symbol: string;
+  readonly timeframe: string;
+  readonly initialCapital?: number;
+  readonly capital: string;
+  readonly peakCapital: string;
+  readonly paused: number;
+  readonly side: GridPaperState["side"];
+  readonly entryPrice: string;
+  readonly entryOrderId?: string;
+  readonly entryClientOid?: string;
+  readonly entryFilledQty?: string;
+  readonly entryFee?: string;
+  readonly entryFillSource?: string;
+  readonly strategyConfigFingerprint?: string;
+  readonly cohortId?: string;
+  readonly candidateLockAt?: string;
+  readonly datasetCutoffAt?: string;
+  readonly entryOpenedAt?: string;
+  readonly executionEnvironment?: string;
+  readonly gridStepPct: number;
+  readonly gridMaxGrids: number;
+  readonly gridPauseAfterLossBars: number;
+  readonly feePct: number;
+  readonly slippageBps: number;
+  readonly trendFilterPeriod: number;
+  readonly maxPositionPct: number;
+  readonly maxDrawdownPct: number;
+  readonly maxDailyLossPct?: number;
+  readonly leverage: number;
+  readonly killed: boolean;
+  readonly lastTimestamp: string | null;
+  readonly updatedAt: string;
+}
+
+function serializeGridTrade(trade: GridPaperTrade): GridTradeJson {
+  const dec = (v: Decimal | undefined): string | undefined => v?.toString();
+  const date = (v: Date | undefined): string | undefined => v?.toISOString();
+  return {
+    id: trade.id,
+    exchange: trade.exchange,
+    symbol: trade.symbol,
+    timeframe: trade.timeframe,
+    side: trade.side,
+    entryPrice: trade.entryPrice.toString(),
+    exitPrice: trade.exitPrice.toString(),
+    capitalBefore: trade.capitalBefore.toString(),
+    capitalAfter: trade.capitalAfter.toString(),
+    pnlPct: trade.pnlPct.toString(),
+    exitReason: trade.exitReason,
+    openedAt: trade.openedAt.toISOString(),
+    closedAt: trade.closedAt.toISOString(),
+    fillSource: trade.fillSource,
+    entryOrderId: trade.entryOrderId,
+    entryClientOid: trade.entryClientOid,
+    exitOrderId: trade.exitOrderId,
+    exitClientOid: trade.exitClientOid,
+    entryFilledQty: dec(trade.entryFilledQty),
+    exitFilledQty: dec(trade.exitFilledQty),
+    entryFee: dec(trade.entryFee),
+    exitFee: dec(trade.exitFee),
+    realizedPnlPct: dec(trade.realizedPnlPct),
+    strategyConfigFingerprint: trade.strategyConfigFingerprint,
+    cohortId: trade.cohortId,
+    candidateLockAt: date(trade.candidateLockAt),
+    datasetCutoffAt: date(trade.datasetCutoffAt),
+    entryOpenedAt: date(trade.entryOpenedAt),
+    executionEnvironment: trade.executionEnvironment,
+  };
+}
+
+function serializeGridState(state: GridPaperState): GridStateJson {
+  const dec = (v: Decimal | undefined): string | undefined => v?.toString();
+  const date = (v: Date | undefined): string | undefined => v?.toISOString();
+  return {
+    exchange: state.exchange,
+    symbol: state.symbol,
+    timeframe: state.timeframe,
+    initialCapital: state.initialCapital,
+    capital: state.capital.toString(),
+    peakCapital: state.peakCapital.toString(),
+    paused: state.paused,
+    side: state.side,
+    entryPrice: state.entryPrice.toString(),
+    entryOrderId: state.entryOrderId,
+    entryClientOid: state.entryClientOid,
+    entryFilledQty: dec(state.entryFilledQty),
+    entryFee: dec(state.entryFee),
+    entryFillSource: state.entryFillSource,
+    strategyConfigFingerprint: state.strategyConfigFingerprint,
+    cohortId: state.cohortId,
+    candidateLockAt: date(state.candidateLockAt),
+    datasetCutoffAt: date(state.datasetCutoffAt),
+    entryOpenedAt: date(state.entryOpenedAt),
+    executionEnvironment: state.executionEnvironment,
+    gridStepPct: state.gridStepPct,
+    gridMaxGrids: state.gridMaxGrids,
+    gridPauseAfterLossBars: state.gridPauseAfterLossBars,
+    feePct: state.feePct,
+    slippageBps: state.slippageBps,
+    trendFilterPeriod: state.trendFilterPeriod,
+    maxPositionPct: state.maxPositionPct,
+    maxDrawdownPct: state.maxDrawdownPct,
+    maxDailyLossPct: state.maxDailyLossPct,
+    leverage: state.leverage,
+    killed: state.killed,
+    lastTimestamp: state.lastTimestamp?.toISOString() ?? null,
+    updatedAt: state.updatedAt.toISOString(),
+  };
+}
+
+function deserializeGridTrade(json: GridTradeJson): GridPaperTrade {
+  const dec = (v: string | undefined): Decimal | undefined =>
+    v === undefined ? undefined : money(v);
+  const date = (v: string | undefined): Date | undefined =>
+    v === undefined ? undefined : new Date(v);
+  return {
+    id: json.id,
+    exchange: json.exchange,
+    symbol: json.symbol,
+    timeframe: json.timeframe,
+    side: json.side,
+    entryPrice: money(json.entryPrice),
+    exitPrice: money(json.exitPrice),
+    capitalBefore: money(json.capitalBefore),
+    capitalAfter: money(json.capitalAfter),
+    pnlPct: money(json.pnlPct),
+    exitReason: json.exitReason,
+    openedAt: new Date(json.openedAt),
+    closedAt: new Date(json.closedAt),
+    fillSource: json.fillSource as GridPaperTrade["fillSource"],
+    entryOrderId: json.entryOrderId,
+    entryClientOid: json.entryClientOid,
+    exitOrderId: json.exitOrderId,
+    exitClientOid: json.exitClientOid,
+    entryFilledQty: dec(json.entryFilledQty),
+    exitFilledQty: dec(json.exitFilledQty),
+    entryFee: dec(json.entryFee),
+    exitFee: dec(json.exitFee),
+    realizedPnlPct: dec(json.realizedPnlPct),
+    strategyConfigFingerprint: json.strategyConfigFingerprint,
+    cohortId: json.cohortId,
+    candidateLockAt: date(json.candidateLockAt),
+    datasetCutoffAt: date(json.datasetCutoffAt),
+    entryOpenedAt: date(json.entryOpenedAt),
+    executionEnvironment:
+      json.executionEnvironment as GridPaperTrade["executionEnvironment"],
+  };
+}
+
+function deserializeGridState(json: GridStateJson): GridPaperState {
+  const dec = (v: string | undefined): Decimal | undefined =>
+    v === undefined ? undefined : money(v);
+  const date = (v: string | undefined): Date | undefined =>
+    v === undefined ? undefined : new Date(v);
+  return {
+    exchange: json.exchange,
+    symbol: json.symbol,
+    timeframe: json.timeframe,
+    initialCapital: json.initialCapital,
+    capital: money(json.capital),
+    peakCapital: money(json.peakCapital),
+    paused: json.paused,
+    side: json.side,
+    entryPrice: money(json.entryPrice),
+    entryOrderId: json.entryOrderId,
+    entryClientOid: json.entryClientOid,
+    entryFilledQty: dec(json.entryFilledQty),
+    entryFee: dec(json.entryFee),
+    entryFillSource: json.entryFillSource as GridPaperState["entryFillSource"],
+    strategyConfigFingerprint: json.strategyConfigFingerprint,
+    cohortId: json.cohortId,
+    candidateLockAt: date(json.candidateLockAt),
+    datasetCutoffAt: date(json.datasetCutoffAt),
+    entryOpenedAt: date(json.entryOpenedAt),
+    executionEnvironment:
+      json.executionEnvironment as GridPaperState["executionEnvironment"],
+    gridStepPct: json.gridStepPct,
+    gridMaxGrids: json.gridMaxGrids,
+    gridPauseAfterLossBars: json.gridPauseAfterLossBars,
+    feePct: json.feePct,
+    slippageBps: json.slippageBps,
+    trendFilterPeriod: json.trendFilterPeriod,
+    maxPositionPct: json.maxPositionPct,
+    maxDrawdownPct: json.maxDrawdownPct,
+    maxDailyLossPct: json.maxDailyLossPct,
+    leverage: json.leverage,
+    killed: json.killed,
+    lastTimestamp:
+      json.lastTimestamp === null ? null : new Date(json.lastTimestamp),
+    updatedAt: new Date(json.updatedAt),
+  };
+}
+
+/**
+ * Commit a confirmed grid exit locally, retrying the SAME trade+state (never
+ * a second venue order). Returns the committed breaker notification, or null
+ * after logging every failed attempt.
+ */
+function recordGridExitWithRetries(
+  repo: PaperTradingRepositoryService,
+  trade: GridPaperTrade,
+  nextState: GridPaperState,
+): Effect.Effect<
+  { readonly notification: BreakerNotificationPending } | null,
+  never
+> {
+  return Effect.gen(function* () {
+    for (let attempt = 0; attempt < 3; attempt++) {
+      const saved = yield* repo
+        .recordGridExit(trade, nextState)
+        .pipe(Effect.result);
+      if (saved._tag === "Success") return { notification: saved.success };
+      console.warn(
+        `[grid] recordGridExit ${trade.id} attempt ${attempt + 1} failed: ${
+          saved.failure instanceof Error
+            ? saved.failure.message
+            : String(saved.failure)
+        }`,
+      );
+      if (attempt < 2) yield* Effect.sleep(200 * (attempt + 1));
+    }
+    return null;
+  });
+}
+
+/**
+ * Replay persisted confirmed-exit recoveries before live reconciliation
+ * (finding 2): booking the fill is a local ledger repair, and the mismatch
+ * guard must not kill-switch over a venue-flat/local-open state that a
+ * retained recovery explains. Returns the failure note to hold on, if any.
+ */
+function replayGridConfirmedExitRecoveries(
+  repo: PaperTradingRepositoryService,
+  options: GridPaperTradingOptions,
+  killSwitch: KillSwitchService,
+): Effect.Effect<
+  { readonly failureNote?: string; readonly booked: number },
+  PaperTradingRepositoryError | KillSwitchError,
+  never
+> {
+  return Effect.gen(function* () {
+    if (repo.listConfirmedCloseRecoveries === undefined) return { booked: 0 };
+    const recoveries = yield* repo.listConfirmedCloseRecoveries(
+      "grid",
+      options.exchange,
+      options.symbol,
+    );
+    let bookedCount = 0;
+    for (const recovery of recoveries) {
+      let parsed: {
+        trade: GridPaperTrade;
+        state: GridPaperState;
+      } | null = null;
+      try {
+        const raw = JSON.parse(recovery.payload) as {
+          trade: GridTradeJson;
+          state: GridStateJson;
+        };
+        parsed = {
+          trade: deserializeGridTrade(raw.trade),
+          state: deserializeGridState(raw.state),
+        };
+      } catch {
+        parsed = null;
+      }
+      if (parsed === null) {
+        console.warn(
+          `[grid] confirmed-exit recovery ${recovery.id} is unparseable; failing closed`,
+        );
+        return {
+          booked: 0,
+          failureNote: `confirmed-exit recovery ${recovery.id} is unparseable — manual reconciliation required`,
+        };
+      }
+      const committed = yield* recordGridExitWithRetries(
+        repo,
+        parsed.trade,
+        parsed.state,
+      );
+      if (committed === null) {
+        yield* killSwitch.engage(
+          `confirmed grid exit ${parsed.trade.id} (order ${parsed.trade.exitOrderId ?? "unknown"}) still cannot be booked; recovery ${recovery.id} retained`,
+        );
+        return {
+          booked: 0,
+          failureNote: `confirmed grid exit ${parsed.trade.id} (order ${parsed.trade.exitOrderId ?? "unknown"}) still cannot be booked; recovery ${recovery.id} retained — kill switch engaged`,
+        };
+      }
+      if (repo.deleteConfirmedCloseRecovery !== undefined) {
+        yield* repo.deleteConfirmedCloseRecovery(recovery.id);
+      }
+      console.warn(
+        `[grid] booked recovered confirmed exit ${parsed.trade.id} from ${recovery.id} without a venue order`,
+      );
+      bookedCount++;
+    }
+    return { booked: bookedCount };
   });
 }
 
@@ -1889,7 +2241,23 @@ export function runGridPaperTradingIteration(
     const services = yield* loadGridServices();
     const { repo, gateway, killSwitch, circuitBreaker } = services;
     yield* repo.ensureTables();
-    yield* drainPendingBreakerNotifications(repo, circuitBreaker);
+    // Finding 1: a failed drain blocks NEW ENTRIES, not stops. Capture the
+    // failure (pending rows stay for the next drain) and let open-position
+    // iterations proceed to reconciliation/exit evaluation below.
+    const drainResult = yield* drainPendingBreakerNotifications(
+      repo,
+      circuitBreaker,
+    ).pipe(Effect.result);
+    const breakerDrainFailed = drainResult._tag === "Failure";
+    if (breakerDrainFailed) {
+      console.warn(
+        `[grid] breaker notification drain failed (${
+          drainResult.failure instanceof Error
+            ? drainResult.failure.message
+            : String(drainResult.failure)
+        }); new entries blocked this iteration, exits still evaluated`,
+      );
+    }
     const executionEnvironment = gridExecutionEnvironment(options);
     const strategyFingerprint = fingerprintStrategyManifest(
       strategyManifestFor(options, executionEnvironment),
@@ -1900,8 +2268,29 @@ export function runGridPaperTradingIteration(
       strategyFingerprint,
     );
     if (loadedState.earlyResult) return loadedState.earlyResult;
+    // Finding 2: book any retained confirmed-exit recovery BEFORE live
+    // reconciliation, so a venue-flat/local-open mismatch caused by a
+    // failed local commit is repaired instead of kill-switching unbooked.
+    const recovery = yield* replayGridConfirmedExitRecoveries(
+      repo,
+      options,
+      killSwitch,
+    );
+    if (recovery.failureNote !== undefined) {
+      return gridHoldResult(loadedState.state, recovery.failureNote);
+    }
+    // A booked recovery already persisted its post-exit state; reload it so
+    // this iteration continues from the flat state, not the stale open one.
+    const stateAfterRecovery =
+      recovery.booked > 0
+        ? ((yield* repo.getGridState(
+            options.exchange,
+            options.symbol,
+            options.timeframe,
+          )) ?? loadedState.state)
+        : loadedState.state;
     const guardedState = yield* guardKilledGridState(
-      loadedState.state,
+      stateAfterRecovery,
       repo,
       killSwitch,
     );
@@ -1923,6 +2312,7 @@ export function runGridPaperTradingIteration(
       services,
       market: market.market!,
       note: loadedState.reseedNote,
+      breakerDrainFailed,
     });
   });
 }
@@ -2062,22 +2452,69 @@ function processGridBar(
         );
         // One transaction: the exit row and the flat state land together, so
         // a crash cannot book the trade without advancing the state
-        // (state-machines.md RISK-04a).
-        yield* repo.recordGridExit(close.trade, nextState);
-        // Idempotent by trade id: recordGridExit committed a pending
-        // breaker notification in the same transaction, so if this apply
-        // (or the delete below) fails, the next iteration's drain replays
-        // it exactly once instead of losing the loss (PR #490 finding 1).
-        yield* circuitBreaker.recordTradeResult(
-          toNumber(close.capitalAfter.minus(state.capital)),
-          toNumber(startOfDayCapital),
-          close.trade.id,
+        // (state-machines.md RISK-04a). The venue close is CONFIRMED at this
+        // point: retry the local commit with the same trade (never a second
+        // venue order), and if it still fails persist a recovery payload +
+        // engage the kill switch + fail loudly (finding 2) instead of
+        // reporting a skipped iteration over stale open state that the next
+        // reconciliation would kill-switch without booking the fill.
+        const committed = yield* recordGridExitWithRetries(
+          repo,
+          close.trade,
+          nextState,
         );
-        yield* repo.deleteBreakerNotification(close.trade.id);
+        if (committed === null) {
+          const recoveryId = `grid-close:${close.trade.id}`;
+          let recoverySaved = false;
+          if (repo.saveConfirmedCloseRecovery !== undefined) {
+            const saved = yield* repo
+              .saveConfirmedCloseRecovery({
+                id: recoveryId,
+                engine: "grid",
+                exchange: options.exchange,
+                symbol: options.symbol,
+                payload: JSON.stringify({
+                  trade: serializeGridTrade(close.trade),
+                  state: serializeGridState(nextState),
+                }),
+                createdAt: new Date().toISOString(),
+              })
+              .pipe(Effect.result);
+            recoverySaved = saved._tag === "Success";
+          }
+          const reason = `confirmed grid exit ${close.trade.id} (order ${close.trade.exitOrderId ?? "unknown"}) could not be booked locally; recovery ${recoverySaved ? `saved as ${recoveryId}` : "NOT saved — manual reconciliation required"}`;
+          yield* killSwitch.engage(reason);
+          return yield* Effect.fail(new PaperTradingRepositoryError(reason));
+        }
+        // Immediate delivery uses the COMMITTED notification (its anchored
+        // baseline/id/date), identical to replay (finding 3). A delivery
+        // failure keeps the pending row for the next drain and must not
+        // abort the iteration — the exit is already booked (finding 1).
+        const delivered = yield* circuitBreaker
+          .recordTradeResult(
+            toNumber(committed.notification.realizedPnl),
+            toNumber(committed.notification.startOfDayCapital),
+            committed.notification.id,
+            committed.notification.date,
+          )
+          .pipe(Effect.result);
+        if (delivered._tag === "Success") {
+          yield* repo.deleteBreakerNotification(committed.notification.id);
+        } else {
+          console.warn(
+            `[grid] breaker delivery for ${committed.notification.id} failed; pending notification retained for next drain`,
+          );
+        }
         return { ...close, nextState };
       });
 
-    if (state.side === null) {
+    if (state.side === null && input.breakerDrainFailed === true) {
+      // Finding 1: breaker state is known-stale — block the entry, but let
+      // the bar finalize normally. Open-position iterations never reach
+      // this branch, so stops/exits are always evaluated.
+      note =
+        "breaker notification drain failed — new entries blocked this iteration (pending retained for retry)";
+    } else if (state.side === null) {
       const flatResult = yield* processFlatGridBar({
         state,
         options,

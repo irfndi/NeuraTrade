@@ -317,6 +317,22 @@ export interface BreakerNotificationPending {
   readonly date: string;
 }
 
+/**
+ * A venue-confirmed close whose local commit failed after the fill. The
+ * engine retries the commit without re-ordering; if that still fails it
+ * persists this recovery payload (trade + next state as JSON) so a later
+ * iteration/restart can book the SAME confirmed fill instead of losing it
+ * to reconciliation (PR #490 re-review findings 2 and 8).
+ */
+export interface ConfirmedCloseRecovery {
+  readonly id: string;
+  readonly engine: string;
+  readonly exchange: string;
+  readonly symbol: string;
+  readonly payload: string;
+  readonly createdAt: string;
+}
+
 export interface PaperTradingRepositoryService {
   readonly ensureTables: () => Effect.Effect<
     void,
@@ -340,19 +356,20 @@ export interface PaperTradingRepositoryService {
      * day's opening capital with it (first-anchor-wins) so a day whose
      * first trade is a paper/futures close still has a baseline — without
      * this, getStartOfDayCapital returns the post-trade capital and the
-     * loss vanishes from the daily check (PR #490 finding 4). Optional
-     * only for direct repository callers; when omitted the persisted
-     * portfolio capital (still pre-trade inside this transaction) is used.
+     * loss vanishes from the daily check (PR #490 finding 4). REQUIRED
+     * (re-review finding 12): a close without it used to succeed whenever
+     * no portfolio row anchored the day, silently omitting the baseline.
+     * Fail closed instead — every production caller already passes it.
      */
-    preTradeCapital?: Decimal,
+    preTradeCapital: Decimal,
   ) => Effect.Effect<PaperTrade, PaperTradingRepositoryError, never>;
   readonly scaleOutPosition: (
     position: PaperPosition,
     exitPrice: Decimal,
     scaleOutPct: number,
     closedAt: Date,
-    /** See closePosition: pre-trade capital used to anchor the day. */
-    preTradeCapital?: Decimal,
+    /** See closePosition: REQUIRED pre-trade capital used to anchor the day. */
+    preTradeCapital: Decimal,
   ) => Effect.Effect<
     { readonly trade: PaperTrade; readonly updatedPosition: PaperPosition },
     PaperTradingRepositoryError,
@@ -375,11 +392,15 @@ export interface PaperTradingRepositoryService {
     date: Date,
   ) => Effect.Effect<number, PaperTradingRepositoryError, never>;
 
-  readonly getTodayRealizedPnl: () => Effect.Effect<
-    Decimal,
-    PaperTradingRepositoryError,
-    never
-  >;
+  /**
+   * Realized PnL for one UTC day (default: today). The optional date lets
+   * tests/replays pin both daily assertions to one explicit day instead of
+   * relying on SQLite `date('now')` vs the JS clock across UTC midnight
+   * (PR #490 re-review finding 11). Read-only; anchors nothing.
+   */
+  readonly getTodayRealizedPnl: (
+    date?: Date,
+  ) => Effect.Effect<Decimal, PaperTradingRepositoryError, never>;
 
   readonly getStartOfDayCapital: (
     date: Date,
@@ -398,6 +419,15 @@ export interface PaperTradingRepositoryService {
     trade: FlowTradeRecord,
     exchange: string,
     symbol: string,
+    /**
+     * Account capital high-water mark AFTER this close. Persisted with the
+     * flat state so the next entry's drawdown guard sees the true peak
+     * (1000→1250→1100 is a 12% drawdown), not current capital re-labelled
+     * as peak (PR #490 re-review finding 6). The repository also maxes it
+     * with any previously persisted peak, so an omitted value can never
+     * lower the stored high-water mark.
+     */
+    peakCapitalAfter?: Decimal,
   ) => Effect.Effect<void, PaperTradingRepositoryError, never>;
 
   readonly getGridState: (
@@ -432,11 +462,21 @@ export interface PaperTradingRepositoryService {
    * them separately meant a crash in between left the trade recorded while the
    * state still said "open", so the next iteration closed the same position
    * again and double-booked the PnL (state-machines.md RISK-04a).
+   *
+   * Returns the COMMITTED pending breaker notification (the baseline this
+   * transaction anchored with), so immediate delivery and replay apply the
+   * identical payload. Reconstructing the payload from a pre-close read
+   * could use a stale fallback baseline another grid had already superseded
+   * (PR #490 re-review finding 3).
    */
   readonly recordGridExit: (
     trade: GridPaperTrade,
     state: GridPaperState,
-  ) => Effect.Effect<void, PaperTradingRepositoryError, never>;
+  ) => Effect.Effect<
+    BreakerNotificationPending,
+    PaperTradingRepositoryError,
+    never
+  >;
 
   readonly listRecentGridTrades: (
     exchange: string,
@@ -495,13 +535,22 @@ export interface PaperTradingRepositoryService {
    * could never trip the daily halt. `breakerPnl`/`notificationId` describe
    * the pending notification the engine drains into the breaker right after
    * this commit (idempotently — see CircuitBreaker.recordTradeResult).
+   *
+   * A catch-up batch can span UTC midnight: EVERY day represented is
+   * anchored from its first close's capitalBefore and gets its own pending
+   * notification (re-review finding 4). Returns the committed
+   * notifications (one per day) for immediate delivery (finding 3).
    */
   readonly recordLadderClose: (
     state: LadderPaperState,
     trades: readonly LadderPaperTrade[],
     breakerPnl: Decimal,
     notificationId: string,
-  ) => Effect.Effect<void, PaperTradingRepositoryError, never>;
+  ) => Effect.Effect<
+    readonly BreakerNotificationPending[],
+    PaperTradingRepositoryError,
+    never
+  >;
 
   /**
    * Pending circuit-breaker notifications written inside grid/ladder close
@@ -516,6 +565,30 @@ export interface PaperTradingRepositoryService {
     never
   >;
   readonly deleteBreakerNotification: (
+    id: string,
+  ) => Effect.Effect<void, PaperTradingRepositoryError, never>;
+
+  /**
+   * Durable recovery for a venue-confirmed close whose local commit failed
+   * (grid/flow re-review findings 2 and 8). Optional on the interface so
+   * in-memory fakes that never simulate a failed commit stay valid; the
+   * SQLite repository implements all three, and engines that cannot save a
+   * recovery engage the kill switch with the confirmed order identity in
+   * the reason instead of silently skipping the iteration.
+   */
+  readonly saveConfirmedCloseRecovery?: (
+    recovery: ConfirmedCloseRecovery,
+  ) => Effect.Effect<void, PaperTradingRepositoryError, never>;
+  readonly listConfirmedCloseRecoveries?: (
+    engine: string,
+    exchange: string,
+    symbol: string,
+  ) => Effect.Effect<
+    readonly ConfirmedCloseRecovery[],
+    PaperTradingRepositoryError,
+    never
+  >;
+  readonly deleteConfirmedCloseRecovery?: (
     id: string,
   ) => Effect.Effect<void, PaperTradingRepositoryError, never>;
 
@@ -916,6 +989,11 @@ CREATE TABLE IF NOT EXISTS flow_trade_state (
   exit_at INTEGER,
   order_id TEXT,
   capital REAL NOT NULL,
+  capital_decimal TEXT,
+  peak_capital REAL,
+  peak_capital_decimal TEXT,
+  partial_filled_qty REAL,
+  partial_pnl_decimal TEXT,
   atr REAL,
   stage TEXT,
   entry_ofi_sign INTEGER,
@@ -938,10 +1016,31 @@ CREATE TABLE IF NOT EXISTS flow_trades (
   capital_after REAL NOT NULL,
   pnl REAL NOT NULL,
   pnl_pct REAL NOT NULL,
+  entry_price_decimal TEXT,
+  exit_price_decimal TEXT,
+  qty_decimal TEXT,
+  capital_before_decimal TEXT,
+  capital_after_decimal TEXT,
+  pnl_decimal TEXT,
+  pnl_pct_decimal TEXT,
   exit_reason TEXT NOT NULL,
   opened_at DATETIME NOT NULL,
   closed_at DATETIME NOT NULL
 );
+
+-- Venue-confirmed closes whose local commit failed (grid/flow recovery,
+-- PR #490 re-review findings 2/8): payload JSON (trade + next state) retained
+-- until a later iteration books it or an operator clears it.
+CREATE TABLE IF NOT EXISTS confirmed_close_recovery (
+  id TEXT PRIMARY KEY,
+  engine TEXT NOT NULL,
+  exchange TEXT NOT NULL,
+  symbol TEXT NOT NULL,
+  payload TEXT NOT NULL,
+  created_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_confirmed_close_recovery_key
+  ON confirmed_close_recovery(engine, exchange, symbol);
 
 CREATE INDEX IF NOT EXISTS idx_flow_trades_closed_at
   ON flow_trades(closed_at DESC);
@@ -1176,6 +1275,18 @@ export class PaperTradingRepositorySQLite implements PaperTradingRepositoryServi
           "grid_paper_trades entry_fee_decimal TEXT",
           "grid_paper_trades exit_fee_decimal TEXT",
           "grid_paper_trades realized_pnl_pct_decimal TEXT",
+          "flow_trade_state capital_decimal TEXT",
+          "flow_trade_state peak_capital REAL",
+          "flow_trade_state peak_capital_decimal TEXT",
+          "flow_trade_state partial_filled_qty REAL",
+          "flow_trade_state partial_pnl_decimal TEXT",
+          "flow_trades entry_price_decimal TEXT",
+          "flow_trades exit_price_decimal TEXT",
+          "flow_trades qty_decimal TEXT",
+          "flow_trades capital_before_decimal TEXT",
+          "flow_trades capital_after_decimal TEXT",
+          "flow_trades pnl_decimal TEXT",
+          "flow_trades pnl_pct_decimal TEXT",
         ]) {
           const [table, column, type] = tableColumn.split(" ");
           addColumn(`ALTER TABLE ${table} ADD COLUMN ${column} ${type}`);
@@ -1380,10 +1491,17 @@ export class PaperTradingRepositorySQLite implements PaperTradingRepositoryServi
     exitPrice: Decimal,
     exitReason: PaperTrade["exitReason"],
     closedAt: Date,
-    preTradeCapital?: Decimal,
+    preTradeCapital: Decimal,
   ): Effect.Effect<PaperTrade, PaperTradingRepositoryError, never> {
     return Effect.try({
       try: () => {
+        // Fail closed (re-review finding 12): a close without its pre-trade
+        // capital must not succeed anchorless when no portfolio row exists.
+        if (!preTradeCapital || !preTradeCapital.isFinite()) {
+          throw new Error(
+            "closePosition requires preTradeCapital (pre-trade capital) to anchor the UTC day",
+          );
+        }
         const entryPrice = position.entryPrice;
         const exitPriceDec = exitPrice;
         const size = position.size;
@@ -1401,13 +1519,10 @@ export class PaperTradingRepositorySQLite implements PaperTradingRepositoryServi
         // first trade is this close has no baseline row, and later reads
         // return the already-reduced capital, excluding this loss.
         this.db.transaction(() => {
-          const anchorCapital = preTradeCapital ?? this.portfolioCapitalValue();
-          if (anchorCapital !== null) {
-            this.ensureStartOfDayCapital(
-              closedAt.toISOString().slice(0, 10),
-              anchorCapital,
-            );
-          }
+          this.ensureStartOfDayCapital(
+            closedAt.toISOString().slice(0, 10),
+            preTradeCapital,
+          );
           const insert = this.db.query(
             `INSERT INTO paper_trades
              (id, exchange, symbol, timeframe, side, entry_price, exit_price, size, pnl, pnl_pct,
@@ -1470,7 +1585,7 @@ export class PaperTradingRepositorySQLite implements PaperTradingRepositoryServi
     exitPrice: Decimal,
     scaleOutPct: number,
     closedAt: Date,
-    preTradeCapital?: Decimal,
+    preTradeCapital: Decimal,
   ): Effect.Effect<
     { readonly trade: PaperTrade; readonly updatedPosition: PaperPosition },
     PaperTradingRepositoryError,
@@ -1495,16 +1610,19 @@ export class PaperTradingRepositorySQLite implements PaperTradingRepositoryServi
         const remainingSize = position.size.minus(partialSize);
         const tradeId = `paper-trade-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
 
+        // Fail closed (re-review finding 12), same as closePosition.
+        if (!preTradeCapital || !preTradeCapital.isFinite()) {
+          throw new Error(
+            "scaleOutPosition requires preTradeCapital (pre-trade capital) to anchor the UTC day",
+          );
+        }
         this.db.transaction(() => {
           // Anchor the day with pre-trade capital, same as closePosition
           // (PR #490 finding 4).
-          const anchorCapital = preTradeCapital ?? this.portfolioCapitalValue();
-          if (anchorCapital !== null) {
-            this.ensureStartOfDayCapital(
-              closedAt.toISOString().slice(0, 10),
-              anchorCapital,
-            );
-          }
+          this.ensureStartOfDayCapital(
+            closedAt.toISOString().slice(0, 10),
+            preTradeCapital,
+          );
           const insert = this.db.query(
             `INSERT INTO paper_trades
              (id, exchange, symbol, timeframe, side, entry_price, exit_price, size, pnl, pnl_pct,
@@ -1735,39 +1853,41 @@ export class PaperTradingRepositorySQLite implements PaperTradingRepositoryServi
     });
   }
 
-  getTodayRealizedPnl(): Effect.Effect<
-    Decimal,
-    PaperTradingRepositoryError,
-    never
-  > {
+  getTodayRealizedPnl(
+    date?: Date,
+  ): Effect.Effect<Decimal, PaperTradingRepositoryError, never> {
     return Effect.try({
       try: () => {
+        // One explicit UTC day key for every leg (finding 11): defaulting to
+        // JS today (UTC ISO) matches SQLite date('now') without consulting
+        // two clocks; callers may pin a day for tests/replays.
+        const dateKey = (date ?? new Date()).toISOString().slice(0, 10);
         const paperRows = this.db
           .query(
             `SELECT COALESCE(pnl_decimal, CAST(pnl AS TEXT)) AS pnl_value
              FROM paper_trades
-             WHERE date(closed_at) = date('now')`,
+             WHERE date(closed_at) = ?`,
           )
-          .all() as Array<{ pnl_value: string }>;
+          .all(dateKey) as Array<{ pnl_value: string }>;
         const gridRows = this.db
           .query(
             `SELECT
                COALESCE(capital_after_decimal, CAST(capital_after AS TEXT)) AS capital_after_value,
                COALESCE(capital_before_decimal, CAST(capital_before AS TEXT)) AS capital_before_value
              FROM grid_paper_trades
-             WHERE date(closed_at) = date('now')`,
+             WHERE date(closed_at) = ?`,
           )
-          .all() as Array<{
+          .all(dateKey) as Array<{
           capital_after_value: string;
           capital_before_value: string;
         }>;
         const flowRows = this.db
           .query(
-            `SELECT CAST(pnl AS TEXT) AS pnl_value
+            `SELECT COALESCE(pnl_decimal, CAST(pnl AS TEXT)) AS pnl_value
              FROM flow_trades
-             WHERE date(closed_at) = date('now')`,
+             WHERE date(closed_at) = ?`,
           )
-          .all() as Array<{ pnl_value: string }>;
+          .all(dateKey) as Array<{ pnl_value: string }>;
         const paperPnl = paperRows.reduce(
           (total, row) => total.plus(new Decimal(row.pnl_value)),
           new Decimal(0),
@@ -2342,6 +2462,69 @@ export class PaperTradingRepositorySQLite implements PaperTradingRepositoryServi
       .run(...ladderTradeRow(trade));
   }
 
+  /**
+   * Group ladder closes by UTC day, preserving trade order. A catch-up
+   * batch can close at 23:45 and 00:15 in one iteration; anchoring only
+   * trades[0]'s day left the second day's baseline to be read as the
+   * already-reduced post-close capital (PR #490 re-review finding 4).
+   * Caller supplies the transaction boundary.
+   */
+  private groupLadderTradesByDay(trades: readonly LadderPaperTrade[]): Array<{
+    readonly dateKey: string;
+    readonly firstCapitalBefore: Decimal;
+    readonly pnl: Decimal;
+  }> {
+    const groups = new Map<
+      string,
+      { dateKey: string; firstCapitalBefore: Decimal; pnl: Decimal }
+    >();
+    for (const trade of trades) {
+      const dateKey = trade.closedAt.toISOString().slice(0, 10);
+      const group = groups.get(dateKey);
+      if (group === undefined) {
+        groups.set(dateKey, {
+          dateKey,
+          firstCapitalBefore: trade.capitalBefore,
+          pnl: trade.pnl,
+        });
+      } else {
+        groups.set(dateKey, { ...group, pnl: group.pnl.plus(trade.pnl) });
+      }
+    }
+    return [...groups.values()];
+  }
+
+  /** Anchor EVERY UTC day in a ladder batch from its first close. */
+  private anchorLadderTradeDays(trades: readonly LadderPaperTrade[]): void {
+    for (const group of this.groupLadderTradesByDay(trades)) {
+      this.ensureStartOfDayCapital(group.dateKey, group.firstCapitalBefore);
+    }
+  }
+
+  /** Read back one committed pending notification by id (same transaction). */
+  private breakerNotificationById(
+    id: string,
+  ): BreakerNotificationPending | null {
+    const row = this.db
+      .query(
+        `SELECT id, realized_pnl_decimal, start_of_day_capital_decimal, date
+         FROM breaker_notifications_pending WHERE id = ?`,
+      )
+      .get(id) as {
+      id: string;
+      realized_pnl_decimal: string;
+      start_of_day_capital_decimal: string;
+      date: string;
+    } | null;
+    if (row === null) return null;
+    return {
+      id: row.id,
+      realizedPnl: new Decimal(row.realized_pnl_decimal),
+      startOfDayCapital: new Decimal(row.start_of_day_capital_decimal),
+      date: row.date,
+    };
+  }
+
   recordLadderTrades(
     trades: readonly LadderPaperTrade[],
   ): Effect.Effect<void, PaperTradingRepositoryError, never> {
@@ -2353,14 +2536,10 @@ export class PaperTradingRepositorySQLite implements PaperTradingRepositoryServi
     return Effect.try({
       try: () => {
         this.db.transaction(() => {
-          // Anchor the day with the first trade's pre-trade capital in the
-          // same transaction (PR #490 finding 4) — a ladder-only day must
-          // still get a baseline, or the close's loss is excluded from the
-          // daily-loss check the breaker/guard compute against it.
-          this.ensureStartOfDayCapital(
-            trades[0].closedAt.toISOString().slice(0, 10),
-            trades[0].capitalBefore,
-          );
+          // Anchor each represented day with its first trade's pre-trade
+          // capital in the same transaction (PR #490 finding 4, extended
+          // per-day by re-review finding 4).
+          this.anchorLadderTradeDays(trades);
           for (const trade of trades) this.insertLadderTradeRow(trade);
         })();
       },
@@ -2383,27 +2562,49 @@ export class PaperTradingRepositorySQLite implements PaperTradingRepositoryServi
     trades: readonly LadderPaperTrade[],
     breakerPnl: Decimal,
     notificationId: string,
-  ): Effect.Effect<void, PaperTradingRepositoryError, never> {
+  ): Effect.Effect<
+    readonly BreakerNotificationPending[],
+    PaperTradingRepositoryError,
+    never
+  > {
     return Effect.try({
       try: () => {
+        const committed: BreakerNotificationPending[] = [];
         this.db.transaction(() => {
           const violation = this.ladderProvenanceViolation(trades);
           if (violation !== undefined) throw new Error(violation);
           for (const trade of trades) this.insertLadderTradeRow(trade);
           this.upsertLadderStateRow(state);
           if (trades.length > 0) {
-            const dateKey = trades[0].closedAt.toISOString().slice(0, 10);
-            this.ensureStartOfDayCapital(dateKey, trades[0].capitalBefore);
-            const baseline =
-              this.startOfDayCapitalValue(dateKey) ?? trades[0].capitalBefore;
-            this.insertBreakerNotification(
-              notificationId,
-              breakerPnl,
-              baseline,
-              dateKey,
-            );
+            // One anchor + notification per represented UTC day (finding
+            // 4): a midnight-spanning catch-up must not leave day 2's
+            // baseline at its post-close capital. Single-day batches keep
+            // the caller's notificationId and breakerPnl verbatim.
+            const groups = this.groupLadderTradesByDay(trades);
+            for (const group of groups) {
+              this.ensureStartOfDayCapital(
+                group.dateKey,
+                group.firstCapitalBefore,
+              );
+              const baseline =
+                this.startOfDayCapitalValue(group.dateKey) ??
+                group.firstCapitalBefore;
+              const id =
+                groups.length === 1
+                  ? notificationId
+                  : `${notificationId}#${group.dateKey}`;
+              this.insertBreakerNotification(
+                id,
+                groups.length === 1 ? breakerPnl : group.pnl,
+                baseline,
+                group.dateKey,
+              );
+              const row = this.breakerNotificationById(id);
+              if (row !== null) committed.push(row);
+            }
           }
         })();
+        return committed;
       },
       catch: (err) =>
         new PaperTradingRepositoryError(
@@ -2459,6 +2660,97 @@ export class PaperTradingRepositorySQLite implements PaperTradingRepositoryServi
       catch: (err) =>
         new PaperTradingRepositoryError(
           `Failed to delete breaker notification ${id}: ${err instanceof Error ? err.message : String(err)}`,
+          err,
+        ),
+    });
+  }
+
+  saveConfirmedCloseRecovery(
+    recovery: ConfirmedCloseRecovery,
+  ): Effect.Effect<void, PaperTradingRepositoryError, never> {
+    return Effect.try({
+      try: () => {
+        this.db
+          .query(
+            `INSERT INTO confirmed_close_recovery
+             (id, engine, exchange, symbol, payload, created_at)
+             VALUES (?, ?, ?, ?, ?, ?)
+             ON CONFLICT(id) DO UPDATE SET payload = excluded.payload,
+               engine = excluded.engine, exchange = excluded.exchange,
+               symbol = excluded.symbol`,
+          )
+          .run(
+            recovery.id,
+            recovery.engine,
+            recovery.exchange,
+            recovery.symbol,
+            recovery.payload,
+            recovery.createdAt,
+          );
+      },
+      catch: (err) =>
+        new PaperTradingRepositoryError(
+          `Failed to save confirmed-close recovery ${recovery.id}: ${err instanceof Error ? err.message : String(err)}`,
+          err,
+        ),
+    });
+  }
+
+  listConfirmedCloseRecoveries(
+    engine: string,
+    exchange: string,
+    symbol: string,
+  ): Effect.Effect<
+    readonly ConfirmedCloseRecovery[],
+    PaperTradingRepositoryError,
+    never
+  > {
+    return Effect.try({
+      try: () => {
+        const rows = this.db
+          .query(
+            `SELECT id, engine, exchange, symbol, payload, created_at
+             FROM confirmed_close_recovery
+             WHERE engine = ? AND exchange = ? AND symbol = ?
+             ORDER BY created_at, id`,
+          )
+          .all(engine, exchange, symbol) as Array<{
+          id: string;
+          engine: string;
+          exchange: string;
+          symbol: string;
+          payload: string;
+          created_at: string;
+        }>;
+        return rows.map((r) => ({
+          id: r.id,
+          engine: r.engine,
+          exchange: r.exchange,
+          symbol: r.symbol,
+          payload: r.payload,
+          createdAt: r.created_at,
+        }));
+      },
+      catch: (err) =>
+        new PaperTradingRepositoryError(
+          `Failed to list confirmed-close recoveries: ${err instanceof Error ? err.message : String(err)}`,
+          err,
+        ),
+    });
+  }
+
+  deleteConfirmedCloseRecovery(
+    id: string,
+  ): Effect.Effect<void, PaperTradingRepositoryError, never> {
+    return Effect.try({
+      try: () => {
+        this.db
+          .query("DELETE FROM confirmed_close_recovery WHERE id = ?")
+          .run(id);
+      },
+      catch: (err) =>
+        new PaperTradingRepositoryError(
+          `Failed to delete confirmed-close recovery ${id}: ${err instanceof Error ? err.message : String(err)}`,
           err,
         ),
     });
@@ -2683,9 +2975,14 @@ export class PaperTradingRepositorySQLite implements PaperTradingRepositoryServi
   recordGridExit(
     trade: GridPaperTrade,
     state: GridPaperState,
-  ): Effect.Effect<void, PaperTradingRepositoryError, never> {
+  ): Effect.Effect<
+    BreakerNotificationPending,
+    PaperTradingRepositoryError,
+    never
+  > {
     return Effect.try({
       try: () => {
+        let committed: BreakerNotificationPending | null = null;
         this.db.transaction(() => {
           this.insertGridTradeRow(trade);
           this.upsertGridStateRow(state);
@@ -2704,7 +3001,14 @@ export class PaperTradingRepositorySQLite implements PaperTradingRepositoryServi
             baseline,
             dateKey,
           );
+          committed = this.breakerNotificationById(trade.id);
         })();
+        if (committed === null) {
+          throw new Error(
+            `grid exit ${trade.id} committed without its breaker notification`,
+          );
+        }
+        return committed;
       },
       catch: (err) =>
         new PaperTradingRepositoryError(
@@ -3030,17 +3334,48 @@ export class PaperTradingRepositorySQLite implements PaperTradingRepositoryServi
     trade: FlowTradeRecord,
     exchange: string,
     symbol: string,
+    peakCapitalAfter?: Decimal,
   ): Effect.Effect<void, PaperTradingRepositoryError, never> {
     return Effect.try({
       try: () => {
         this.db.transaction(() => {
+          // Exact Decimal strings win over the REAL mirrors (finding 14).
+          const dec = (value: string | undefined, fallback: number): string =>
+            value ?? String(fallback);
+          const capitalAfterDec = dec(
+            trade.capitalAfterDecimal,
+            trade.capitalAfter,
+          );
+          const capitalBeforeDec = dec(
+            trade.capitalBeforeDecimal,
+            trade.capitalBefore,
+          );
+          // High-water mark (finding 6): never lowered by this close —
+          // max(previously persisted peak, caller peak, capitalAfter).
+          const existingPeakRow = this.db
+            .query(
+              `SELECT COALESCE(peak_capital_decimal, CAST(peak_capital AS TEXT)) AS peak_value
+               FROM flow_trade_state WHERE exchange = ? AND symbol = ?`,
+            )
+            .get(exchange, symbol) as { peak_value: string | null } | null;
+          const peakCandidates = [
+            new Decimal(capitalAfterDec),
+            new Decimal(capitalBeforeDec),
+          ];
+          if (peakCapitalAfter !== undefined)
+            peakCandidates.push(peakCapitalAfter);
+          if (existingPeakRow?.peak_value != null)
+            peakCandidates.push(new Decimal(existingPeakRow.peak_value));
+          const peakDec = Decimal.max(...peakCandidates);
           this.db
             .query(
               `INSERT INTO flow_trades
                (id, exchange, symbol, timeframe, side, entry_price, exit_price,
-                qty, capital_before, capital_after, pnl, pnl_pct, exit_reason,
-                opened_at, closed_at)
-               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+                qty, capital_before, capital_after, pnl, pnl_pct,
+                entry_price_decimal, exit_price_decimal, qty_decimal,
+                capital_before_decimal, capital_after_decimal, pnl_decimal,
+                pnl_pct_decimal, exit_reason, opened_at, closed_at)
+               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
             )
             .run(
               trade.id,
@@ -3055,20 +3390,31 @@ export class PaperTradingRepositorySQLite implements PaperTradingRepositoryServi
               trade.capitalAfter,
               trade.pnl,
               trade.pnlPct,
+              dec(trade.entryPriceDecimal, trade.entryPrice),
+              dec(trade.exitPriceDecimal, trade.exitPrice),
+              dec(trade.qtyDecimal, trade.qty),
+              capitalBeforeDec,
+              capitalAfterDec,
+              dec(trade.pnlDecimal, trade.pnl),
+              dec(trade.pnlPctDecimal, trade.pnlPct),
               trade.exitReason,
               trade.openedAt.toISOString(),
               trade.closedAt.toISOString(),
             );
           // Flat state, NOT a delete: capitalAfter stays the persisted
           // account capital so the next iteration reloads it instead of
-          // resetting to the configured opening capital (finding 5).
+          // resetting to the configured opening capital (finding 5). The
+          // peak (finding 6) and cleared partial-close accumulators
+          // (finding 7) persist alongside it.
           this.db
             .query(
               `INSERT INTO flow_trade_state
                (exchange, symbol, side, entry_price, qty, entry_time, stop_price,
-                last_peak, exit_at, order_id, capital, atr, stage, entry_ofi_sign,
+                last_peak, exit_at, order_id, capital, capital_decimal,
+                peak_capital, peak_capital_decimal, partial_filled_qty,
+                partial_pnl_decimal, atr, stage, entry_ofi_sign,
                 last_price, killed, updated_at)
-               VALUES (?, ?, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, ?, NULL, NULL, NULL, ?, 0, ?)
+               VALUES (?, ?, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, ?, ?, ?, ?, NULL, NULL, NULL, NULL, NULL, ?, 0, ?)
                ON CONFLICT(exchange, symbol) DO UPDATE SET
                  side = NULL,
                  entry_price = NULL,
@@ -3079,6 +3425,11 @@ export class PaperTradingRepositorySQLite implements PaperTradingRepositoryServi
                  exit_at = NULL,
                  order_id = NULL,
                  capital = excluded.capital,
+                 capital_decimal = excluded.capital_decimal,
+                 peak_capital = excluded.peak_capital,
+                 peak_capital_decimal = excluded.peak_capital_decimal,
+                 partial_filled_qty = NULL,
+                 partial_pnl_decimal = NULL,
                  atr = NULL,
                  stage = NULL,
                  entry_ofi_sign = NULL,
@@ -3090,12 +3441,15 @@ export class PaperTradingRepositorySQLite implements PaperTradingRepositoryServi
               exchange,
               symbol,
               trade.capitalAfter,
+              capitalAfterDec,
+              toNumber(peakDec),
+              peakDec.toString(),
               trade.exitPrice,
               trade.closedAt.getTime(),
             );
           this.ensureStartOfDayCapital(
             trade.closedAt.toISOString().slice(0, 10),
-            money(trade.capitalBefore),
+            new Decimal(capitalBeforeDec),
           );
         })();
       },
@@ -3116,7 +3470,10 @@ export class PaperTradingRepositorySQLite implements PaperTradingRepositoryServi
         const row = this.db
           .query(
             `SELECT exchange, symbol, side, entry_price, qty, entry_time,
-                    stop_price, last_peak, exit_at, order_id, capital, atr,
+                    stop_price, last_peak, exit_at, order_id,
+                    COALESCE(capital_decimal, CAST(capital AS TEXT)) AS capital_value,
+                    COALESCE(peak_capital_decimal, CAST(peak_capital AS TEXT)) AS peak_value,
+                    partial_filled_qty, partial_pnl_decimal, atr,
                     stage, entry_ofi_sign, last_price, killed, updated_at
              FROM flow_trade_state
              WHERE exchange = ? AND symbol = ?`,
@@ -3132,7 +3489,10 @@ export class PaperTradingRepositorySQLite implements PaperTradingRepositoryServi
           last_peak: number | null;
           exit_at: number | null;
           order_id: string | null;
-          capital: number;
+          capital_value: string;
+          peak_value: string | null;
+          partial_filled_qty: number | null;
+          partial_pnl_decimal: string | null;
           atr: number | null;
           stage: string | null;
           entry_ofi_sign: number | null;
@@ -3154,7 +3514,14 @@ export class PaperTradingRepositorySQLite implements PaperTradingRepositoryServi
           lastPeak: row.last_peak ?? null,
           exitAt: row.exit_at ?? null,
           orderId: row.order_id ?? null,
-          capital: row.capital,
+          capital: toNumber(new Decimal(row.capital_value)),
+          peakCapital:
+            row.peak_value === null
+              ? undefined
+              : toNumber(new Decimal(row.peak_value)),
+          peakCapitalDecimal: row.peak_value ?? undefined,
+          partialFilledQty: row.partial_filled_qty ?? undefined,
+          partialPnlDecimal: row.partial_pnl_decimal ?? undefined,
           atr: row.atr ?? null,
           stage: (row.stage as FlowTradeState["stage"]) ?? null,
           entryOfiSign: row.entry_ofi_sign ?? null,
@@ -3180,9 +3547,11 @@ export class PaperTradingRepositorySQLite implements PaperTradingRepositoryServi
           .query(
             `INSERT INTO flow_trade_state
              (exchange, symbol, side, entry_price, qty, entry_time, stop_price,
-              last_peak, exit_at, order_id, capital, atr, stage, entry_ofi_sign,
+              last_peak, exit_at, order_id, capital, capital_decimal,
+              peak_capital, peak_capital_decimal, partial_filled_qty,
+              partial_pnl_decimal, atr, stage, entry_ofi_sign,
               last_price, killed, updated_at)
-             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
              ON CONFLICT(exchange, symbol) DO UPDATE SET
                side = excluded.side,
                entry_price = excluded.entry_price,
@@ -3193,6 +3562,11 @@ export class PaperTradingRepositorySQLite implements PaperTradingRepositoryServi
                exit_at = excluded.exit_at,
                order_id = excluded.order_id,
                capital = excluded.capital,
+               capital_decimal = excluded.capital_decimal,
+               peak_capital = excluded.peak_capital,
+               peak_capital_decimal = excluded.peak_capital_decimal,
+               partial_filled_qty = excluded.partial_filled_qty,
+               partial_pnl_decimal = excluded.partial_pnl_decimal,
                atr = excluded.atr,
                stage = excluded.stage,
                entry_ofi_sign = excluded.entry_ofi_sign,
@@ -3212,6 +3586,17 @@ export class PaperTradingRepositorySQLite implements PaperTradingRepositoryServi
             state.exitAt,
             state.orderId,
             state.capital,
+            // Exact capital string: prefer the Decimal form the engine kept
+            // (finding 14), else the number's own string (never a rounded
+            // REAL round-trip).
+            state.capitalDecimal ?? String(state.capital),
+            state.peakCapital ?? null,
+            state.peakCapitalDecimal ??
+              (state.peakCapital === undefined
+                ? null
+                : String(state.peakCapital)),
+            state.partialFilledQty ?? null,
+            state.partialPnlDecimal ?? null,
             state.atr,
             state.stage,
             state.entryOfiSign,

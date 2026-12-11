@@ -342,6 +342,74 @@ describe("runLadderPaperTradingIteration (persistence + resume)", () => {
     expect(second.capital).toBeCloseTo(first.capital, 9);
   });
 
+  // PR #490 re-review finding 10: a committed close whose breaker apply
+  // failed left the persisted candle timestamp advanced, so the next
+  // iteration's "no new candle" early return skipped the drain forever.
+  // The drain now runs BEFORE the candle early returns.
+  it("drains pending notifications even when no new candle arrived", async () => {
+    const db = new Database(":memory:");
+    const repo = new PaperTradingRepositorySQLite(db);
+    const opts = baseOptions();
+    const candles = oscillatorSeries();
+    const gateway = {
+      fetchTick: () => Effect.fail({ reason: "not used" } as never),
+      fetchOHLCV: () => Effect.succeed(candles as Candle[]),
+      fetchOrderBook: () => Effect.fail({ reason: "not used" } as never),
+      fetchSymbols: () => Effect.fail({ reason: "not used" } as never),
+      fetchDemoSymbols: () => Effect.fail({ reason: "not used" } as never),
+      fetch24hrVolumes: () => Effect.succeed({}),
+      fetchFundingRates: () => Effect.succeed([]),
+    };
+    const { CircuitBreakerError } = await import("../risk/circuit-breaker.js");
+    const failingBreaker: CircuitBreakerService = {
+      recordTradeResult: () =>
+        Effect.fail(new CircuitBreakerError("disk full (test injection)")),
+      isOpen: () => Effect.succeed(false),
+      getReason: () => Effect.succeed(""),
+      currentDailyLossPct: () => Effect.succeed(0),
+      reset: () => Effect.void,
+    };
+    const runWith = (breaker: CircuitBreakerService) =>
+      Effect.runPromise(
+        runLadderPaperTradingIteration(opts).pipe(
+          Effect.provideService(PaperTradingRepository, repo),
+          Effect.provideService(MarketDataGateway, gateway),
+          Effect.provideService(CircuitBreaker, breaker),
+        ),
+      );
+
+    // Iteration 1: close commits, breaker apply fails -> iteration fails,
+    // pending notification retained, candle timestamp already advanced.
+    await expect(runWith(failingBreaker)).rejects.toBeInstanceOf(
+      CircuitBreakerError,
+    );
+    const pending = await Effect.runPromise(
+      repo.listPendingBreakerNotifications(),
+    );
+    expect(pending).toHaveLength(1);
+
+    // Iteration 2: same candles (no new candle) with a healthy breaker —
+    // the pending notification must still drain this iteration.
+    const delivered: Array<{ pnl: number; date?: string }> = [];
+    const healthyBreaker: CircuitBreakerService = {
+      recordTradeResult: (pnl, _capital, _id, date) =>
+        Effect.sync(() => {
+          delivered.push({ pnl, date });
+        }),
+      isOpen: () => Effect.succeed(false),
+      getReason: () => Effect.succeed(""),
+      currentDailyLossPct: () => Effect.succeed(0),
+      reset: () => Effect.void,
+    };
+    const second = await runWith(healthyBreaker);
+    expect(second.note).toContain("no new candle");
+    expect(delivered).toHaveLength(1);
+    expect(delivered[0]!.date).toBe(pending[0]!.date);
+    expect(
+      await Effect.runPromise(repo.listPendingBreakerNotifications()),
+    ).toHaveLength(0);
+  });
+
   it("does not replay indicator warmup bars in forward-only mode", async () => {
     const db = new Database(":memory:");
     const repo = new PaperTradingRepositorySQLite(db);

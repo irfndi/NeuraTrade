@@ -33,6 +33,65 @@ describe("CircuitBreakerService", () => {
     expect(open).toBe(true);
   });
 
+  // PR #490 re-review finding 5: a notification committed before midnight
+  // but drained after must land on its ORIGINAL day. Yesterday's -2% halts
+  // yesterday only; today's breaker stays closed at 0%.
+  it("applies a replayed notification to its original UTC day, not today", async () => {
+    const db = freshDb();
+    const cb = makeCircuitBreakerService(db, 2);
+    const yesterday = new Date(Date.now() - 86_400_000)
+      .toISOString()
+      .slice(0, 10);
+    await Effect.runPromise(
+      cb.recordTradeResult(-20, 1000, "yesterday-loss", yesterday),
+    );
+    expect(await Effect.runPromise(cb.isOpen())).toBe(false);
+    expect(await Effect.runPromise(cb.currentDailyLossPct())).toBe(0);
+    const row = db
+      .query("SELECT daily_pnl, open FROM risk_circuit_breaker WHERE date = ?")
+      .get(yesterday) as { daily_pnl: number; open: number } | null;
+    expect(row?.open).toBe(1);
+    expect(row?.daily_pnl).toBe(-2);
+    // Replay is still idempotent against the original day.
+    await Effect.runPromise(
+      cb.recordTradeResult(-20, 1000, "yesterday-loss", yesterday),
+    );
+    const rowAfter = db
+      .query("SELECT daily_pnl FROM risk_circuit_breaker WHERE date = ?")
+      .get(yesterday) as { daily_pnl: number } | null;
+    expect(rowAfter?.daily_pnl).toBe(-2);
+  });
+
+  it("yesterday's profit does not offset today's losses", async () => {
+    const db = freshDb();
+    const cb = makeCircuitBreakerService(db, 2);
+    const yesterday = new Date(Date.now() - 86_400_000)
+      .toISOString()
+      .slice(0, 10);
+    await Effect.runPromise(
+      cb.recordTradeResult(30, 1000, "yesterday-profit", yesterday),
+    );
+    await Effect.runPromise(cb.recordTradeResult(-15, 1000));
+    expect(await Effect.runPromise(cb.currentDailyLossPct())).toBe(1.5);
+    expect(await Effect.runPromise(cb.isOpen())).toBe(false);
+  });
+
+  it("nonpositive-capital halt applies to the notification's original day", async () => {
+    const db = freshDb();
+    const cb = makeCircuitBreakerService(db, 2);
+    const yesterday = new Date(Date.now() - 86_400_000)
+      .toISOString()
+      .slice(0, 10);
+    await Effect.runPromise(
+      cb.recordTradeResult(-5, 0, "yesterday-zero-cap", yesterday),
+    );
+    expect(await Effect.runPromise(cb.isOpen())).toBe(false);
+    const row = db
+      .query("SELECT open FROM risk_circuit_breaker WHERE date = ?")
+      .get(yesterday) as { open: number } | null;
+    expect(row?.open).toBe(1);
+  });
+
   it("opens above threshold", async () => {
     const db = freshDb();
     const cb = makeCircuitBreakerService(db, 2);

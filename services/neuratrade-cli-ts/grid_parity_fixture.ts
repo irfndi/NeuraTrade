@@ -116,7 +116,7 @@ const repo: PaperTradingRepositoryService = {
   saveLadderState: () => Effect.succeed(undefined),
   recordFlowClose: () => Effect.void,
   recordLadderTrades: () => Effect.void,
-  recordLadderClose: () => Effect.void,
+  recordLadderClose: () => Effect.succeed([]),
   listPendingBreakerNotifications: () => Effect.succeed([]),
   deleteBreakerNotification: () => Effect.void,
   resetGridState: () =>
@@ -131,6 +131,12 @@ const repo: PaperTradingRepositoryService = {
     Effect.sync(() => {
       trades.push(t);
       state = next;
+      return {
+        id: t.id,
+        realizedPnl: t.capitalAfter.minus(t.capitalBefore),
+        startOfDayCapital: t.capitalBefore,
+        date: t.closedAt.toISOString().slice(0, 10),
+      };
     }),
   listRecentGridTrades: (ex: string, sym: string, tf: string) =>
     Effect.succeed(

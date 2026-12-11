@@ -565,6 +565,18 @@ still rest, so O1's safe-retry guarantee does NOT apply there — a blind
 retry can duplicate the resting order. Callers must re-check venue state
 before re-entering after `CANCEL_FAILED`.
 
+**Confirmed cancellation is NOT proof of no position (PR #490 re-review
+finding 9).** A partial fill can land after the adapter's last poll but
+before the cancel request completes. On the successful-cancel path the
+Bitget adapter (`bitget-futures.ts:277-282`) returns the "order cancelled"
+error WITHOUT rereading the fill — unlike the cancel-rejected path, which
+re-reads once (bitget-futures.ts:265-276). The ladder bar rollback then
+restores the pre-fill rung state, so a position the venue partially filled
+is locally invisible until the next reconciliation. Callers MUST reconcile
+fills (order detail / venue position) after a successful cancellation too,
+exactly as after `CANCEL_FAILED`; never treat a confirmed cancel alone as
+proof the venue is flat.
+
 ---
 
 ## SM-RECON — Grid live reconciliation

@@ -280,7 +280,7 @@ class InMemoryPaperRepository implements PaperTradingRepositoryService {
   }
 
   recordLadderClose() {
-    return Effect.void;
+    return Effect.succeed([]);
   }
 
   listPendingBreakerNotifications() {
@@ -301,6 +301,12 @@ class InMemoryPaperRepository implements PaperTradingRepositoryService {
     return Effect.sync(() => {
       this.gridTrades.push(trade);
       this.gridState = state;
+      return {
+        id: trade.id,
+        realizedPnl: trade.capitalAfter.minus(trade.capitalBefore),
+        startOfDayCapital: trade.capitalBefore,
+        date: trade.closedAt.toISOString().slice(0, 10),
+      };
     });
   }
 
