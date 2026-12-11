@@ -55,6 +55,7 @@
   "author": "NeuraTrade",
   "license": "MIT",
   "overrides": {
-    "sharp": ">=0.35.5"
+    "sharp": ">=0.35.5",
+    "ws": ">=8.23.0"
   }
 }
