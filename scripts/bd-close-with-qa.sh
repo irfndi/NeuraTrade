@@ -26,24 +26,45 @@ EVIDENCE="${EVIDENCE:-}"
 # Optional flag interface (original script): flags override env values.
 while [[ $# -gt 0 ]]; do
   case "$1" in
-    --unit)        UNIT="${2:-}"; shift 2 ;;
-    --integration) INTEGRATION="${2:-}"; shift 2 ;;
-    --e2e)         E2E="${2:-}"; shift 2 ;;
-    --coverage)    COVERAGE="${2:-}"; shift 2 ;;
-    --evidence)    EVIDENCE="${2:-}"; shift 2 ;;
-    --issue)       ISSUE_ID="${2:-}"; shift 2 ;;
-    *) printf "Unknown argument: %s\n" "$1" >&2; exit 1 ;;
+    --unit)
+      UNIT="${2:-}"
+      shift 2
+      ;;
+    --integration)
+      INTEGRATION="${2:-}"
+      shift 2
+      ;;
+    --e2e)
+      E2E="${2:-}"
+      shift 2
+      ;;
+    --coverage)
+      COVERAGE="${2:-}"
+      shift 2
+      ;;
+    --evidence)
+      EVIDENCE="${2:-}"
+      shift 2
+      ;;
+    --issue)
+      ISSUE_ID="${2:-}"
+      shift 2
+      ;;
+    *)
+      printf "Unknown argument: %s\n" "$1" >&2
+      exit 1
+      ;;
   esac
 done
 
 # Fail closed BEFORE any bd write: all fields required.
 missing=""
-[[ -n "$ISSUE_ID" ]]   || missing="$missing ISSUE_ID"
-[[ -n "$UNIT" ]]        || missing="$missing UNIT_TESTS"
+[[ -n "$ISSUE_ID" ]] || missing="$missing ISSUE_ID"
+[[ -n "$UNIT" ]] || missing="$missing UNIT_TESTS"
 [[ -n "$INTEGRATION" ]] || missing="$missing INTEGRATION_TESTS"
-[[ -n "$E2E" ]]         || missing="$missing E2E_TESTS"
-[[ -n "$COVERAGE" ]]    || missing="$missing COVERAGE_RESULT"
-[[ -n "$EVIDENCE" ]]    || missing="$missing EVIDENCE"
+[[ -n "$E2E" ]] || missing="$missing E2E_TESTS"
+[[ -n "$COVERAGE" ]] || missing="$missing COVERAGE_RESULT"
+[[ -n "$EVIDENCE" ]] || missing="$missing EVIDENCE"
 if [[ -n "$missing" ]]; then
   printf "bd-close-qa: refusing to close: missing required QA field(s):%s\n" "$missing" >&2
   exit 1
