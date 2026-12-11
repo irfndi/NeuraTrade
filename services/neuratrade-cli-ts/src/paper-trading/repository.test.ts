@@ -10,6 +10,10 @@ import type {
   LadderPaperTrade,
   PaperPosition,
 } from "./types.js";
+import {
+  freshLadderState,
+  type LadderPaperTradingOptions,
+} from "./ladder-engine.js";
 
 function assertLiveGridFillEvidence(
   loaded: readonly GridPaperTrade[],
@@ -515,6 +519,361 @@ describe("PaperTradingRepositorySQLite", () => {
         )
       ).toString(),
     ).toBe("1000");
+    db.close();
+  });
+
+  // PR #490 finding 4: paper/futures closes and ladder trades must anchor
+  // the day with PRE-trade capital inside their own transactions. Before
+  // the fix only grid/flow anchored, so a day whose first trade was a paper
+  // close had no baseline row and the loss was excluded from the daily
+  // check (later reads returned the already-reduced capital).
+  it("anchors start-of-day capital on closePosition and scaleOutPosition", async () => {
+    const position: PaperPosition = {
+      id: "anchor-pos-1",
+      exchange: "bitget-futures",
+      symbol: "BTC/USDT:USDT",
+      timeframe: "15m",
+      side: "long",
+      entryPrice: money("100"),
+      size: money("1"),
+      stopLoss: money("90"),
+      takeProfit: money("110"),
+      openedAt: new Date("2026-08-02T00:00:00.000Z"),
+      signalId: "sig-anchor-1",
+      scaledOut: false,
+      scaleOutPrice: money(0),
+    };
+    const closedAt = new Date("2026-08-02T01:00:00.000Z");
+    {
+      const db = new Database(":memory:");
+      const repository = new PaperTradingRepositorySQLite(db);
+      await Effect.runPromise(repository.ensureTables());
+      await Effect.runPromise(repository.saveOpenPosition(position));
+      await Effect.runPromise(
+        repository.closePosition(
+          position,
+          money("95"),
+          "stop_loss",
+          closedAt,
+          money("1000"),
+        ),
+      );
+      expect(
+        (
+          await Effect.runPromise(
+            repository.getStartOfDayCapital(closedAt, money("995")),
+          )
+        ).toString(),
+      ).toBe("1000");
+      db.close();
+    }
+    {
+      const db = new Database(":memory:");
+      const repository = new PaperTradingRepositorySQLite(db);
+      await Effect.runPromise(repository.ensureTables());
+      await Effect.runPromise(repository.saveOpenPosition(position));
+      await Effect.runPromise(
+        repository.scaleOutPosition(
+          position,
+          money("95"),
+          50,
+          closedAt,
+          money("1000"),
+        ),
+      );
+      expect(
+        (
+          await Effect.runPromise(
+            repository.getStartOfDayCapital(closedAt, money("997.5")),
+          )
+        ).toString(),
+      ).toBe("1000");
+      db.close();
+    }
+  });
+
+  it("anchors start-of-day capital on recordLadderTrades", async () => {
+    const db = new Database(":memory:");
+    const repository = new PaperTradingRepositorySQLite(db);
+    await Effect.runPromise(repository.ensureTables());
+    const closedAt = new Date("2026-08-20T00:15:00.000Z");
+    await Effect.runPromise(
+      repository.recordLadderTrades([
+        {
+          id: "ladder-anchor-1",
+          exchange: "bybit-futures",
+          symbol: "ENA/USDT:USDT",
+          timeframe: "15m",
+          side: "long",
+          rungIndex: 1,
+          entryPrice: money("100"),
+          exitPrice: money("95"),
+          capitalBefore: money("1000"),
+          capitalAfter: money("995"),
+          pnl: money("-5"),
+          pnlPct: money("-0.5"),
+          exitReason: "stop",
+          openedAt: new Date("2026-08-20T00:00:00.000Z"),
+          closedAt,
+        },
+      ]),
+    );
+    expect(
+      (
+        await Effect.runPromise(
+          repository.getStartOfDayCapital(closedAt, money("995")),
+        )
+      ).toString(),
+    ).toBe("1000");
+    db.close();
+  });
+
+  // PR #490 finding 1 (repository half): recordGridExit commits a pending
+  // breaker notification in the same transaction as the exit, baseline =
+  // anchored start-of-day capital, pnl = capitalAfter - capitalBefore.
+  it("recordGridExit writes the pending breaker notification atomically", async () => {
+    const db = new Database(":memory:");
+    const repository = new PaperTradingRepositorySQLite(db);
+    await Effect.runPromise(repository.ensureTables());
+    const closedAt = new Date();
+    const flatState: GridPaperState = {
+      exchange: "bitget-futures",
+      symbol: "BTC/USDT:USDT",
+      timeframe: "15m",
+      capital: money("980"),
+      peakCapital: money("1000"),
+      paused: 0,
+      side: null,
+      entryPrice: money(0),
+      gridStepPct: 1,
+      gridMaxGrids: 2,
+      gridPauseAfterLossBars: 0,
+      feePct: 0.2,
+      slippageBps: 5,
+      trendFilterPeriod: 10,
+      maxPositionPct: 100,
+      maxDrawdownPct: 100,
+      leverage: 1,
+      killed: false,
+      lastTimestamp: closedAt,
+      updatedAt: closedAt,
+    };
+    await Effect.runPromise(
+      repository.recordGridExit(
+        {
+          id: "grid-pending-1",
+          exchange: "bitget-futures",
+          symbol: "BTC/USDT:USDT",
+          timeframe: "15m",
+          side: "long",
+          entryPrice: money("70000"),
+          exitPrice: money("69900"),
+          capitalBefore: money("1000"),
+          capitalAfter: money("980"),
+          pnlPct: money("-2"),
+          exitReason: "stop",
+          openedAt: new Date(closedAt.getTime() - 3_600_000),
+          closedAt,
+        },
+        flatState,
+      ),
+    );
+    const pending = await Effect.runPromise(
+      repository.listPendingBreakerNotifications(),
+    );
+    expect(pending).toHaveLength(1);
+    expect(pending[0]?.id).toBe("grid-pending-1");
+    expect(pending[0]?.realizedPnl.toString()).toBe("-20");
+    expect(pending[0]?.startOfDayCapital.toString()).toBe("1000");
+    await Effect.runPromise(
+      repository.deleteBreakerNotification("grid-pending-1"),
+    );
+    expect(
+      await Effect.runPromise(repository.listPendingBreakerNotifications()),
+    ).toHaveLength(0);
+    db.close();
+  });
+
+  // PR #490 finding 3: recordLadderClose commits state + trades + anchor +
+  // pending notification together; a provenance failure rolls back all of
+  // it, so the state can never advance past an unrecorded close.
+  it("recordLadderClose is atomic across state, trades, anchor and pending", async () => {
+    const db = new Database(":memory:");
+    const repository = new PaperTradingRepositorySQLite(db);
+    await Effect.runPromise(repository.ensureTables());
+    const options: LadderPaperTradingOptions = {
+      exchange: "bybit-futures",
+      symbol: "ENA/USDT:USDT",
+      timeframe: "15m",
+      rungs: 2,
+      gridStepPct: 1,
+      gridMaxGrids: 5,
+      gridPauseAfterLossBars: 0,
+      feePct: 0.05,
+      slippageBps: 0,
+      initialCapital: 1000,
+      trendFilterPeriod: 0,
+      leverage: 1,
+    };
+    const closedAt = new Date("2026-08-20T00:15:00.000Z");
+    const prior = freshLadderState(options);
+    await Effect.runPromise(repository.saveLadderState(prior));
+    const goodTrade: LadderPaperTrade = {
+      id: "ladder-atomic-1",
+      exchange: "bybit-futures",
+      symbol: "ENA/USDT:USDT",
+      timeframe: "15m",
+      side: "long",
+      rungIndex: 1,
+      entryPrice: money("100"),
+      exitPrice: money("95"),
+      capitalBefore: money("1000"),
+      capitalAfter: money("995"),
+      pnl: money("-5"),
+      pnlPct: money("-0.5"),
+      exitReason: "stop",
+      openedAt: new Date("2026-08-20T00:00:00.000Z"),
+      closedAt,
+    };
+    const next = {
+      ...prior,
+      capital: money("995"),
+      lastTimestamp: closedAt,
+      updatedAt: closedAt,
+    };
+    await Effect.runPromise(
+      repository.recordLadderClose(
+        next,
+        [goodTrade],
+        money("-5"),
+        "ladder:ladder-atomic-1",
+      ),
+    );
+    const loaded = await Effect.runPromise(
+      repository.getLadderState(
+        options.exchange,
+        options.symbol,
+        options.timeframe,
+      ),
+    );
+    expect(loaded?.capital.toString()).toBe("995");
+    expect(
+      (
+        await Effect.runPromise(
+          repository.getStartOfDayCapital(closedAt, money("995")),
+        )
+      ).toString(),
+    ).toBe("1000");
+    const pending = await Effect.runPromise(
+      repository.listPendingBreakerNotifications(),
+    );
+    expect(pending.map((p) => p.id)).toEqual(["ladder:ladder-atomic-1"]);
+
+    // A failing commit (live trade without provenance) must persist
+    // NOTHING: state stays at the last good commit, no new trade row, no
+    // new pending notification — the bar can be replayed whole.
+    const badTrade: LadderPaperTrade = {
+      ...goodTrade,
+      id: "ladder-atomic-bad",
+      executionEnvironment: "bitget-live",
+      strategyConfigFingerprint: undefined,
+      closedAt: new Date(closedAt.getTime() + 900_000),
+    };
+    const failed = await Effect.runPromise(
+      repository
+        .recordLadderClose(
+          { ...next, capital: money("900") },
+          [badTrade],
+          money("-95"),
+          "ladder:ladder-atomic-bad",
+        )
+        .pipe(Effect.result),
+    );
+    expect(failed._tag).toBe("Failure");
+    const afterFailure = await Effect.runPromise(
+      repository.getLadderState(
+        options.exchange,
+        options.symbol,
+        options.timeframe,
+      ),
+    );
+    expect(afterFailure?.capital.toString()).toBe("995");
+    expect(
+      (
+        db.query("SELECT COUNT(*) AS n FROM ladder_paper_trades").get() as {
+          n: number;
+        }
+      ).n,
+    ).toBe(1);
+    expect(
+      await Effect.runPromise(repository.listPendingBreakerNotifications()),
+    ).toHaveLength(1);
+    db.close();
+  });
+
+  // PR #490 finding 5: recordFlowClose persists a flat state carrying
+  // capitalAfter; two consecutive losses book 1000→990 then 990→980, not
+  // 1000→990 twice (the old delete reset the account to opts.capital).
+  it("recordFlowClose persists flat state with capitalAfter", async () => {
+    const db = new Database(":memory:");
+    const repository = new PaperTradingRepositorySQLite(db);
+    await Effect.runPromise(repository.ensureTables());
+    const closedAt = new Date();
+    await Effect.runPromise(
+      repository.saveFlowTradeState({
+        exchange: "bybit-futures",
+        symbol: "BTCUSDT",
+        side: "LONG",
+        entryPrice: 60_000,
+        qty: 0.01,
+        entryTime: closedAt.getTime() - 600_000,
+        stopPrice: 59_000,
+        lastPeak: 60_100,
+        exitAt: closedAt.getTime() + 600_000,
+        orderId: "entry-1",
+        capital: 1000,
+        atr: 100,
+        stage: "initial",
+        entryOfiSign: 1,
+        lastPrice: 59_700,
+        killed: false,
+        updatedAt: closedAt.getTime() - 600_000,
+      }),
+    );
+    const close = (id: string, before: number, after: number) =>
+      repository.recordFlowClose(
+        {
+          id,
+          exchange: "bybit-futures",
+          symbol: "BTCUSDT",
+          timeframe: "5m",
+          side: "LONG",
+          entryPrice: 60_000,
+          exitPrice: 59_700,
+          qty: 0.01,
+          capitalBefore: before,
+          capitalAfter: after,
+          pnl: after - before,
+          pnlPct: ((after - before) / before) * 100,
+          exitReason: "stop",
+          openedAt: new Date(closedAt.getTime() - 600_000),
+          closedAt,
+        },
+        "bybit-futures",
+        "BTCUSDT",
+      );
+    await Effect.runPromise(close("flow-flat-1", 1000, 990));
+    const afterFirst = await Effect.runPromise(
+      repository.getFlowTradeState("bybit-futures", "BTCUSDT"),
+    );
+    expect(afterFirst).not.toBeNull();
+    expect(afterFirst?.side).toBeNull();
+    expect(afterFirst?.capital).toBe(990);
+    await Effect.runPromise(close("flow-flat-2", 990, 980));
+    const afterSecond = await Effect.runPromise(
+      repository.getFlowTradeState("bybit-futures", "BTCUSDT"),
+    );
+    expect(afterSecond?.capital).toBe(980);
     db.close();
   });
 

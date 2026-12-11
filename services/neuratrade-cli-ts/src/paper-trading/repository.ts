@@ -309,6 +309,14 @@ export interface WatchlistEntry {
   readonly updatedAt: Date;
 }
 
+/** One committed exit whose circuit-breaker notification is not yet drained. */
+export interface BreakerNotificationPending {
+  readonly id: string;
+  readonly realizedPnl: Decimal;
+  readonly startOfDayCapital: Decimal;
+  readonly date: string;
+}
+
 export interface PaperTradingRepositoryService {
   readonly ensureTables: () => Effect.Effect<
     void,
@@ -327,12 +335,24 @@ export interface PaperTradingRepositoryService {
     exitPrice: Decimal,
     exitReason: PaperTrade["exitReason"],
     closedAt: Date,
+    /**
+     * Capital BEFORE this trade. The close transaction anchors the UTC
+     * day's opening capital with it (first-anchor-wins) so a day whose
+     * first trade is a paper/futures close still has a baseline — without
+     * this, getStartOfDayCapital returns the post-trade capital and the
+     * loss vanishes from the daily check (PR #490 finding 4). Optional
+     * only for direct repository callers; when omitted the persisted
+     * portfolio capital (still pre-trade inside this transaction) is used.
+     */
+    preTradeCapital?: Decimal,
   ) => Effect.Effect<PaperTrade, PaperTradingRepositoryError, never>;
   readonly scaleOutPosition: (
     position: PaperPosition,
     exitPrice: Decimal,
     scaleOutPct: number,
     closedAt: Date,
+    /** See closePosition: pre-trade capital used to anchor the day. */
+    preTradeCapital?: Decimal,
   ) => Effect.Effect<
     { readonly trade: PaperTrade; readonly updatedPosition: PaperPosition },
     PaperTradingRepositoryError,
@@ -367,11 +387,14 @@ export interface PaperTradingRepositoryService {
   ) => Effect.Effect<Decimal, PaperTradingRepositoryError, never>;
 
   /**
-   * Record a flow-trade exit and clear the flow state in ONE transaction.
-   * Returns the row it wrote so the caller can keep its in-memory capital in
-   * step with the ledger (state-machines.md RISK-03).
+   * Record a flow-trade exit and persist the FLAT flow state (with
+   * `capitalAfter`) in ONE transaction. Required, not optional: the close
+   * used to delete the only persisted account state, so the next iteration
+   * reloaded the configured opening capital and booked 1000→990 twice
+   * (PR #490 finding 5). Returns void; the caller keeps its in-memory state
+   * in step via the same capitalAfter it wrote into the trade row.
    */
-  readonly recordFlowClose?: (
+  readonly recordFlowClose: (
     trade: FlowTradeRecord,
     exchange: string,
     symbol: string,
@@ -454,9 +477,46 @@ export interface PaperTradingRepositoryService {
     state: LadderPaperState,
   ) => Effect.Effect<void, PaperTradingRepositoryError, never>;
 
-  /** Persist ladder close events. Optional for minimal test doubles. */
-  readonly recordLadderTrades?: (
+  /**
+   * Persist ladder close events (and anchor the day — see recordLadderClose).
+   * Required: a close that cannot be recorded must fail loudly, never be
+   * silently skipped by an `!== undefined` check (PR #490 finding 11).
+   */
+  readonly recordLadderTrades: (
     trades: readonly LadderPaperTrade[],
+  ) => Effect.Effect<void, PaperTradingRepositoryError, never>;
+
+  /**
+   * Atomically persist a ladder bar's resulting state, its close trade rows,
+   * the day anchor, and a pending circuit-breaker notification (PR #490
+   * finding 3). The pre-fix order (state first, trades second) lost the
+   * close accounting when the trade write failed: the committed state
+   * advanced past the candle, the breaker was never notified, and the loss
+   * could never trip the daily halt. `breakerPnl`/`notificationId` describe
+   * the pending notification the engine drains into the breaker right after
+   * this commit (idempotently — see CircuitBreaker.recordTradeResult).
+   */
+  readonly recordLadderClose: (
+    state: LadderPaperState,
+    trades: readonly LadderPaperTrade[],
+    breakerPnl: Decimal,
+    notificationId: string,
+  ) => Effect.Effect<void, PaperTradingRepositoryError, never>;
+
+  /**
+   * Pending circuit-breaker notifications written inside grid/ladder close
+   * transactions. Engines drain these at iteration start (and immediately
+   * after their own close) so a breaker write failure after the exit commit
+   * still reaches the breaker on the next iteration instead of drifting
+   * permanently (PR #490 findings 1 and 3).
+   */
+  readonly listPendingBreakerNotifications: () => Effect.Effect<
+    readonly BreakerNotificationPending[],
+    PaperTradingRepositoryError,
+    never
+  >;
+  readonly deleteBreakerNotification: (
+    id: string,
   ) => Effect.Effect<void, PaperTradingRepositoryError, never>;
 
   /** Persist one symbol's bounded cash partition in a shared ladder portfolio. */
@@ -644,6 +704,19 @@ CREATE TABLE IF NOT EXISTS paper_start_of_day_capital (
   start_capital REAL NOT NULL,
   start_capital_decimal TEXT,
   updated_at DATETIME NOT NULL
+);
+
+-- Outbox for circuit-breaker notifications: grid/ladder close transactions
+-- insert one row here atomically with the trade row; the engine applies it
+-- to the breaker (idempotently, by id) and deletes it. A crash between the
+-- commit and the apply replays on the next iteration instead of losing the
+-- daily-loss accumulation (PR #490 findings 1 and 3).
+CREATE TABLE IF NOT EXISTS breaker_notifications_pending (
+  id TEXT PRIMARY KEY,
+  realized_pnl_decimal TEXT NOT NULL,
+  start_of_day_capital_decimal TEXT NOT NULL,
+  date TEXT NOT NULL,
+  created_at DATETIME NOT NULL
 );
 
 CREATE TABLE IF NOT EXISTS grid_paper_state (
@@ -1307,6 +1380,7 @@ export class PaperTradingRepositorySQLite implements PaperTradingRepositoryServi
     exitPrice: Decimal,
     exitReason: PaperTrade["exitReason"],
     closedAt: Date,
+    preTradeCapital?: Decimal,
   ): Effect.Effect<PaperTrade, PaperTradingRepositoryError, never> {
     return Effect.try({
       try: () => {
@@ -1322,8 +1396,18 @@ export class PaperTradingRepositorySQLite implements PaperTradingRepositoryServi
         const tradeId = `paper-trade-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
 
         // Wrap trade insertion and position deletion in a transaction so the
-        // close is atomic.
+        // close is atomic. The day anchor lands in the same transaction with
+        // the PRE-trade capital (PR #490 finding 4): without it, a day whose
+        // first trade is this close has no baseline row, and later reads
+        // return the already-reduced capital, excluding this loss.
         this.db.transaction(() => {
+          const anchorCapital = preTradeCapital ?? this.portfolioCapitalValue();
+          if (anchorCapital !== null) {
+            this.ensureStartOfDayCapital(
+              closedAt.toISOString().slice(0, 10),
+              anchorCapital,
+            );
+          }
           const insert = this.db.query(
             `INSERT INTO paper_trades
              (id, exchange, symbol, timeframe, side, entry_price, exit_price, size, pnl, pnl_pct,
@@ -1386,6 +1470,7 @@ export class PaperTradingRepositorySQLite implements PaperTradingRepositoryServi
     exitPrice: Decimal,
     scaleOutPct: number,
     closedAt: Date,
+    preTradeCapital?: Decimal,
   ): Effect.Effect<
     { readonly trade: PaperTrade; readonly updatedPosition: PaperPosition },
     PaperTradingRepositoryError,
@@ -1411,6 +1496,15 @@ export class PaperTradingRepositorySQLite implements PaperTradingRepositoryServi
         const tradeId = `paper-trade-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
 
         this.db.transaction(() => {
+          // Anchor the day with pre-trade capital, same as closePosition
+          // (PR #490 finding 4).
+          const anchorCapital = preTradeCapital ?? this.portfolioCapitalValue();
+          if (anchorCapital !== null) {
+            this.ensureStartOfDayCapital(
+              closedAt.toISOString().slice(0, 10),
+              anchorCapital,
+            );
+          }
           const insert = this.db.query(
             `INSERT INTO paper_trades
              (id, exchange, symbol, timeframe, side, entry_price, exit_price, size, pnl, pnl_pct,
@@ -1954,26 +2048,31 @@ export class PaperTradingRepositorySQLite implements PaperTradingRepositoryServi
     });
   }
 
+  /** Upsert the ladder state row. Caller supplies the transaction boundary. */
+  private upsertLadderStateRow(state: LadderPaperState): void {
+    this.db
+      .query(
+        `INSERT INTO ladder_paper_state (exchange, symbol, timeframe, state_json, updated_at)
+         VALUES (?, ?, ?, ?, ?)
+         ON CONFLICT(exchange, symbol, timeframe) DO UPDATE SET
+           state_json = excluded.state_json,
+           updated_at = excluded.updated_at`,
+      )
+      .run(
+        state.exchange,
+        state.symbol,
+        state.timeframe,
+        JSON.stringify(state),
+        state.updatedAt.toISOString(),
+      );
+  }
+
   saveLadderState(
     state: LadderPaperState,
   ): Effect.Effect<void, PaperTradingRepositoryError, never> {
     return Effect.try({
       try: () => {
-        this.db
-          .query(
-            `INSERT INTO ladder_paper_state (exchange, symbol, timeframe, state_json, updated_at)
-             VALUES (?, ?, ?, ?, ?)
-             ON CONFLICT(exchange, symbol, timeframe) DO UPDATE SET
-               state_json = excluded.state_json,
-               updated_at = excluded.updated_at`,
-          )
-          .run(
-            state.exchange,
-            state.symbol,
-            state.timeframe,
-            JSON.stringify(state),
-            state.updatedAt.toISOString(),
-          );
+        this.upsertLadderStateRow(state);
       },
       catch: (err) =>
         new PaperTradingRepositoryError(
@@ -2202,49 +2301,164 @@ export class PaperTradingRepositorySQLite implements PaperTradingRepositoryServi
     });
   }
 
-  recordLadderTrades(
+  /**
+   * Provenance guard (mirrors the grid path): a LIVE trade without a
+   * strategy fingerprint can never pass the readiness gate, so recording
+   * it would silently dilute the evidence pool with untagged rows.
+   * Returns the violation message, or undefined when all trades are clean.
+   */
+  private ladderProvenanceViolation(
     trades: readonly LadderPaperTrade[],
-  ): Effect.Effect<void, PaperTradingRepositoryError, never> {
-    if (trades.length === 0) return Effect.succeed(undefined);
-    // Provenance guard (mirrors the grid path): a LIVE trade without a
-    // strategy fingerprint can never pass the readiness gate, so recording
-    // it would silently dilute the evidence pool with untagged rows.
+  ): string | undefined {
     for (const trade of trades) {
       if (
         trade.executionEnvironment?.endsWith("-live") &&
         !trade.strategyConfigFingerprint
       ) {
-        return Effect.fail(
-          new PaperTradingRepositoryError(
-            `Refusing to record live ladder trade ${trade.id}: missing strategy_config_fingerprint (provenance)`,
-          ),
-        );
+        return `Refusing to record live ladder trade ${trade.id}: missing strategy_config_fingerprint (provenance)`;
       }
+    }
+    return undefined;
+  }
+
+  /** Insert one ladder trade row (idempotent). Caller supplies the transaction. */
+  private insertLadderTradeRow(trade: LadderPaperTrade): void {
+    this.db
+      .query(
+        `INSERT OR IGNORE INTO ladder_paper_trades
+         (id, exchange, symbol, timeframe, side, rung_index,
+          entry_price, exit_price, capital_before, capital_after, pnl, pnl_pct,
+          entry_price_decimal, exit_price_decimal, capital_before_decimal,
+          capital_after_decimal, pnl_decimal, pnl_pct_decimal,
+          exit_reason, opened_at, closed_at,
+          strategy_config_fingerprint, cohort_id, candidate_lock_at,
+          dataset_cutoff_at, entry_opened_at, execution_environment,
+          fill_source, entry_order_id, exit_order_id,
+          entry_filled_qty, entry_filled_qty_decimal,
+          exit_filled_qty, exit_filled_qty_decimal,
+          entry_fee, entry_fee_decimal, exit_fee, exit_fee_decimal)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      )
+      .run(...ladderTradeRow(trade));
+  }
+
+  recordLadderTrades(
+    trades: readonly LadderPaperTrade[],
+  ): Effect.Effect<void, PaperTradingRepositoryError, never> {
+    if (trades.length === 0) return Effect.succeed(undefined);
+    const violation = this.ladderProvenanceViolation(trades);
+    if (violation !== undefined) {
+      return Effect.fail(new PaperTradingRepositoryError(violation));
     }
     return Effect.try({
       try: () => {
-        const insert = this.db.query(
-          `INSERT OR IGNORE INTO ladder_paper_trades
-           (id, exchange, symbol, timeframe, side, rung_index,
-            entry_price, exit_price, capital_before, capital_after, pnl, pnl_pct,
-            entry_price_decimal, exit_price_decimal, capital_before_decimal,
-            capital_after_decimal, pnl_decimal, pnl_pct_decimal,
-            exit_reason, opened_at, closed_at,
-            strategy_config_fingerprint, cohort_id, candidate_lock_at,
-            dataset_cutoff_at, entry_opened_at, execution_environment,
-            fill_source, entry_order_id, exit_order_id,
-            entry_filled_qty, entry_filled_qty_decimal,
-            exit_filled_qty, exit_filled_qty_decimal,
-            entry_fee, entry_fee_decimal, exit_fee, exit_fee_decimal)
-           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-        );
         this.db.transaction(() => {
-          for (const trade of trades) insert.run(...ladderTradeRow(trade));
+          // Anchor the day with the first trade's pre-trade capital in the
+          // same transaction (PR #490 finding 4) — a ladder-only day must
+          // still get a baseline, or the close's loss is excluded from the
+          // daily-loss check the breaker/guard compute against it.
+          this.ensureStartOfDayCapital(
+            trades[0].closedAt.toISOString().slice(0, 10),
+            trades[0].capitalBefore,
+          );
+          for (const trade of trades) this.insertLadderTradeRow(trade);
         })();
       },
       catch: (err) =>
         new PaperTradingRepositoryError(
           `Failed to record ladder paper trades: ${err instanceof Error ? err.message : String(err)}`,
+          err,
+        ),
+    });
+  }
+
+  /**
+   * Atomically persist the ladder state, its close rows, the day anchor, and
+   * the pending breaker notification (PR #490 finding 3). Any failure rolls
+   * the whole bar back, so the committed state can never advance past a
+   * candle whose closes were not recorded.
+   */
+  recordLadderClose(
+    state: LadderPaperState,
+    trades: readonly LadderPaperTrade[],
+    breakerPnl: Decimal,
+    notificationId: string,
+  ): Effect.Effect<void, PaperTradingRepositoryError, never> {
+    return Effect.try({
+      try: () => {
+        this.db.transaction(() => {
+          const violation = this.ladderProvenanceViolation(trades);
+          if (violation !== undefined) throw new Error(violation);
+          for (const trade of trades) this.insertLadderTradeRow(trade);
+          this.upsertLadderStateRow(state);
+          if (trades.length > 0) {
+            const dateKey = trades[0].closedAt.toISOString().slice(0, 10);
+            this.ensureStartOfDayCapital(dateKey, trades[0].capitalBefore);
+            const baseline =
+              this.startOfDayCapitalValue(dateKey) ?? trades[0].capitalBefore;
+            this.insertBreakerNotification(
+              notificationId,
+              breakerPnl,
+              baseline,
+              dateKey,
+            );
+          }
+        })();
+      },
+      catch: (err) =>
+        new PaperTradingRepositoryError(
+          `Failed to record ladder close: ${err instanceof Error ? err.message : String(err)}`,
+          err,
+        ),
+    });
+  }
+
+  listPendingBreakerNotifications(): Effect.Effect<
+    readonly BreakerNotificationPending[],
+    PaperTradingRepositoryError,
+    never
+  > {
+    return Effect.try({
+      try: () => {
+        const rows = this.db
+          .query(
+            `SELECT id, realized_pnl_decimal, start_of_day_capital_decimal, date
+             FROM breaker_notifications_pending
+             ORDER BY rowid`,
+          )
+          .all() as Array<{
+          id: string;
+          realized_pnl_decimal: string;
+          start_of_day_capital_decimal: string;
+          date: string;
+        }>;
+        return rows.map((r) => ({
+          id: r.id,
+          realizedPnl: new Decimal(r.realized_pnl_decimal),
+          startOfDayCapital: new Decimal(r.start_of_day_capital_decimal),
+          date: r.date,
+        }));
+      },
+      catch: (err) =>
+        new PaperTradingRepositoryError(
+          `Failed to list pending breaker notifications: ${err instanceof Error ? err.message : String(err)}`,
+          err,
+        ),
+    });
+  }
+
+  deleteBreakerNotification(
+    id: string,
+  ): Effect.Effect<void, PaperTradingRepositoryError, never> {
+    return Effect.try({
+      try: () => {
+        this.db
+          .query("DELETE FROM breaker_notifications_pending WHERE id = ?")
+          .run(id);
+      },
+      catch: (err) =>
+        new PaperTradingRepositoryError(
+          `Failed to delete breaker notification ${id}: ${err instanceof Error ? err.message : String(err)}`,
           err,
         ),
     });
@@ -2392,6 +2606,54 @@ export class PaperTradingRepositorySQLite implements PaperTradingRepositoryServi
    * first trade" for every engine, and DO NOTHING keeps the first trade of
    * the day authoritative.
    */
+  /** Persisted portfolio capital, or null when no portfolio row exists yet. */
+  private portfolioCapitalValue(): Decimal | null {
+    const row = this.db
+      .query(
+        `SELECT COALESCE(capital_decimal, CAST(capital AS TEXT)) AS capital_value
+         FROM paper_portfolio WHERE id = 1`,
+      )
+      .get() as { capital_value: string } | null;
+    return row ? new Decimal(row.capital_value) : null;
+  }
+
+  /** The anchored start-of-day capital for a date key, or null when unanchored. */
+  private startOfDayCapitalValue(dateKey: string): Decimal | null {
+    const row = this.db
+      .query(
+        `SELECT COALESCE(start_capital_decimal, CAST(start_capital AS TEXT)) AS start_capital_value
+         FROM paper_start_of_day_capital WHERE date = ?`,
+      )
+      .get(dateKey) as { start_capital_value: string } | null;
+    return row ? new Decimal(row.start_capital_value) : null;
+  }
+
+  /**
+   * Insert a pending breaker notification. Caller supplies the transaction
+   * boundary (a grid/ladder close commit). INSERT OR IGNORE keeps a replayed
+   * close from duplicating the outbox row.
+   */
+  private insertBreakerNotification(
+    id: string,
+    realizedPnl: Decimal,
+    startOfDayCapital: Decimal,
+    dateKey: string,
+  ): void {
+    this.db
+      .query(
+        `INSERT OR IGNORE INTO breaker_notifications_pending
+         (id, realized_pnl_decimal, start_of_day_capital_decimal, date, created_at)
+         VALUES (?, ?, ?, ?, ?)`,
+      )
+      .run(
+        id,
+        realizedPnl.toString(),
+        startOfDayCapital.toString(),
+        dateKey,
+        new Date().toISOString(),
+      );
+  }
+
   private ensureStartOfDayCapital(
     dateKey: string,
     capitalBefore: Decimal,
@@ -2427,9 +2689,20 @@ export class PaperTradingRepositorySQLite implements PaperTradingRepositoryServi
         this.db.transaction(() => {
           this.insertGridTradeRow(trade);
           this.upsertGridStateRow(state);
-          this.ensureStartOfDayCapital(
-            trade.closedAt.toISOString().slice(0, 10),
-            trade.capitalBefore,
+          const dateKey = trade.closedAt.toISOString().slice(0, 10);
+          this.ensureStartOfDayCapital(dateKey, trade.capitalBefore);
+          // Durably link the breaker accounting to this committed exit
+          // (PR #490 finding 1): the pending row lands in the SAME
+          // transaction, so a breaker write failure after this commit can
+          // be replayed by the next iteration's drain instead of losing
+          // the loss (and its halt) permanently.
+          const baseline =
+            this.startOfDayCapitalValue(dateKey) ?? trade.capitalBefore;
+          this.insertBreakerNotification(
+            trade.id,
+            trade.capitalAfter.minus(trade.capitalBefore),
+            baseline,
+            dateKey,
           );
         })();
       },
@@ -2742,12 +3015,16 @@ export class PaperTradingRepositorySQLite implements PaperTradingRepositoryServi
   }
 
   /**
-   * Record a flow-trade exit and clear the flow state in ONE transaction.
+   * Record a flow-trade exit and persist the FLAT flow state in ONE
+   * transaction.
    *
    * The close used to send the venue order and then delete the state row with
    * no history behind it, so the engine had no realized PnL, no trade count,
    * and no way to tell a restart from a fresh account (state-machines.md
-   * RISK-03).
+   * RISK-03). Deleting the row ALSO deleted the updated capital: the next
+   * iteration fell back to the configured opening capital and booked
+   * 1000→990 twice for two 10-unit losses (PR #490 finding 5). The flat row
+   * written here carries `capitalAfter` as the account's persisted capital.
    */
   recordFlowClose(
     trade: FlowTradeRecord,
@@ -2782,11 +3059,40 @@ export class PaperTradingRepositorySQLite implements PaperTradingRepositoryServi
               trade.openedAt.toISOString(),
               trade.closedAt.toISOString(),
             );
+          // Flat state, NOT a delete: capitalAfter stays the persisted
+          // account capital so the next iteration reloads it instead of
+          // resetting to the configured opening capital (finding 5).
           this.db
             .query(
-              "DELETE FROM flow_trade_state WHERE exchange = ? AND symbol = ?",
+              `INSERT INTO flow_trade_state
+               (exchange, symbol, side, entry_price, qty, entry_time, stop_price,
+                last_peak, exit_at, order_id, capital, atr, stage, entry_ofi_sign,
+                last_price, killed, updated_at)
+               VALUES (?, ?, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, ?, NULL, NULL, NULL, ?, 0, ?)
+               ON CONFLICT(exchange, symbol) DO UPDATE SET
+                 side = NULL,
+                 entry_price = NULL,
+                 qty = NULL,
+                 entry_time = NULL,
+                 stop_price = NULL,
+                 last_peak = NULL,
+                 exit_at = NULL,
+                 order_id = NULL,
+                 capital = excluded.capital,
+                 atr = NULL,
+                 stage = NULL,
+                 entry_ofi_sign = NULL,
+                 last_price = excluded.last_price,
+                 killed = 0,
+                 updated_at = excluded.updated_at`,
             )
-            .run(exchange, symbol);
+            .run(
+              exchange,
+              symbol,
+              trade.capitalAfter,
+              trade.exitPrice,
+              trade.closedAt.getTime(),
+            );
           this.ensureStartOfDayCapital(
             trade.closedAt.toISOString().slice(0, 10),
             money(trade.capitalBefore),

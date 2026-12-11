@@ -271,6 +271,7 @@ function handlePaperScaleOut(
       exitPrice,
       options.scaleOutPct,
       currentCandle.timestamp,
+      state.capital,
     );
     const exitFee = exitPrice
       .times(scaleOut.trade.size)
@@ -333,6 +334,7 @@ function handlePaperClose(
       exitPrice,
       exitReason,
       currentCandle.timestamp,
+      state.capital,
     );
     const capital = state.capital.plus(trade.pnl).minus(exitFee);
     const peakCapital = Decimal.max(state.peakCapital, capital);

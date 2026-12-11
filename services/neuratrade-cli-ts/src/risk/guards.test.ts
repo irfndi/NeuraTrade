@@ -266,19 +266,24 @@ describe("makeRiskGuard", () => {
     expect(overLimit.violations.some((v) => v.includes("drawdown"))).toBe(true);
   });
 
-  it("allows daily loss exactly at the max and blocks just over", async () => {
+  // Daily loss uses `>=` (unlike drawdown/position-size above): the circuit
+  // breaker latches at exactly the limit, so the guard must not approve one
+  // more entry on a day that has already reached it (PR #490 finding 1).
+  it("blocks daily loss exactly at the max and just over", async () => {
     const guard = makeRiskGuard(defaultRiskLimits(true));
     const atLimit = await Effect.runPromise(
-      guard.check(
-        baseContext({
-          isLive: true,
-          productType: "USDT-FUTURES",
-          dailyRealizedPnl: -200,
-          startOfDayCapital: 10_000,
-        }),
-      ),
+      guard
+        .check(
+          baseContext({
+            isLive: true,
+            productType: "USDT-FUTURES",
+            dailyRealizedPnl: -200,
+            startOfDayCapital: 10_000,
+          }),
+        )
+        .pipe(Effect.flip),
     );
-    expect(atLimit).toBeUndefined();
+    expect(atLimit.violations.some((v) => v.includes("daily loss"))).toBe(true);
     const overLimit = await Effect.runPromise(
       guard
         .check(

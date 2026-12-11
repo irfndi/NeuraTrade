@@ -581,6 +581,14 @@ interface LadderBarContext {
   readonly trend: number;
   readonly chopGateActive: boolean;
   readonly onlyWithTrend: boolean;
+  /**
+   * Circuit breaker open: block ALL new risk (seeding and fills of unfilled
+   * rungs) while still evaluating exits for already-filled rungs
+   * (PR #490 finding 2). Threaded through advanceLadderBar, not read from
+   * the breaker service inside the pure bar machine, so backtests keep
+   * their own entry policy.
+   */
+  readonly entriesBlocked: boolean;
 }
 
 type LadderSide = "long" | "short";
@@ -639,6 +647,9 @@ function buildSideRungs(
 }
 
 function seedLadderSide(ctx: LadderBarContext, side: LadderSide): void {
+  // Breaker open: no new ladders are armed. Existing armed rungs stay as
+  // they are; fillLadderSide applies the same block to their fills.
+  if (ctx.entriesBlocked) return;
   const { w, candle, opts } = ctx;
   const rungs = sideRungs(w, side);
   if (rungs.some((rung) => rung.filled)) return;
@@ -973,7 +984,9 @@ function closeLadderTargets(ctx: LadderBarContext, side: LadderSide): void {
 
 function manageLadderSide(ctx: LadderBarContext, side: LadderSide): void {
   if (sideRungs(ctx.w, side).length === 0) return;
-  fillLadderSide(ctx, side);
+  // Breaker open: unfilled rungs must not fill (new risk), but filled rungs
+  // still take their stop/target/max-hold exits below (finding 2).
+  if (!ctx.entriesBlocked) fillLadderSide(ctx, side);
   const filled = sideRungs(ctx.w, side).filter((rung) => rung.filled);
   if (filled.length === 0) return;
   const riskExit = resolveLadderRiskExit(ctx, side, filled);
@@ -991,6 +1004,7 @@ function createLadderBarContext(
   opts: LadderPaperTradingOptions,
   events: MutableBarEvents,
   trendSeries: readonly number[] | null,
+  entriesBlocked: boolean = false,
 ): LadderBarContext | undefined {
   const candle = candles[i];
   const trendFilterPeriod = Math.max(0, opts.trendFilterPeriod ?? 0);
@@ -1019,6 +1033,7 @@ function createLadderBarContext(
       makeCausalSymbolStats(candles, opts.timeframe)(i).adx14 >=
         chopGateThreshold,
     onlyWithTrend: opts.onlyWithTrend ?? false,
+    entriesBlocked,
   };
 }
 
@@ -1034,6 +1049,12 @@ export function advanceLadderBar(
   i: number,
   opts: LadderPaperTradingOptions,
   trendSeries: readonly number[] | null = null,
+  /**
+   * Circuit breaker open: seeding and unfilled-rung fills are blocked for
+   * this bar; exits of already-filled rungs still evaluate. Defaults false
+   * so pure backtests (which have no breaker) are unchanged.
+   */
+  entriesBlocked: boolean = false,
 ): LadderBarEvents {
   const fills: LadderFillEvent[] = [];
   const closes: LadderCloseEvent[] = [];
@@ -1049,6 +1070,7 @@ export function advanceLadderBar(
     opts,
     events,
     trendSeries,
+    entriesBlocked,
   );
   if (!context) return { fills, closes };
   // Drawdown-peak re-anchor: a flat account blocked by realized drawdown
@@ -1811,17 +1833,26 @@ function forceReseedLadderState(
       totalLosses: w.totalLosses,
       lastTimestamp: previous.lastTimestamp,
     };
-    if (events.closes.length > 0 && repo.recordLadderTrades !== undefined) {
-      yield* repo.recordLadderTrades(
-        events.closes.map((close) => ladderTradeFromClose(options, close)),
-      );
-    }
     if (events.closes.length === 0) {
       const freshState = freshLadderState(options);
       yield* repo.saveLadderState(freshState);
       return { state: freshState };
     }
-    yield* repo.saveLadderState(state);
+    // One transaction (finding 3): the force-close rows, the re-seeded
+    // state, the day anchor, and the pending breaker notification commit
+    // together — a failure here leaves the stale ladder persisted so the
+    // next load retries the mismatch instead of losing the closes. The
+    // main loop's drain applies the pending notification to the breaker
+    // later this same iteration (services load after loadLadderState).
+    const trades = events.closes.map((close) =>
+      ladderTradeFromClose(options, close),
+    );
+    yield* repo.recordLadderClose(
+      state,
+      trades,
+      w.capital.minus(previous.capital),
+      `ladder:${trades.map((t) => t.id).join("|")}`,
+    );
     return {
       state,
       earlyResult: {
@@ -1976,45 +2007,59 @@ function describeCloseFailure(
   return undefined;
 }
 
+interface LadderGuardResult {
+  readonly early: LadderPaperIterationResult | null;
+  readonly breakerOpen: boolean;
+}
+
 function guardLadderIteration(
   options: LadderPaperTradingOptions,
   state: LadderPaperState,
   w: WorkingState,
   _repo: PaperTradingRepositoryService,
   services: LadderOptionalServices,
-): Effect.Effect<
-  LadderPaperIterationResult | null,
-  CircuitBreakerError | KillSwitchError
-> {
+): Effect.Effect<LadderGuardResult, CircuitBreakerError | KillSwitchError> {
   return Effect.gen(function* () {
     if (
       Option.isSome(services.killSwitch) &&
       (yield* services.killSwitch.value.isEngaged())
     ) {
-      return ladderHoldResult(state, "ladder held: kill switch engaged", w);
+      return {
+        early: ladderHoldResult(state, "ladder held: kill switch engaged", w),
+        breakerOpen: false,
+      };
     }
-    if (
+    const breakerOpen =
       Option.isSome(services.circuitBreaker) &&
-      (yield* services.circuitBreaker.value.isOpen()) &&
-      openRungCount(w) === 0
-    ) {
-      // Halts NEW rungs only (rung management below still runs), so an open
-      // ladder keeps its stop/target exits while the day's loss limit is
-      // tripped -- the same posture as the grid engine (state-machines.md
-      // RISK-02: a daily loss limit must never keep a losing position open).
-      return ladderHoldResult(state, "ladder held: circuit breaker open", w);
+      (yield* services.circuitBreaker.value.isOpen());
+    if (breakerOpen && openRungCount(w) === 0) {
+      // Flat: nothing to manage, so hold outright. With rungs open the
+      // breakerOpen flag rides into advanceLadderBar instead (finding 2):
+      // seeding/fills are blocked there, but filled-rung exits still run —
+      // the same posture as the grid engine (state-machines.md RISK-02: a
+      // daily loss limit must never keep a losing position open). The old
+      // flat-only check let the whole bar through, fills included, whenever
+      // any rung was open.
+      return {
+        early: ladderHoldResult(state, "ladder held: circuit breaker open", w),
+        breakerOpen,
+      };
     }
     if (options.isLive === true) {
       const blockedUntil = agreementBlockedUntil.get(options.symbol) ?? 0;
       if (blockedUntil > Date.now()) {
-        return ladderHoldResult(
-          state,
-          "symbol blocked: trading terms not accepted (110126) — sign the agreement in the exchange UI",
-          w,
-        );
+        return {
+          early: ladderHoldResult(
+            state,
+            "symbol blocked: trading terms not accepted (110126) — sign the agreement in the exchange UI",
+            w,
+          ),
+          breakerOpen,
+        };
       }
     }
-    return yield* guardOrphanPosition(options, state, w, services);
+    const orphan = yield* guardOrphanPosition(options, state, w, services);
+    return { early: orphan, breakerOpen };
   });
 }
 
@@ -2050,6 +2095,60 @@ function saveLadderStateWithRetry(
   return Effect.gen(function* () {
     for (let attempt = 0; attempt < 3; attempt++) {
       const saved = yield* repo.saveLadderState(state).pipe(Effect.result);
+      if (saved._tag === "Success") return true;
+      if (attempt < 2) yield* Effect.sleep(200 * (attempt + 1));
+    }
+    if (Option.isSome(killSwitch)) {
+      yield* killSwitch.value.engage(failReason);
+    }
+    return false;
+  });
+}
+
+/**
+ * Replay committed closes whose breaker notification never landed (crash or
+ * write failure after recordLadderClose's transaction). Runs before the
+ * guard reads isOpen, so a replayed loss is visible to this iteration's
+ * entry block. Idempotent by notification id (PR #490 findings 1 and 3).
+ */
+function drainPendingLadderBreakerNotifications(
+  repo: PaperTradingRepositoryService,
+  services: LadderOptionalServices,
+): Effect.Effect<void, PaperTradingRepositoryError | CircuitBreakerError> {
+  return Effect.gen(function* () {
+    if (Option.isNone(services.circuitBreaker)) return;
+    const pending = yield* repo.listPendingBreakerNotifications();
+    for (const notification of pending) {
+      yield* services.circuitBreaker.value.recordTradeResult(
+        toNumber(notification.realizedPnl),
+        toNumber(notification.startOfDayCapital),
+        notification.id,
+      );
+      yield* repo.deleteBreakerNotification(notification.id);
+    }
+  });
+}
+
+/**
+ * Persist the atomic ladder close (state + trade rows + day anchor + pending
+ * breaker notification) with the same retry-then-kill posture as
+ * saveLadderStateWithRetry. Safe to retry: the transaction either commits
+ * whole or not at all, and the trade rows are INSERT OR IGNORE.
+ */
+function recordLadderCloseWithRetry(
+  repo: PaperTradingRepositoryService,
+  killSwitch: Option.Option<KillSwitchService>,
+  state: LadderPaperState,
+  trades: readonly LadderPaperTrade[],
+  breakerPnl: Decimal,
+  notificationId: string,
+  failReason: string,
+): Effect.Effect<boolean, KillSwitchError> {
+  return Effect.gen(function* () {
+    for (let attempt = 0; attempt < 3; attempt++) {
+      const saved = yield* repo
+        .recordLadderClose(state, trades, breakerPnl, notificationId)
+        .pipe(Effect.result);
       if (saved._tag === "Success") return true;
       if (attempt < 2) yield* Effect.sleep(200 * (attempt + 1));
     }
@@ -2528,14 +2627,19 @@ export function runLadderPaperTradingIteration(
     const w = stateToWorking(state);
 
     const services = yield* loadLadderOptionalServices();
-    const guardResult = yield* guardLadderIteration(
+    // Replay any committed-but-unnotified closes BEFORE the guard reads
+    // isOpen, so a recovered loss blocks this iteration's entries
+    // (PR #490 findings 1 and 3).
+    yield* drainPendingLadderBreakerNotifications(repo, services);
+    const guard = yield* guardLadderIteration(
       options,
       state,
       w,
       repo,
       services,
     );
-    if (guardResult) return guardResult;
+    if (guard.early) return guard.early;
+    const breakerOpen = guard.breakerOpen;
 
     const trendSeries =
       (options.trendFilterPeriod ?? 0) > 0
@@ -2554,7 +2658,18 @@ export function runLadderPaperTradingIteration(
     const iterationFills: LadderFillEvent[] = [];
     const iterationCloses: LadderCloseEvent[] = [];
     for (let i = startIndex; i < candles.length; i++) {
-      const barEvents = advanceLadderBar(w, candles, i, options, trendSeries);
+      // Breaker open: no seeding, no new fills — but filled-rung exits in
+      // the same bar machine still evaluate (finding 2). In live mode this
+      // also means no new entry is sent to the venue, so a rejected entry
+      // can no longer abort the bar before existing exits execute.
+      const barEvents = advanceLadderBar(
+        w,
+        candles,
+        i,
+        options,
+        trendSeries,
+        breakerOpen,
+      );
       closedThisIteration += barEvents.closes.length;
       iterationFills.push(...barEvents.fills);
       iterationCloses.push(...barEvents.closes);
@@ -2574,37 +2689,62 @@ export function runLadderPaperTradingIteration(
     );
     if (liveResult) return liveResult;
 
-    // Persist the advanced state BEFORE the trade rows. If the trade write
-    // fails, the bar must not be replayed: a replay re-fills and re-closes the
-    // same rungs and double-books the PnL, which corrupts capital. Losing the
-    // history rows only weakens evidence, so the state wins the race.
     const nextState = workingToState(options, w, last.timestamp, state);
-    const persisted = yield* saveLadderStateWithRetry(
-      repo,
-      services.killSwitch,
-      nextState,
-      "state save failed after a confirmed ladder fill",
-    );
-    if (!persisted) {
-      return ladderHoldResult(
+    if (iterationCloses.length > 0) {
+      // ONE transaction: state + close rows + day anchor + pending breaker
+      // notification (finding 3). The pre-fix order committed the advanced
+      // state first, then the trade rows; a trade-write failure lost the
+      // close accounting forever (state advanced past the candle, breaker
+      // never notified) while the CLI caught the error and continued. Now
+      // a failure rolls the whole bar back for replay, and the pending
+      // notification makes the breaker apply recoverable and idempotent.
+      const trades = iterationCloses.map((close) =>
+        ladderTradeFromClose(options, close),
+      );
+      const breakerPnl = w.capital.minus(snapshot.capital);
+      const notificationId = `ladder:${trades.map((t) => t.id).join("|")}`;
+      const persisted = yield* recordLadderCloseWithRetry(
+        repo,
+        services.killSwitch,
         nextState,
-        "KILL SWITCH ENGAGED: ladder state save failed after a confirmed fill",
-        w,
-        last.close,
-        options,
+        trades,
+        breakerPnl,
+        notificationId,
+        "ladder close persistence failed after a confirmed fill",
       );
-    }
-
-    if (iterationCloses.length > 0 && repo.recordLadderTrades !== undefined) {
-      yield* repo.recordLadderTrades(
-        iterationCloses.map((close) => ladderTradeFromClose(options, close)),
+      if (!persisted) {
+        return ladderHoldResult(
+          nextState,
+          "KILL SWITCH ENGAGED: ladder close persistence failed after a confirmed fill",
+          w,
+          last.close,
+          options,
+        );
+      }
+      if (Option.isSome(services.circuitBreaker)) {
+        yield* services.circuitBreaker.value.recordTradeResult(
+          toNumber(breakerPnl),
+          toNumber(startOfDayCapital),
+          notificationId,
+        );
+        yield* repo.deleteBreakerNotification(notificationId);
+      }
+    } else {
+      const persisted = yield* saveLadderStateWithRetry(
+        repo,
+        services.killSwitch,
+        nextState,
+        "state save failed after a confirmed ladder fill",
       );
-    }
-    if (Option.isSome(services.circuitBreaker) && iterationCloses.length > 0) {
-      yield* services.circuitBreaker.value.recordTradeResult(
-        toNumber(w.capital.minus(snapshot.capital)),
-        toNumber(startOfDayCapital),
-      );
+      if (!persisted) {
+        return ladderHoldResult(
+          nextState,
+          "KILL SWITCH ENGAGED: ladder state save failed after a confirmed fill",
+          w,
+          last.close,
+          options,
+        );
+      }
     }
 
     return buildLadderIterationResult(

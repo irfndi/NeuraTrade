@@ -431,6 +431,7 @@ function handleFuturesScaleOut(
       exitPrice,
       options.scaleOutPct,
       currentCandle.timestamp,
+      state.capital,
     );
     const closeFee = exitPrice
       .times(scaleOut.trade.size)
@@ -521,6 +522,7 @@ function handleFuturesClose(
       exitPrice,
       exitReason,
       currentCandle.timestamp,
+      state.capital,
     );
     const capital = state.capital.plus(trade.pnl).minus(closeFee);
     const peakCapital = Decimal.max(state.peakCapital, capital);

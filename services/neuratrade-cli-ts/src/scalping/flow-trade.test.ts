@@ -35,7 +35,10 @@ import type {
   FuturesOrderRequest,
   FuturesPosition,
 } from "../exchange/futures-adapter.js";
-import type { PaperTradingRepositoryService } from "../paper-trading/repository.js";
+import {
+  PaperTradingRepositoryError,
+  type PaperTradingRepositoryService,
+} from "../paper-trading/repository.js";
 import type { FlowTradeState } from "./flow-trade.js";
 import type { KillSwitchService } from "../risk/kill-switch.js";
 import type { CircuitBreakerService } from "../risk/circuit-breaker.js";
@@ -142,6 +145,44 @@ class FakeRepo implements PaperTradingRepositoryService {
     Effect.sync(() => {
       this.state = null;
     });
+  flowTrades = [] as Array<{
+    readonly capitalAfter: number;
+    readonly exitPrice: number;
+    readonly exchange: string;
+    readonly symbol: string;
+    readonly closedAt: Date;
+    readonly pnl: number;
+  }>;
+  // Mirror the real repository: the close persists a FLAT state carrying
+  // capitalAfter (PR #490 finding 5), so getFlowTradeState after a close
+  // returns capitalAfter rather than null.
+  recordFlowClose = (trade: (typeof this.flowTrades)[number]) =>
+    Effect.sync(() => {
+      this.flowTrades.push(trade);
+      this.state = {
+        exchange: trade.exchange,
+        symbol: trade.symbol,
+        side: null,
+        entryPrice: null,
+        qty: null,
+        entryTime: null,
+        stopPrice: null,
+        lastPeak: null,
+        exitAt: null,
+        orderId: null,
+        capital: trade.capitalAfter,
+        atr: null,
+        stage: null,
+        entryOfiSign: null,
+        lastPrice: trade.exitPrice,
+        killed: false,
+        updatedAt: trade.closedAt.getTime(),
+      };
+    });
+  recordLadderTrades = () => Effect.die(new Error("unused"));
+  recordLadderClose = () => Effect.die(new Error("unused"));
+  listPendingBreakerNotifications = () => Effect.succeed([]);
+  deleteBreakerNotification = () => Effect.void;
 }
 
 class FakeAdapter implements FuturesExchangeAdapterService {
@@ -179,10 +220,15 @@ class FakeAdapter implements FuturesExchangeAdapterService {
       return fill;
     });
   };
+  /** Venue fill price reported by closePosition (PR #490 finding 7 tests). */
+  closePrice = 100;
+  closeFee = money(0);
+  closeReturnsNull = false;
   closePosition = (request: ClosePositionRequest) => {
     const self = this;
     return Effect.sync(() => {
       self.closed.push({ side: request.side, size: Number(request.size) });
+      if (self.closeReturnsNull) return null;
       const pos = self.positions.get(request.symbol);
       if (!pos) return null;
       self.positions.delete(request.symbol);
@@ -193,8 +239,8 @@ class FakeAdapter implements FuturesExchangeAdapterService {
         productType: request.productType,
         marginMode: request.marginMode,
         filledQty: money(Number(request.size)),
-        filledPrice: money(100),
-        fee: money(0),
+        filledPrice: money(self.closePrice),
+        fee: self.closeFee,
         timestamp: new Date(),
       };
     });
@@ -552,7 +598,9 @@ describe("flow-trade engine", () => {
     expect(result.note).toContain("stop");
     expect(adapter.closed[0]?.side).toBe("sell");
     expect(adapter.positions.size).toBe(0);
-    expect(repo.state).toBeNull(); // cleared after close
+    // Flat state persisted with capitalAfter (PR #490 finding 5), not deleted.
+    expect(repo.state?.side).toBeNull();
+    expect(repo.state?.capital).toBe(result.state.capital);
   });
 
   it("closes at the time exit (exitAt)", async () => {
@@ -606,7 +654,8 @@ describe("flow-trade engine", () => {
     );
     expect(result.action).toBe("closed");
     expect(result.note).toContain("time");
-    expect(repo.state).toBeNull();
+    expect(repo.state?.side).toBeNull();
+    expect(repo.state?.capital).toBe(result.state.capital);
   });
 
   it("closes on the OFI-flip emergency when |z_dOI| > 1.5", async () => {
@@ -672,7 +721,163 @@ describe("flow-trade engine", () => {
     );
     expect(result.action).toBe("closed");
     expect(result.note).toContain("emergency");
-    expect(repo.state).toBeNull();
+    expect(repo.state?.side).toBeNull();
+    expect(repo.state?.capital).toBe(result.state.capital);
+  });
+
+  // PR #490 finding 7: realized PnL must come from the VENUE fill, not the
+  // signal price. Pre-fix, a LONG entered at ~entry but closing at a venue
+  // price far from the signal candle was booked at the signal price.
+  it("books flow PnL from the venue fill price and fee, not the signal price", async () => {
+    const { gateway, repo } = longFixture();
+    const adapter = new FakeAdapter();
+    const killSwitch = new FakeKillSwitch();
+    const opened = await run(
+      repo,
+      gateway,
+      adapter,
+      new FakeRiskGuard(),
+      killSwitch,
+      new FakeCircuitBreaker(),
+      baseOptions({ holdMinutes: 0 }),
+    );
+    expect(opened.action).toBe("opened");
+    const entryPrice = opened.state.entryPrice!;
+    const qty = opened.state.qty!;
+    const venuePrice = entryPrice + 5;
+    adapter.closePrice = venuePrice;
+    adapter.closeFee = money(2);
+
+    // Time exit fires (holdMinutes 0); signal price at close is the last
+    // candle's close, deliberately different from the venue fill.
+    const lastTs =
+      gateway.candles[gateway.candles.length - 1]!.timestamp.getTime();
+    const base = gateway.candles[gateway.candles.length - 1]!.close;
+    const later: CandleLike[] = [];
+    let price = base;
+    for (let i = 0; i < 60; i++) {
+      const close = price * 1.0005;
+      later.push({
+        open: price,
+        high: price * 1.001,
+        low: price * 0.999,
+        close,
+        volume: 1000,
+        timestamp: new Date(lastTs + (i + 1) * 300_000),
+      });
+      price = close;
+    }
+    gateway.load(later);
+    repo.oi = [];
+
+    const result = await run(
+      repo,
+      gateway,
+      adapter,
+      new FakeRiskGuard(),
+      killSwitch,
+      new FakeCircuitBreaker(),
+      baseOptions({ holdMinutes: 0 }),
+    );
+    expect(result.action).toBe("closed");
+    expect(result.note).toContain("venue fill");
+    expect(repo.flowTrades).toHaveLength(1);
+    const booked = repo.flowTrades[0]!;
+    expect(booked.exitPrice).toBeCloseTo(venuePrice, 6);
+    const expectedPnl = (venuePrice - entryPrice) * qty - 2;
+    expect(booked.pnl).toBeCloseTo(expectedPnl, 6);
+    expect(booked.capitalAfter).toBeCloseTo(1000 + expectedPnl, 6);
+    expect(result.state.capital).toBeCloseTo(1000 + expectedPnl, 6);
+  });
+
+  // PR #490 finding 7 (null leg): no venue fill, no booked close. The
+  // position stays tracked so the next iteration retries the exit.
+  it("does not book a close when the venue returns no fill", async () => {
+    const { gateway, repo } = longFixture();
+    const adapter = new FakeAdapter();
+    const killSwitch = new FakeKillSwitch();
+    const opened = await run(
+      repo,
+      gateway,
+      adapter,
+      new FakeRiskGuard(),
+      killSwitch,
+      new FakeCircuitBreaker(),
+      baseOptions({ holdMinutes: 0 }),
+    );
+    expect(opened.action).toBe("opened");
+    adapter.closeReturnsNull = true;
+
+    const lastTs =
+      gateway.candles[gateway.candles.length - 1]!.timestamp.getTime();
+    const base = gateway.candles[gateway.candles.length - 1]!.close;
+    const later: CandleLike[] = [];
+    let price = base;
+    for (let i = 0; i < 60; i++) {
+      const close = price * 1.0005;
+      later.push({
+        open: price,
+        high: price * 1.001,
+        low: price * 0.999,
+        close,
+        volume: 1000,
+        timestamp: new Date(lastTs + (i + 1) * 300_000),
+      });
+      price = close;
+    }
+    gateway.load(later);
+    repo.oi = [];
+
+    const result = await run(
+      repo,
+      gateway,
+      adapter,
+      new FakeRiskGuard(),
+      killSwitch,
+      new FakeCircuitBreaker(),
+      baseOptions({ holdMinutes: 0 }),
+    );
+    expect(result.action).toBe("hold");
+    expect(result.note).toContain("close not confirmed");
+    expect(repo.flowTrades).toHaveLength(0);
+    expect(adapter.positions.get("TESTUSDT")?.side).toBe("long");
+    expect(repo.state?.side).toBe("LONG");
+  });
+
+  // PR #490 finding 6: risk-history read failures must fail closed, not
+  // degrade to "0 losses / 0 trades" and approve the entry.
+  it("does not enter when a risk-history read fails", async () => {
+    for (const failAt of ["pnl", "count"] as const) {
+      const { gateway, repo } = longFixture();
+      if (failAt === "pnl") {
+        repo.getTodayRealizedPnl = (() =>
+          Effect.fail(
+            new PaperTradingRepositoryError("db gone (test injection)"),
+          )) as unknown as typeof repo.getTodayRealizedPnl;
+      } else {
+        repo.countTradesForDate = (() =>
+          Effect.fail(
+            new PaperTradingRepositoryError("db gone (test injection)"),
+          )) as unknown as typeof repo.countTradesForDate;
+      }
+      const adapter = new FakeAdapter();
+      let caught: unknown = null;
+      try {
+        await run(
+          repo,
+          gateway,
+          adapter,
+          new FakeRiskGuard(),
+          new FakeKillSwitch(),
+          new FakeCircuitBreaker(),
+          baseOptions(),
+        );
+      } catch (error) {
+        caught = error;
+      }
+      expect(caught instanceof PaperTradingRepositoryError).toBe(true);
+      expect(adapter.orders).toHaveLength(0);
+    }
   });
 
   it("kill-switch engaged blocks entry and holds", async () => {

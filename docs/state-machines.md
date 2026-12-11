@@ -341,7 +341,7 @@ recoverable.
 | B5 | A reset never hands back a fresh loss budget inside the same UTC day | circuit-breaker.ts:319 |
 | B6 | Non-positive start-of-day capital opens the breaker instead of recording 0% | `recordTradeResult` (circuit-breaker.ts:190) |
 | B7 | The day's opening capital is anchored by the day's FIRST TRADE (capital before it), not by the first reader | `ensureStartOfDayCapital` (repository.ts) |
-| B8 | A read with no row yet returns the capital in hand and writes nothing | `getStartOfDayCapital` (repository.ts:1700) |
+| B8 | A read with no row yet returns the capital in hand and writes nothing — on EVERY such read, not a fixed first-use balance | `getStartOfDayCapital` (repository.ts:1700) |
 
 ### Transition table
 
@@ -357,17 +357,27 @@ recoverable.
 
 ### Consumers and the missing coupling
 
-The breaker is **only** a new-risk gate. Consumers:
+The breaker is a new-risk gate for the **verified** consumers below. It is
+not a universal guarantee — Flow is a documented exception.
 
-- `grid-engine` — `recordTradeResult` on every close (grid-engine.ts:1294);
-  `isOpen` gates entries only (grid-engine.ts:864, after the RISK-02 fix).
-- `ladder-engine` — `recordTradeResult` per iteration with closes
-  (ladder-engine.ts:2527); `isOpen` holds only while flat
-  (ladder-engine.ts:1979).
+- `grid-engine` — `recordTradeResult` on every close, idempotent by trade
+  id; `recordGridExit` commits a pending breaker notification in the same
+  transaction as the exit and the next iteration drains it before any new
+  bar, so a breaker write failure after the commit cannot lose the loss.
+  `isOpen` gates entries only (after the RISK-02 fix).
+- `ladder-engine` — `recordLadderClose` commits state + close rows + day
+  anchor + pending notification in one transaction, drained the same way.
+  `isOpen` is carried into `advanceLadderBar` (`entriesBlocked`): seeding
+  and fills of unfilled rungs are blocked even when another rung is open,
+  while filled-rung stop/target/max-hold exits still evaluate. Flat with
+  the breaker open still holds outright.
 - `futures-engine` — `recordTradeResult` on close (futures-engine.ts:442, 528).
-- `flow-trade` — records every close through `recordFlowClose` and reads
-  `isOpen` via `guardFlowState` (flow-trade.ts:250). Before RISK-03 was fixed
-  it did neither.
+- `flow-trade` — **EXCEPTION (known gap, `clever-cabin-wuqz`).**
+  `guardFlowState` returns hold whenever `isOpen`, BEFORE
+  `manageFlowPosition`, so stop, trailing and time-exit evaluation do not
+  run while the breaker is open. The grid/ladder entry-only guarantee does
+  not extend to Flow. Records closes through `recordFlowClose` when it
+  does run.
 
 **RISK-03c — the baseline was "capital when some engine first asked" (FIXED).**
 `paper_start_of_day_capital` used to be written by `getStartOfDayCapital`
@@ -376,10 +386,14 @@ starting after a loss adopted the already-reduced balance as the day's opening
 capital, so that loss became invisible to every daily limit and the ladder's
 two denominators could disagree about whether the day was already lost.
 
-- Fix: `getStartOfDayCapital` is now read-only and returns the capital in hand
-  when no row exists (correct: no trade yet today). The row is written by the
-  first trade's recording path — `recordGridExit` / `recordFlowClose` /
-  `recordLadderTrades` — with `capitalBefore`, via
+- Fix: `getStartOfDayCapital` is now read-only and returns the capital in
+  hand on **every** read while no row exists (correct only while no trade
+  has happened yet today — it does not fix a first-use balance). The row is
+  written by the first trade's recording path, inside that trade's own
+  transaction and with pre-trade capital: `recordGridExit` (grid),
+  `recordFlowClose` (flow), `recordLadderTrades` / `recordLadderClose`
+  (ladder), and `closePosition` / `scaleOutPosition` (paper + futures spot
+  engines, which previously never anchored — PR #490 finding 4). All use
   `INSERT ... ON CONFLICT DO NOTHING`, so the first trade of the day is
   authoritative regardless of which engine trades.
 - Regression: `PaperTradingRepositorySQLite > anchors start-of-day capital at
@@ -472,6 +486,12 @@ observe a truncated document, and a truncated document decodes to the
 **zero-value default** (`decodeOrFallback`, gateway-state.ts:109) — a torn read
 was indistinguishable from "no state". Fixed with write-then-`rename(2)`
 (gateway-state.ts:173): a reader now sees either the old file or the new one.
+The temp file is unique per write (PR #490 finding 8): concurrent
+start/stop writers previously shared one `${filePath}.tmp`, so writer B
+could truncate writer A's temp file before A renamed it and publish an
+empty document. Each invocation now renames only its own temp file and
+removes it on failure. Write/rename failures themselves remain silent —
+tracked in `clever-cabin-09hw`.
 
 Remaining, deliberately not "fixed": `writeMode`/`writeServiceState` are still
 read-modify-write on the whole file, so two concurrent `gateway start`/`stop`
@@ -490,6 +510,12 @@ A recycled PID is still only detected when `patterns` are supplied
 (process-manager.ts:365) — callers that pass no patterns accept any live PID in
 the file. Unchanged: the check needs the binary name, which only the caller
 knows.
+
+Residual window, NOT covered by the read-back: a manager crash between
+`Bun.spawn` and the PID-file write leaves the child running untracked (no
+PID file exists to verify). Tracked, with the silent state write/rename
+failures above, in `clever-cabin-09hw` — RISK-06c is not fully closed until
+that issue lands.
 - Issue: `clever-cabin-rhwr` (closed for 06a/06b/06c; the concurrent-writer
   note above is recorded there as accepted).
 
@@ -524,7 +550,7 @@ knows.
 
 | # | Invariant | Enforced at |
 | --- | --- | --- |
-| O1 | A resting order is cancelled before reporting failure, so a retry cannot duplicate it | bitget-futures.ts:249 |
+| O1 | A resting order's cancellation is **confirmed** before reporting failure, so a retry cannot duplicate it — this guarantee covers only the confirmed-cancel path; on `CANCEL_FAILED` the order may still rest | bitget-futures.ts:249 |
 | O2 | A fill's fee is stored non-negative | bitget-futures.ts:300 |
 | O3 | A close resolves the reducing leg (`holdSide`) and caps at `available` | bitget-futures.ts:317 |
 | O4 | A zero-available reducing leg is a failure, not a benign `null` | bitget-futures.ts:336 |
@@ -532,7 +558,12 @@ knows.
 
 No reachable invalid state found. Note the deliberate asymmetry: an
 unfilled-but-cancelled order fails, which the grid/ladder bar rollback treats
-as "no position" — correct, because O1 guarantees the order is gone.
+as "no position" — correct only when the cancellation was CONFIRMED
+(`CANCELLED`). The `CANCEL_FAILED` exception is different: cancel was
+rejected, the re-read showed no fill, and the adapter warns the order may
+still rest, so O1's safe-retry guarantee does NOT apply there — a blind
+retry can duplicate the resting order. Callers must re-check venue state
+before re-entering after `CANCEL_FAILED`.
 
 ---
 
@@ -577,6 +608,21 @@ reachable invalid state found.
   close. RISK-03c: the day's baseline is anchored by the first trade. RISK-06:
   atomic state-file rename, PID read-back verification, dead `degraded` branch
   removed. Six regression tests, each verified to fail on the pre-fix code.
+- **2026-12-11** — PR #490 CodeRabbit round (review 6296991511). Breaker
+  notifications for grid/ladder closes are durable (pending outbox committed
+  with the exit, idempotent replay by notification id; the guard's daily-loss
+  boundary now matches the breaker's `>=` latch). Ladder closes commit state +
+  trades + anchor + pending in one transaction, and an open breaker blocks
+  ladder seeding/fills while filled-rung exits still run. Every close path
+  (paper/futures `closePosition`/`scaleOutPosition`, ladder trades) anchors
+  the day inside its transaction. Flow closes persist a flat state carrying
+  `capitalAfter`, book PnL from the venue fill (fee included, unconfirmed
+  closes not booked), and fail closed on risk-history read errors. Gateway
+  state writes use a unique temp file per invocation, removed on failure.
+  Docs corrected where they overstated guarantees (Flow exception, O1
+  confirmed-cancel condition, breaker-drift persistence, live-only guard);
+  residual gateway windows filed as `clever-cabin-09hw`, the Flow exception
+  as `clever-cabin-wuqz`.
 
 ## Known gaps (accepted, with the reason)
 
@@ -586,11 +632,20 @@ reachable invalid state found.
 - A recycled PID is trusted when a caller passes no `patterns`
   (process-manager.ts:365). The pattern needs the binary name, which only the
   caller knows.
-- The grid breaker's `recordTradeResult` runs just after the atomic exit write.
-  A crash in that microsecond loses one day-loss accumulation while the trade
-  row survives; `getTodayRealizedPnl` still sees it, so the guard stays honest
-  and only the breaker's own accumulator drifts until the next close.
-- `paper_start_of_day_capital` is anchored by grid/ladder/flow trade recording.
-  The spot paper engine (`paper-trading/engine.ts`) records through
-  `closePosition`/`scaleOutPosition`, which do not anchor it yet; its baseline
-  therefore still comes from `getStartOfDayCapital` at first use.
+- Breaker drift is NOT repaired by later closes. `recordTradeResult` adds
+  only the new trade's percentage PnL; it never reloads the ledger. Grid and
+  ladder closes are now protected by the pending-notification outbox
+  (committed in the exit transaction, drained idempotently before the next
+  bar — a drain that keeps failing fails iterations closed), but a
+  notification lost outside that outbox (the legacy no-id calls from the
+  paper/futures engines) drifts permanently: baseline 100, a missed −3
+  followed by a recorded −1 leaves the breaker at −1% while the ledger
+  totals −4%, and no later close fixes it. The separate ledger-based guard
+  (`getTodayRealizedPnl` against the day anchor) stays honest only where it
+  actually runs: in the grid engine `riskGuard.check` sits inside
+  `if (isLive)`, so that protection is live-grid behaviour, not paper mode.
+- Flow's open breaker skips exit evaluation entirely (`clever-cabin-wuqz`;
+  see SM-BREAKER consumers). Documented exception to the entry-only
+  guarantee until that issue lands.
+- Gateway manager crash between spawn and PID write, and silent state
+  write/rename failures (`clever-cabin-09hw`; see SM-GATEWAY RISK-06b/c).

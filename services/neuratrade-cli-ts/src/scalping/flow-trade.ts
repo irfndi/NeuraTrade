@@ -369,12 +369,13 @@ function openFlowTrade(
       new Date(now),
       money(accountCapital),
     );
-    const dailyRealizedPnl = yield* repo
-      .getTodayRealizedPnl()
-      .pipe(Effect.orElseSucceed(() => money(0)));
-    const tradesTodayCount = yield* repo
-      .countTradesForDate(new Date(now))
-      .pipe(Effect.orElseSucceed(() => 0));
+    // Fail closed (PR #490 finding 6): a failed history read must NOT
+    // degrade to "0 losses / 0 trades" — that approved entries the guard
+    // would have refused had the unavailable history been readable. The
+    // repository error propagates (FlowTradeError includes it) and no order
+    // is placed; zero is reported only by a successful empty read.
+    const dailyRealizedPnl = yield* repo.getTodayRealizedPnl();
+    const tradesTodayCount = yield* repo.countTradesForDate(new Date(now));
 
     yield* riskGuard.check({
       isLive: opts.isLive,
@@ -612,17 +613,56 @@ function closeFlowPosition(
       leverage: opts.leverage,
       size: money(qty),
     });
-    const note = `closed ${side} (${reason}) @ ${price.toFixed(4)}${
-      close === null ? " — no position on exchange to reduce" : ""
-    }`;
+    // Book ONLY a venue-confirmed full close (PR #490 finding 7). The old
+    // code null-checked the fill and then computed PnL from the SIGNAL
+    // price, so a LONG entered at 100 closing at a venue 99 was booked at
+    // the signal 101 as a profit — and getTodayRealizedPnl fed that fiction
+    // to the daily-loss guard. An unconfirmed/partial close is NOT booked:
+    // hold with the position still tracked so the next iteration retries
+    // the exit instead of forgetting a live venue position.
+    const unconfirmed = (
+      detail: string,
+    ): Effect.Effect<FlowTradeIterationResult, FlowTradeError> =>
+      Effect.gen(function* () {
+        const held = { ...input.state, lastPrice: price, updatedAt: now };
+        yield* repo.saveFlowTradeState(held);
+        return flowHoldResult(
+          held,
+          `close not confirmed for ${side} (${reason}): ${detail}; position NOT booked as closed`,
+        );
+      });
+    if (close === null) {
+      return yield* unconfirmed("venue returned no fill");
+    }
+    if (!close.filledQty.greaterThan(0)) {
+      return yield* unconfirmed("venue filled qty 0");
+    }
+    if (close.filledQty.lessThan(money(qty))) {
+      return yield* unconfirmed(
+        `partial close fill ${close.filledQty.toString()} of ${qty}`,
+      );
+    }
+    if (!close.filledPrice.greaterThan(0)) {
+      return yield* unconfirmed(
+        `venue fill price ${close.filledPrice.toString()} is not positive`,
+      );
+    }
+    const exitPrice = toNumber(close.filledPrice);
+    const entryPrice = input.state.entryPrice ?? exitPrice;
+    const grossPnl = (
+      side === "LONG"
+        ? money(exitPrice).minus(entryPrice)
+        : money(entryPrice).minus(exitPrice)
+    ).times(qty);
+    const pnlDec = grossPnl.minus(close.fee);
+    const pnl = toNumber(pnlDec);
+    const capitalBefore = input.state.capital;
+    const capitalAfter = toNumber(money(capitalBefore).plus(pnlDec));
+    const note = `closed ${side} (${reason}) @ ${exitPrice.toFixed(4)} (venue fill, fee ${close.fee.toString()})`;
     // The exit is booked in the ledger, not just forgotten: flow PnL has to be
     // visible to the daily-loss limit and the trade count (state-machines.md
-    // RISK-03). The row and the state clear commit in one transaction.
-    const entryPrice = input.state.entryPrice ?? price;
-    const pnl =
-      (side === "LONG" ? price - entryPrice : entryPrice - price) * qty;
-    const capitalBefore = input.state.capital;
-    const capitalAfter = capitalBefore + pnl;
+    // RISK-03). The row and the flat state (with capitalAfter) commit in one
+    // transaction (PR #490 finding 5).
     const trade: FlowTradeRecord = {
       id: `flow-trade-${now}-${Math.random().toString(36).slice(2, 8)}`,
       exchange: opts.exchange,
@@ -630,7 +670,7 @@ function closeFlowPosition(
       timeframe: opts.timeframe,
       side,
       entryPrice,
-      exitPrice: price,
+      exitPrice,
       qty,
       capitalBefore,
       capitalAfter,
@@ -640,15 +680,11 @@ function closeFlowPosition(
       openedAt: new Date(input.state.entryTime ?? now),
       closedAt: new Date(now),
     };
-    if (repo.recordFlowClose !== undefined) {
-      yield* repo.recordFlowClose(trade, opts.exchange, opts.symbol);
-    } else {
-      yield* repo.clearFlowTradeState(opts.exchange, opts.symbol);
-    }
+    yield* repo.recordFlowClose(trade, opts.exchange, opts.symbol);
     const state = {
       ...freshFlowTradeState(opts, now),
       capital: capitalAfter,
-      lastPrice: price,
+      lastPrice: exitPrice,
       updatedAt: now,
     };
     return { action: "closed", side, state, note };

@@ -10,9 +10,22 @@ export class CircuitBreakerError {
 }
 
 export interface CircuitBreakerService {
+  /**
+   * Accumulate one realized trade result into today's daily_pnl.
+   *
+   * `notificationId` makes the call idempotent: a committed grid/ladder exit
+   * persists a pending breaker notification in the SAME repository
+   * transaction as the trade row, and the engine drains it by calling this
+   * with the notification id. If the process dies between the exit commit
+   * and the drain, the next iteration replays the same id; the applied-id
+   * ledger (risk_circuit_breaker_applied) turns the replay into a no-op
+   * instead of double-counting or losing the loss (PR #490 finding 1/3).
+   * Calls without an id keep the legacy fire-and-forget behavior.
+   */
   readonly recordTradeResult: (
     realizedPnl: number,
     startOfDayCapital: number,
+    notificationId?: string,
   ) => Effect.Effect<void, CircuitBreakerError, never>;
   readonly isOpen: () => Effect.Effect<boolean, CircuitBreakerError, never>;
   readonly getReason: () => Effect.Effect<string, CircuitBreakerError, never>;
@@ -73,6 +86,15 @@ function todayKey(): string {
  * trades are recorded yet, so open=false and 0% loss are correct.
  */
 
+const ensureAppliedTableSQL = `
+CREATE TABLE IF NOT EXISTS risk_circuit_breaker_applied (
+  trade_id TEXT PRIMARY KEY,
+  date TEXT NOT NULL,
+  pnl_pct REAL NOT NULL,
+  applied_at DATETIME NOT NULL
+);
+`;
+
 const ensureResetTableSQL = `
 CREATE TABLE IF NOT EXISTS risk_circuit_breaker_resets (
   date TEXT NOT NULL,
@@ -102,6 +124,7 @@ class CircuitBreakerSQLite implements CircuitBreakerService {
   ) {
     this.db.exec(ensureTableSQL);
     this.db.exec(ensureResetTableSQL);
+    this.db.exec(ensureAppliedTableSQL);
     // Anchor today's row so a missing row is genuine unknown state (see the
     // fail-closed contract above), not an ambiguity about the day boundary.
     this.db.query(ensureTodayRowSQL).run(todayKey());
@@ -190,25 +213,51 @@ ON CONFLICT(date) DO UPDATE SET
   recordTradeResult(
     realizedPnl: number,
     startOfDayCapital: number,
+    notificationId?: string,
   ): Effect.Effect<void, CircuitBreakerError, never> {
     return Effect.try({
       try: () => {
-        if (startOfDayCapital <= 0) {
-          // Zero/negative start-of-day capital means the daily loss limit
-          // cannot be expressed as a percentage — fail closed instead of
-          // recording 0% (which would let losses through unmeasured).
-          this.openBreaker(
-            `Start-of-day capital ${startOfDayCapital} is not positive; trading halted`,
-          );
-          return;
+        const apply = () => {
+          // Idempotent replay guard: claim the notification id first, inside
+          // the same transaction as the accumulation, so a replay after a
+          // crash between apply and pending-row deletion cannot count the
+          // same committed exit twice (and a loss whose first apply failed
+          // is never marked claimed — the INSERT never committed).
+          const claim = (pnlPct: number): boolean => {
+            if (notificationId === undefined) return true;
+            const result = this.db
+              .query(
+                `INSERT OR IGNORE INTO risk_circuit_breaker_applied
+                 (trade_id, date, pnl_pct, applied_at)
+                 VALUES (?, ?, ?, datetime('now'))`,
+              )
+              .run(notificationId, todayKey(), pnlPct);
+            return result.changes > 0;
+          };
+          if (startOfDayCapital <= 0) {
+            // Zero/negative start-of-day capital means the daily loss limit
+            // cannot be expressed as a percentage — fail closed instead of
+            // recording 0% (which would let losses through unmeasured).
+            if (!claim(0)) return;
+            this.openBreaker(
+              `Start-of-day capital ${startOfDayCapital} is not positive; trading halted`,
+            );
+            return;
+          }
+          const pnlPct = (realizedPnl / startOfDayCapital) * 100;
+          if (!claim(pnlPct)) return;
+          this.db
+            .query(this.accumulateSQL)
+            .run(todayKey(), pnlPct, this.maxDailyLossPct);
+          // The UPSERT guarantees today's row exists; remember that so a later
+          // disappearance is detected as vanished state by the read paths.
+          this.observedRowDate = todayKey();
+        };
+        if (notificationId === undefined) {
+          apply();
+        } else {
+          this.db.transaction(apply)();
         }
-        const pnlPct = (realizedPnl / startOfDayCapital) * 100;
-        this.db
-          .query(this.accumulateSQL)
-          .run(todayKey(), pnlPct, this.maxDailyLossPct);
-        // The UPSERT guarantees today's row exists; remember that so a later
-        // disappearance is detected as vanished state by the read paths.
-        this.observedRowDate = todayKey();
       },
       catch: (err) =>
         new CircuitBreakerError(

@@ -8,6 +8,7 @@ import type { Candle } from "../market-data/types.js";
 import {
   PaperTradingRepository,
   PaperTradingRepositoryError,
+  type BreakerNotificationPending,
   type PaperTradingRepositoryService,
 } from "./repository.js";
 import type {
@@ -29,9 +30,10 @@ import { RiskError, RiskGuard, type RiskGuardService } from "../risk/guards.js";
 import { KillSwitch, type KillSwitchService } from "../risk/kill-switch.js";
 import {
   CircuitBreaker,
+  CircuitBreakerError,
   type CircuitBreakerService,
 } from "../risk/circuit-breaker.js";
-import { money } from "../utils/money.js";
+import { money, toNumber } from "../utils/money.js";
 import { ExchangeError } from "../exchange/adapter.js";
 import {
   DEFAULT_STRATEGY_MANIFEST,
@@ -72,6 +74,8 @@ function makeCandles(
 class InMemoryPaperRepository implements PaperTradingRepositoryService {
   private gridState: GridPaperState | null = null;
   private gridTrades: GridPaperTrade[] = [];
+  /** Mirrors breaker_notifications_pending in the real repository. */
+  pendingBreakerNotifications: BreakerNotificationPending[] = [];
   /** Number of saveGridState calls to fail first (negative = always fail). */
   private savesFailRemaining: number;
 
@@ -174,6 +178,51 @@ class InMemoryPaperRepository implements PaperTradingRepositoryService {
     return Effect.sync(() => {
       this.gridTrades.push(trade);
       this.gridState = state;
+      this.pendingBreakerNotifications.push({
+        id: trade.id,
+        realizedPnl: trade.capitalAfter.minus(trade.capitalBefore),
+        startOfDayCapital: trade.capitalBefore,
+        date: trade.closedAt.toISOString().slice(0, 10),
+      });
+    });
+  }
+
+  recordFlowClose() {
+    return Effect.void;
+  }
+
+  recordLadderTrades() {
+    return Effect.void;
+  }
+
+  recordLadderClose(
+    _state: LadderPaperState,
+    trades: readonly {
+      id: string;
+      capitalBefore: ReturnType<typeof money>;
+      closedAt: Date;
+    }[],
+    breakerPnl: ReturnType<typeof money>,
+    notificationId: string,
+  ) {
+    return Effect.sync(() => {
+      this.pendingBreakerNotifications.push({
+        id: notificationId,
+        realizedPnl: breakerPnl,
+        startOfDayCapital: trades[0]?.capitalBefore ?? money(0),
+        date: (trades[0]?.closedAt ?? new Date()).toISOString().slice(0, 10),
+      });
+    });
+  }
+
+  listPendingBreakerNotifications() {
+    return Effect.succeed([...this.pendingBreakerNotifications]);
+  }
+
+  deleteBreakerNotification(id: string) {
+    return Effect.sync(() => {
+      this.pendingBreakerNotifications =
+        this.pendingBreakerNotifications.filter((n) => n.id !== id);
     });
   }
 
@@ -1772,6 +1821,67 @@ describe("grid paper engine", () => {
         repo.listRecentGridTrades("binance", "ETH/USDT", "15m", 100),
       ),
     ).toHaveLength(0);
+  });
+
+  // PR #490 finding 1: the breaker write used to run AFTER the exit commit
+  // with no durable link — a failure there lost the daily-loss accumulation
+  // permanently (flat state cannot replay it). Now recordGridExit commits a
+  // pending notification in the same transaction and the next iteration
+  // drains it idempotently before processing any new bar.
+  it("replays a committed exit's breaker notification after a breaker write failure", async () => {
+    const repo = new InMemoryPaperRepository();
+    const candles = makeCandles(20, 1000, "oscillate");
+    const opts = makeOptions({ gridPauseAfterLossBars: 0 });
+    const records: Array<{ pnl: number; id?: string }> = [];
+    let failBreaker = true;
+    const breaker: CircuitBreakerService = {
+      isOpen: () => Effect.succeed(false),
+      getReason: () => Effect.succeed(""),
+      currentDailyLossPct: () => Effect.succeed(0),
+      recordTradeResult: (pnl, _baseline, id) =>
+        failBreaker
+          ? Effect.fail(new CircuitBreakerError("disk full (test injection)"))
+          : Effect.sync(() => {
+              records.push({ pnl, id });
+            }),
+      reset: () => Effect.void,
+    };
+    const run = () =>
+      runWithRepo(opts, repo, candles, undefined, makeRiskGuard(), breaker);
+
+    // Phase 1 (breaker down): the first closing iteration commits the exit
+    // and its pending notification, then fails at the breaker apply. The
+    // failure must surface — and the pending row must survive.
+    let sawFailure = false;
+    for (let i = 0; i < 10 && !sawFailure; i++) {
+      try {
+        await run();
+      } catch (error) {
+        if (error instanceof CircuitBreakerError) sawFailure = true;
+        else throw error;
+      }
+    }
+    expect(sawFailure).toBe(true);
+    expect(repo.pendingBreakerNotifications).toHaveLength(1);
+    const pendingId = repo.pendingBreakerNotifications[0]!.id;
+    const pendingPnl = toNumber(
+      repo.pendingBreakerNotifications[0]!.realizedPnl,
+    );
+
+    // Phase 2 (breaker back, "restart"): the next iteration drains the
+    // pending notification exactly once, by id, and clears it.
+    failBreaker = false;
+    await run();
+    expect(records.filter((r) => r.id === pendingId)).toEqual([
+      { pnl: pendingPnl, id: pendingId },
+    ]);
+    expect(
+      repo.pendingBreakerNotifications.filter((n) => n.id === pendingId),
+    ).toHaveLength(0);
+
+    // Phase 3: further iterations never re-apply the same notification.
+    await run();
+    expect(records.filter((r) => r.id === pendingId)).toHaveLength(1);
   });
 
   it("does not clear a live position when the close fill is on the wrong side", async () => {

@@ -136,9 +136,13 @@ function basicRiskViolations(
   } else {
     const dailyLossPct =
       (-context.dailyRealizedPnl / context.startOfDayCapital) * 100;
-    if (dailyLossPct > limits.maxDailyLossPct) {
+    // `>=`, matching the circuit breaker's latch boundary: a day already at
+    // exactly the limit is a halted day, not a licence for one more entry
+    // (PR #490 finding 1 — the old `>` let exactly-2% losses slip the guard
+    // while the breaker, correctly, tripped).
+    if (dailyLossPct >= limits.maxDailyLossPct) {
       violations.push(
-        `daily loss ${dailyLossPct.toFixed(2)}% exceeds max ${limits.maxDailyLossPct}%`,
+        `daily loss ${dailyLossPct.toFixed(2)}% reaches or exceeds max ${limits.maxDailyLossPct}%`,
       );
     }
   }

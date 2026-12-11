@@ -2,7 +2,7 @@ import { describe, expect, it } from "bun:test";
 import * as fs from "fs";
 import * as os from "os";
 import * as nodePath from "path";
-import { Effect } from "effect";
+import { Effect, FileSystem, Layer } from "effect";
 import { BunFileSystem } from "@effect/platform-bun";
 import { PathLive } from "./path.ts";
 import { GatewayState, GatewayStateLive } from "./gateway-state.ts";
@@ -547,6 +547,109 @@ describe("GatewayState service", () => {
 
         expect(result.mode).toBe("down");
         expect(result.services.gateway.detail).toBe("gateway stopped");
+      } finally {
+        rmDir(home);
+      }
+    });
+  });
+
+  // PR #490 finding 8: concurrent start/stop writers shared one
+  // `${filePath}.tmp`; writer B could truncate writer A's temp file before
+  // A renamed it, publishing an empty document. Every write must use its
+  // own temp file, cleaned up when the rename fails.
+  describe("write temp file", () => {
+    it("uses a unique temp file per write and removes it on rename failure", async () => {
+      const home = tmpDir();
+      try {
+        const writtenPaths: string[] = [];
+        const removedPaths: string[] = [];
+        let failRename = false;
+        const recording: Layer.Layer<
+          FileSystem.FileSystem,
+          never,
+          FileSystem.FileSystem
+        > = Layer.effect(
+          FileSystem.FileSystem,
+          Effect.gen(function* () {
+            const real = yield* FileSystem.FileSystem;
+            const proxy = new Proxy(real, {
+              get(target, prop) {
+                const value = Reflect.get(target, prop, target);
+                if (typeof value !== "function") return value;
+                if (prop === "writeFileString") {
+                  return (path: string, ...rest: unknown[]) => {
+                    writtenPaths.push(path);
+                    return (value as (...a: unknown[]) => unknown).call(
+                      target,
+                      path,
+                      ...rest,
+                    );
+                  };
+                }
+                if (prop === "rename") {
+                  return (...args: unknown[]) =>
+                    failRename
+                      ? Effect.fail(
+                          new Error("rename boom (test injection)") as never,
+                        )
+                      : (value as (...a: unknown[]) => unknown).call(
+                          target,
+                          ...args,
+                        );
+                }
+                if (prop === "remove") {
+                  return (path: string, ...rest: unknown[]) => {
+                    removedPaths.push(path);
+                    return (value as (...a: unknown[]) => unknown).call(
+                      target,
+                      path,
+                      ...rest,
+                    );
+                  };
+                }
+                return (value as (...a: unknown[]) => unknown).bind(target);
+              },
+            });
+            return proxy as unknown as FileSystem.FileSystem;
+          }),
+        );
+        const runWrite = (mode: string) =>
+          Effect.runPromise(
+            Effect.gen(function* () {
+              const gw = yield* GatewayState;
+              yield* gw.write(makeDefaultState({ mode }));
+            }).pipe(
+              Effect.provide(GatewayStateLive),
+              Effect.provide(recording),
+              Effect.provide(PathLive(home)),
+              Effect.provide(BunFileSystem.layer),
+            ),
+          );
+
+        await runWrite("starting");
+        await runWrite("warming");
+        expect(writtenPaths).toHaveLength(2);
+        expect(new Set(writtenPaths).size).toBe(2);
+        expect(writtenPaths.every((p) => !p.endsWith(".tmp"))).toBe(true);
+        expect(
+          writtenPaths.every((p) => p.includes("gateway-state.json.tmp-")),
+        ).toBe(true);
+
+        failRename = true;
+        await runWrite("healthy");
+        expect(writtenPaths).toHaveLength(3);
+        const failedTmp = writtenPaths[2]!;
+        expect(removedPaths).toContain(failedTmp);
+        expect(fs.existsSync(failedTmp)).toBe(false);
+        const pidsDir = nodePath.join(home, "pids");
+        expect(
+          fs.readdirSync(pidsDir).filter((n) => n.includes(".tmp")),
+        ).toEqual([]);
+        // The failed write published nothing: last good document stands.
+        const persisted = JSON.parse(
+          fs.readFileSync(nodePath.join(pidsDir, "gateway-state.json"), "utf8"),
+        ) as { mode: string };
+        expect(persisted.mode).toBe("warming");
       } finally {
         rmDir(home);
       }

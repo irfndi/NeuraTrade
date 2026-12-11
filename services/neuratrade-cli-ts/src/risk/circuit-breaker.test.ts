@@ -51,6 +51,23 @@ describe("CircuitBreakerService", () => {
     expect(loss).toBe(1.5);
   });
 
+  // PR #490 finding 1: a committed exit's breaker notification is replayed
+  // idempotently by id. The same notification applied twice must count
+  // once, and a replayed loss landing exactly on the limit must trip.
+  it("applies a notification id at most once and trips at exactly the limit", async () => {
+    const db = freshDb();
+    const cb = makeCircuitBreakerService(db, 2);
+    // Loss of 20 on a 1000 baseline = exactly 2%: the old split-commit path
+    // lost this halt when the breaker write failed after the exit commit.
+    await Effect.runPromise(cb.recordTradeResult(-20, 1000, "grid-trade-1"));
+    expect(await Effect.runPromise(cb.isOpen())).toBe(true);
+    expect(await Effect.runPromise(cb.currentDailyLossPct())).toBe(2);
+    // Replay (crash after apply, before pending-row deletion): no double
+    // count, so the accumulated loss stays exactly 2%, not 4%.
+    await Effect.runPromise(cb.recordTradeResult(-20, 1000, "grid-trade-1"));
+    expect(await Effect.runPromise(cb.currentDailyLossPct())).toBe(2);
+  });
+
   it("opens when cumulative losses hit threshold", async () => {
     const db = freshDb();
     const cb = makeCircuitBreakerService(db, 2);

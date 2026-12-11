@@ -246,6 +246,26 @@ class InMemoryPaperRepository implements PaperTradingRepositoryService {
     return Effect.succeed(undefined);
   }
 
+  recordFlowClose() {
+    return Effect.void;
+  }
+
+  recordLadderTrades() {
+    return Effect.void;
+  }
+
+  recordLadderClose() {
+    return Effect.void;
+  }
+
+  listPendingBreakerNotifications() {
+    return Effect.succeed([]);
+  }
+
+  deleteBreakerNotification() {
+    return Effect.void;
+  }
+
   recordGridTrade(trade: GridPaperTrade) {
     return Effect.sync(() => {
       this.gridTrades.push(trade);

@@ -1839,6 +1839,35 @@ function finalizeGridBar(
   });
 }
 
+/**
+ * Replay committed exits whose breaker notification never landed (crash or
+ * write failure after recordGridExit's transaction). Runs before any new
+ * bar is processed, so a replayed loss trips the halt BEFORE another entry
+ * can be taken; a drain failure fails the iteration closed rather than
+ * trading on a breaker whose daily state is known-stale (PR #490 finding 1).
+ * Idempotent: the breaker claims each notification id at most once.
+ */
+function drainPendingBreakerNotifications(
+  repo: PaperTradingRepositoryService,
+  circuitBreaker: CircuitBreakerService,
+): Effect.Effect<
+  void,
+  PaperTradingRepositoryError | CircuitBreakerError,
+  never
+> {
+  return Effect.gen(function* () {
+    const pending = yield* repo.listPendingBreakerNotifications();
+    for (const notification of pending) {
+      yield* circuitBreaker.recordTradeResult(
+        toNumber(notification.realizedPnl),
+        toNumber(notification.startOfDayCapital),
+        notification.id,
+      );
+      yield* repo.deleteBreakerNotification(notification.id);
+    }
+  });
+}
+
 export function runGridPaperTradingIteration(
   options: GridPaperTradingOptions,
 ): Effect.Effect<
@@ -1858,8 +1887,9 @@ export function runGridPaperTradingIteration(
 > {
   return Effect.gen(function* () {
     const services = yield* loadGridServices();
-    const { repo, gateway, killSwitch } = services;
+    const { repo, gateway, killSwitch, circuitBreaker } = services;
     yield* repo.ensureTables();
+    yield* drainPendingBreakerNotifications(repo, circuitBreaker);
     const executionEnvironment = gridExecutionEnvironment(options);
     const strategyFingerprint = fingerprintStrategyManifest(
       strategyManifestFor(options, executionEnvironment),
@@ -2034,10 +2064,16 @@ function processGridBar(
         // a crash cannot book the trade without advancing the state
         // (state-machines.md RISK-04a).
         yield* repo.recordGridExit(close.trade, nextState);
+        // Idempotent by trade id: recordGridExit committed a pending
+        // breaker notification in the same transaction, so if this apply
+        // (or the delete below) fails, the next iteration's drain replays
+        // it exactly once instead of losing the loss (PR #490 finding 1).
         yield* circuitBreaker.recordTradeResult(
           toNumber(close.capitalAfter.minus(state.capital)),
           toNumber(startOfDayCapital),
+          close.trade.id,
         );
+        yield* repo.deleteBreakerNotification(close.trade.id);
         return { ...close, nextState };
       });
 

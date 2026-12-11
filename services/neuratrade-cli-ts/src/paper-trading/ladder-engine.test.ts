@@ -1420,6 +1420,49 @@ describe("runLadderPaperTradingIteration (persistence + resume)", () => {
     expect(open.closedThisIteration).toBeGreaterThan(0);
   });
 
+  // PR #490 finding 2: with the breaker open and rung 1 already filled, the
+  // bar machine must not fill rung 2 (new risk) but must still evaluate
+  // rung 1's target exit. Pre-fix, the flat-only guard let the whole bar
+  // through whenever any rung was open, fills included.
+  it("blocks fills of unfilled rungs while the breaker is open but still exits filled rungs", () => {
+    const opts = baseOptions();
+    const seedAndFill = () => {
+      const w = freshWorkingState(opts.initialCapital);
+      const c0 = candle(100, 100, 100, 100, 0);
+      advanceLadderBar(w, [c0], 0, opts, null); // seeds long levels 99 / 98
+      const c1 = candle(100, 100, 98.9, 99, 1);
+      const b1 = advanceLadderBar(w, [c0, c1], 1, opts, null); // fills rung 1 @ 99
+      expect(b1.fills).toHaveLength(1);
+      return { w, c0, c1 };
+    };
+    // Bar 2 touches rung 2's level (98) AND rung 1's target (100).
+    const c2 = candle(99, 100.5, 97.9, 100, 2);
+
+    const blockedRun = seedAndFill();
+    const blocked = advanceLadderBar(
+      blockedRun.w,
+      [blockedRun.c0, blockedRun.c1, c2],
+      2,
+      opts,
+      null,
+      true,
+    );
+    expect(blocked.fills).toHaveLength(0);
+    expect(blocked.closes.length).toBeGreaterThan(0);
+
+    // Control: the same bar without the block fills rung 2.
+    const openRun = seedAndFill();
+    const open = advanceLadderBar(
+      openRun.w,
+      [openRun.c0, openRun.c1, c2],
+      2,
+      opts,
+      null,
+      false,
+    );
+    expect(open.fills).toHaveLength(1);
+  });
+
   it("holds (never reprocesses) when no candle is newer than the last processed", async () => {
     const db = new Database(":memory:");
     const repo = new PaperTradingRepositorySQLite(db);
