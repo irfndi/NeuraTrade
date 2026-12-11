@@ -443,11 +443,12 @@ interface GridBarInput {
   readonly market: GridMarketData;
   readonly note?: string;
   /**
-   * The pending-breaker drain failed this iteration (finding 1): block NEW
-   * entries only. Open positions still reconcile and evaluate exits/stops;
-   * the failed notifications stay pending for the next iteration's drain.
+   * Entries are blocked this iteration: the ordered pending drain left a
+   * notification pending (or failed), or the breaker latched after the
+   * drain. Block NEW entries only; open positions still reconcile and
+   * evaluate exits/stops.
    */
-  readonly breakerDrainFailed?: boolean;
+  readonly entriesBlocked?: boolean;
 }
 
 interface GridStateOperationResult {
@@ -1863,20 +1864,87 @@ function drainPendingBreakerNotifications(
   repo: PaperTradingRepositoryService,
   circuitBreaker: CircuitBreakerService,
 ): Effect.Effect<
-  void,
+  boolean,
   PaperTradingRepositoryError | CircuitBreakerError,
   never
 > {
   return Effect.gen(function* () {
+    // FIFO by insertion (rowid order from the repository): stop at the
+    // first failure so a later notification can never apply ahead of an
+    // earlier pending one. Returns true when entries must block (a row
+    // remains pending or the drain failed partway).
     const pending = yield* repo.listPendingBreakerNotifications();
     for (const notification of pending) {
-      yield* circuitBreaker.recordTradeResult(
+      const applied = yield* circuitBreaker
+        .recordTradeResult(
+          toNumber(notification.realizedPnl),
+          toNumber(notification.startOfDayCapital),
+          notification.id,
+          notification.date,
+        )
+        .pipe(Effect.result);
+      if (applied._tag === "Failure") {
+        console.warn(
+          `[grid] breaker drain stopped at ${notification.id}: ${
+            applied.failure instanceof Error
+              ? applied.failure.message
+              : String(applied.failure)
+          }; notification retained`,
+        );
+        return true;
+      }
+      const deleted = yield* repo
+        .deleteBreakerNotification(notification.id)
+        .pipe(Effect.result);
+      if (deleted._tag === "Failure") {
+        console.warn(
+          `[grid] breaker notification ${notification.id} applied but cleanup failed; retained for next drain (idempotent claim prevents double-count)`,
+        );
+        return true;
+      }
+    }
+    return false;
+  });
+}
+
+/** Deliver a just-committed notification ONLY when no earlier pending row
+ *  stands ahead of it (the iteration-start drain left the queue empty).
+ *  A cleanup failure after a successful apply retains the row and still
+ *  returns the booked close (the applied-id claim makes retry a no-op). */
+function deliverGridNotificationIfQueueEmpty(
+  repo: PaperTradingRepositoryService,
+  circuitBreaker: CircuitBreakerService,
+  notification: BreakerNotificationPending,
+  queueEmpty: boolean,
+): Effect.Effect<void, never> {
+  return Effect.gen(function* () {
+    if (!queueEmpty) {
+      console.warn(
+        `[grid] breaker delivery for ${notification.id} deferred behind earlier pending notifications (commit order preserved)`,
+      );
+      return;
+    }
+    const delivered = yield* circuitBreaker
+      .recordTradeResult(
         toNumber(notification.realizedPnl),
         toNumber(notification.startOfDayCapital),
         notification.id,
         notification.date,
+      )
+      .pipe(Effect.result);
+    if (delivered._tag === "Failure") {
+      console.warn(
+        `[grid] breaker delivery for ${notification.id} failed; pending notification retained for next drain`,
       );
-      yield* repo.deleteBreakerNotification(notification.id);
+      return;
+    }
+    const deleted = yield* repo
+      .deleteBreakerNotification(notification.id)
+      .pipe(Effect.result);
+    if (deleted._tag === "Failure") {
+      console.warn(
+        `[grid] breaker notification ${notification.id} applied but cleanup failed; retained for next drain`,
+      );
     }
   });
 }
@@ -2122,6 +2190,7 @@ function recordGridExitWithRetries(
   repo: PaperTradingRepositoryService,
   trade: GridPaperTrade,
   nextState: GridPaperState,
+  recoveryId?: string,
 ): Effect.Effect<
   { readonly notification: BreakerNotificationPending } | null,
   never
@@ -2129,7 +2198,7 @@ function recordGridExitWithRetries(
   return Effect.gen(function* () {
     for (let attempt = 0; attempt < 3; attempt++) {
       const saved = yield* repo
-        .recordGridExit(trade, nextState)
+        .recordGridExit(trade, nextState, recoveryId)
         .pipe(Effect.result);
       if (saved._tag === "Success") return { notification: saved.success };
       console.warn(
@@ -2194,10 +2263,14 @@ function replayGridConfirmedExitRecoveries(
           failureNote: `confirmed-exit recovery ${recovery.id} is unparseable — manual reconciliation required`,
         };
       }
+      // The recovery row is deleted inside the booking transaction
+      // (keyed by recovery id), so a crash cannot leave a booked close
+      // whose recovery replays into a PK collision.
       const committed = yield* recordGridExitWithRetries(
         repo,
         parsed.trade,
         parsed.state,
+        recovery.id,
       );
       if (committed === null) {
         yield* killSwitch.engage(
@@ -2207,9 +2280,6 @@ function replayGridConfirmedExitRecoveries(
           booked: 0,
           failureNote: `confirmed grid exit ${parsed.trade.id} (order ${parsed.trade.exitOrderId ?? "unknown"}) still cannot be booked; recovery ${recovery.id} retained — kill switch engaged`,
         };
-      }
-      if (repo.deleteConfirmedCloseRecovery !== undefined) {
-        yield* repo.deleteConfirmedCloseRecovery(recovery.id);
       }
       console.warn(
         `[grid] booked recovered confirmed exit ${parsed.trade.id} from ${recovery.id} without a venue order`,
@@ -2241,23 +2311,6 @@ export function runGridPaperTradingIteration(
     const services = yield* loadGridServices();
     const { repo, gateway, killSwitch, circuitBreaker } = services;
     yield* repo.ensureTables();
-    // Finding 1: a failed drain blocks NEW ENTRIES, not stops. Capture the
-    // failure (pending rows stay for the next drain) and let open-position
-    // iterations proceed to reconciliation/exit evaluation below.
-    const drainResult = yield* drainPendingBreakerNotifications(
-      repo,
-      circuitBreaker,
-    ).pipe(Effect.result);
-    const breakerDrainFailed = drainResult._tag === "Failure";
-    if (breakerDrainFailed) {
-      console.warn(
-        `[grid] breaker notification drain failed (${
-          drainResult.failure instanceof Error
-            ? drainResult.failure.message
-            : String(drainResult.failure)
-        }); new entries blocked this iteration, exits still evaluated`,
-      );
-    }
     const executionEnvironment = gridExecutionEnvironment(options);
     const strategyFingerprint = fingerprintStrategyManifest(
       strategyManifestFor(options, executionEnvironment),
@@ -2289,6 +2342,30 @@ export function runGridPaperTradingIteration(
             options.timeframe,
           )) ?? loadedState.state)
         : loadedState.state;
+    // ONE ordered drain, AFTER recovery replay: a recovered exit's pending
+    // notification is in the queue this drain sees, so its breaker decision
+    // lands before any entry below. A failed/partly-applied drain blocks
+    // new entries this iteration but never aborts exit evaluation; the
+    // breaker latch is re-checked after the drain (fail-closed on error)
+    // so the flat paper path cannot enter on a just-tripped breaker.
+    const drainResult = yield* drainPendingBreakerNotifications(
+      repo,
+      circuitBreaker,
+    ).pipe(Effect.result);
+    const drainBlocked =
+      drainResult._tag === "Failure" ? true : drainResult.success;
+    if (drainBlocked) {
+      console.warn(
+        `[grid] breaker notification drain incomplete; new entries blocked this iteration, exits still evaluated`,
+      );
+    }
+    const breakerOpenResult = yield* circuitBreaker
+      .isOpen()
+      .pipe(Effect.result);
+    const breakerOpen =
+      breakerOpenResult._tag === "Success" && breakerOpenResult.success;
+    const entriesBlocked =
+      drainBlocked || breakerOpenResult._tag === "Failure" || breakerOpen;
     const guardedState = yield* guardKilledGridState(
       stateAfterRecovery,
       repo,
@@ -2312,7 +2389,7 @@ export function runGridPaperTradingIteration(
       services,
       market: market.market!,
       note: loadedState.reseedNote,
-      breakerDrainFailed,
+      entriesBlocked,
     });
   });
 }
@@ -2404,6 +2481,7 @@ function processGridBar(
     const startOfDayCapital = yield* repo.getStartOfDayCapital(
       new Date(),
       state.capital,
+      "grid",
     );
 
     const closePosition = (
@@ -2487,33 +2565,27 @@ function processGridBar(
           return yield* Effect.fail(new PaperTradingRepositoryError(reason));
         }
         // Immediate delivery uses the COMMITTED notification (its anchored
-        // baseline/id/date), identical to replay (finding 3). A delivery
-        // failure keeps the pending row for the next drain and must not
-        // abort the iteration — the exit is already booked (finding 1).
-        const delivered = yield* circuitBreaker
-          .recordTradeResult(
-            toNumber(committed.notification.realizedPnl),
-            toNumber(committed.notification.startOfDayCapital),
-            committed.notification.id,
-            committed.notification.date,
-          )
-          .pipe(Effect.result);
-        if (delivered._tag === "Success") {
-          yield* repo.deleteBreakerNotification(committed.notification.id);
-        } else {
-          console.warn(
-            `[grid] breaker delivery for ${committed.notification.id} failed; pending notification retained for next drain`,
-          );
-        }
+        // baseline/id/date), identical to replay, ONLY when the drain left
+        // the queue empty: a later exit must never apply ahead of an
+        // earlier pending notification. Cleanup failure after a successful
+        // apply retains the row (idempotent claim) and still reports the
+        // booked close.
+        yield* deliverGridNotificationIfQueueEmpty(
+          repo,
+          circuitBreaker,
+          committed.notification,
+          input.entriesBlocked !== true,
+        );
         return { ...close, nextState };
       });
 
-    if (state.side === null && input.breakerDrainFailed === true) {
-      // Finding 1: breaker state is known-stale — block the entry, but let
-      // the bar finalize normally. Open-position iterations never reach
-      // this branch, so stops/exits are always evaluated.
+    if (state.side === null && input.entriesBlocked === true) {
+      // Breaker state is known-stale or latched (drain applied a recovered
+      // loss this iteration, or a notification remains pending) — block the
+      // entry, but let the bar finalize normally. Open-position iterations
+      // never reach this branch, so stops/exits are always evaluated.
       note =
-        "breaker notification drain failed — new entries blocked this iteration (pending retained for retry)";
+        "entries blocked this iteration (breaker drain incomplete or breaker open; pending retained for retry)";
     } else if (state.side === null) {
       const flatResult = yield* processFlatGridBar({
         state,

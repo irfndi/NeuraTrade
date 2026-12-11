@@ -183,8 +183,17 @@ class InMemoryPaperRepository implements PaperTradingRepositoryService {
     });
   }
 
-  recordGridExit(trade: GridPaperTrade, state: GridPaperState) {
+  recordGridExit(
+    trade: GridPaperTrade,
+    state: GridPaperState,
+    recoveryId?: string,
+  ) {
     return Effect.sync(() => {
+      if (recoveryId !== undefined) {
+        this.confirmedCloseRecoveries = this.confirmedCloseRecoveries.filter(
+          (r) => r.id !== recoveryId,
+        );
+      }
       this.gridTrades.push(trade);
       this.gridState = state;
       const pending: BreakerNotificationPending = {
@@ -1974,6 +1983,62 @@ describe("grid paper engine", () => {
     );
   });
 
+  // Order preservation: a stuck earlier notification (-2% class) must
+  // block delivery of a later exit's notification; applying the later
+  // exit first could miss the latch the in-order sequence trips.
+  it("never delivers a later exit ahead of a stuck earlier notification", async () => {
+    const repo = new InMemoryPaperRepository();
+    const candles = makeCandles(20, 1000, "oscillate");
+    const opts = makeOptions({ gridPauseAfterLossBars: 0 });
+    await runWithRepo(opts, repo, candles);
+    const opened = await Effect.runPromise(
+      repo.getGridState("binance", "ETH/USDT", "15m"),
+    );
+    expect(opened?.side).not.toBeNull();
+    repo.pendingBreakerNotifications.push({
+      id: "stuck-earlier",
+      realizedPnl: money(-5),
+      startOfDayCapital: money(20),
+      date: new Date().toISOString().slice(0, 10),
+    });
+    const applied: string[] = [];
+    const selectiveBreaker: CircuitBreakerService = {
+      isOpen: () => Effect.succeed(false),
+      getReason: () => Effect.succeed(""),
+      currentDailyLossPct: () => Effect.succeed(0),
+      recordTradeResult: (_pnl, _baseline, id) =>
+        id === "stuck-earlier"
+          ? Effect.fail(new CircuitBreakerError("disk full (test injection)"))
+          : Effect.sync(() => {
+              applied.push(id ?? "");
+            }),
+      reset: () => Effect.void,
+    };
+    let closed = false;
+    for (let i = 0; i < 10 && !closed; i++) {
+      const result = await runWithRepo(
+        opts,
+        repo,
+        candles,
+        undefined,
+        makeRiskGuard(),
+        selectiveBreaker,
+      );
+      if (result.action === "closed") closed = true;
+    }
+    expect(closed).toBe(true);
+    const booked = (
+      await Effect.runPromise(
+        repo.listRecentGridTrades("binance", "ETH/USDT", "15m", 100),
+      )
+    )[0]!;
+    expect(applied).not.toContain(booked.id);
+    expect(repo.pendingBreakerNotifications.map((n) => n.id)).toEqual([
+      "stuck-earlier",
+      booked.id,
+    ]);
+  });
+
   it("blocks new entries while the breaker drain fails (flat)", async () => {
     const repo = new InMemoryPaperRepository();
     repo.pendingBreakerNotifications.push({
@@ -1999,7 +2064,7 @@ describe("grid paper engine", () => {
       failingBreaker,
     );
     expect(result.action).toBe("hold");
-    expect(result.note).toContain("new entries blocked");
+    expect(result.note).toContain("entries blocked");
     const state = await Effect.runPromise(
       repo.getGridState("binance", "ETH/USDT", "15m"),
     );

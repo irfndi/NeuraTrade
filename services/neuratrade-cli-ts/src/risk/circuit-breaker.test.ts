@@ -276,6 +276,29 @@ describe("CircuitBreakerService", () => {
     expect(loss).toBe(2);
   });
 
+  // Sequential exact accumulation: float REAL summed
+  // 0.29+0.29+0.29+1.13 to 1.9999999999999998 and missed the trip.
+  it("trips exactly at the limit across sequential closes", async () => {
+    const db = freshDb();
+    const cb = makeCircuitBreakerService(db, 2);
+    for (const pnl of [-0.29, -0.29, -0.29]) {
+      await Effect.runPromise(cb.recordTradeResult(pnl, 100));
+    }
+    expect(await Effect.runPromise(cb.isOpen())).toBe(false);
+    await Effect.runPromise(cb.recordTradeResult(-1.13, 100));
+    expect(await Effect.runPromise(cb.currentDailyLossPct())).toBe(2);
+    expect(await Effect.runPromise(cb.isOpen())).toBe(true);
+  });
+
+  it("treats a zero limit as: clean passes, any negative loss trips", async () => {
+    const db = freshDb();
+    const cb = makeCircuitBreakerService(db, 0);
+    await Effect.runPromise(cb.recordTradeResult(0, 100));
+    expect(await Effect.runPromise(cb.isOpen())).toBe(false);
+    await Effect.runPromise(cb.recordTradeResult(-0.01, 100));
+    expect(await Effect.runPromise(cb.isOpen())).toBe(true);
+  });
+
   it("stays open after a loss-then-profit recovery (latch semantics)", async () => {
     const db = freshDb();
     const cb = makeCircuitBreakerService(db, 2);

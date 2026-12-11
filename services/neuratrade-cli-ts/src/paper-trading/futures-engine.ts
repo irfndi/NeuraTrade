@@ -432,6 +432,7 @@ function handleFuturesScaleOut(
       options.scaleOutPct,
       currentCandle.timestamp,
       state.capital,
+      "futures",
     );
     const closeFee = exitPrice
       .times(scaleOut.trade.size)
@@ -523,6 +524,7 @@ function handleFuturesClose(
       exitReason,
       currentCandle.timestamp,
       state.capital,
+      "futures",
     );
     const capital = state.capital.plus(trade.pnl).minus(closeFee);
     const peakCapital = Decimal.max(state.peakCapital, capital);
@@ -813,6 +815,7 @@ function processFuturesMarket(
     const startOfDayCapital = yield* services.repo.getStartOfDayCapital(
       new Date(),
       state.capital,
+      "futures",
     );
     const iterationState = { ...state, todayPnl, startOfDayCapital };
 

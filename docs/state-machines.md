@@ -577,6 +577,15 @@ fills (order detail / venue position) after a successful cancellation too,
 exactly as after `CANCEL_FAILED`; never treat a confirmed cancel alone as
 proof the venue is flat.
 
+**Reconciliation is NOT promised on the next iteration (PR #490 round 3).**
+`guardOrphanPosition` does not reconcile an unrecorded partial fill when
+another rung is already open, and an open circuit breaker can prevent the
+guard from running at all. The fill can therefore remain locally invisible
+for longer than one iteration, until the blocking rung closes and the
+breaker permits the guard to run. Do not rely on next-iteration recovery
+for this case; track it as a known gap (`clever-cabin-fp4w`) rather than
+assuming automatic repair.
+
 ---
 
 ## SM-RECON — Grid live reconciliation
@@ -620,6 +629,23 @@ reachable invalid state found.
   close. RISK-03c: the day's baseline is anchored by the first trade. RISK-06:
   atomic state-file rename, PID read-back verification, dead `degraded` branch
   removed. Six regression tests, each verified to fail on the pre-fix code.
+- **2026-12-11** — PR #490 CodeRabbit round 3 (review 6298775527). One
+  ordered pending-notification drain per engine at iteration start (grid
+  after recovery replay, ladder before load): FIFO by insertion, a failed
+  drain blocks entries/fills but never exits, and a later exit never
+  delivers ahead of an earlier pending notification. Recovery completion
+  (book retained close + delete recovery row) is one transaction for
+  grid/flow/ladder, idempotent by recovery id. Ladder confirmed closes
+  retain a recovery payload before the kill switch engages. The breaker
+  accumulates exact Decimal PnL (TEXT column; sequential 0.29/0.29/0.29/
+  1.13 trips 2% exactly) and shares the guards' zero-limit policy (clean
+  at 0 passes, any negative loss at 0 trips). The daily baseline is scoped
+  per capital pool (`paper_start_of_day_capital` PK `(date, pool)`), so a
+  Flow close cannot anchor Grid's baseline. Flow books each confirmed
+  partial fill as its own dated ledger entry in the transaction that
+  reduces tracked qty (recovery payload on failure), and reloads exact
+  `capitalDecimal` for entry/close math. Docs no longer promise
+  next-iteration `guardOrphanPosition` reconciliation (see SM-ORDER note).
 - **2026-12-11** — PR #490 CodeRabbit round (review 6296991511). Breaker
   notifications for grid/ladder closes are durable (pending outbox committed
   with the exit, idempotent replay by notification id; the guard's daily-loss

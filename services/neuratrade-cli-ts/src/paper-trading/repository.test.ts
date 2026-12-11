@@ -494,7 +494,7 @@ describe("PaperTradingRepositorySQLite", () => {
     expect(
       (
         await Effect.runPromise(
-          repository.getStartOfDayCapital(closedAt, money("990")),
+          repository.getStartOfDayCapital(closedAt, money("990"), "grid"),
         )
       ).toString(),
     ).toBe("1000");
@@ -523,7 +523,7 @@ describe("PaperTradingRepositorySQLite", () => {
     expect(
       (
         await Effect.runPromise(
-          repository.getStartOfDayCapital(closedAt, money("980")),
+          repository.getStartOfDayCapital(closedAt, money("980"), "grid"),
         )
       ).toString(),
     ).toBe("1000");
@@ -569,7 +569,7 @@ describe("PaperTradingRepositorySQLite", () => {
       expect(
         (
           await Effect.runPromise(
-            repository.getStartOfDayCapital(closedAt, money("995")),
+            repository.getStartOfDayCapital(closedAt, money("995"), "paper"),
           )
         ).toString(),
       ).toBe("1000");
@@ -592,7 +592,7 @@ describe("PaperTradingRepositorySQLite", () => {
       expect(
         (
           await Effect.runPromise(
-            repository.getStartOfDayCapital(closedAt, money("997.5")),
+            repository.getStartOfDayCapital(closedAt, money("997.5"), "paper"),
           )
         ).toString(),
       ).toBe("1000");
@@ -629,7 +629,7 @@ describe("PaperTradingRepositorySQLite", () => {
     expect(
       (
         await Effect.runPromise(
-          repository.getStartOfDayCapital(closedAt, money("995")),
+          repository.getStartOfDayCapital(closedAt, money("995"), "ladder"),
         )
       ).toString(),
     ).toBe("1000");
@@ -768,7 +768,7 @@ describe("PaperTradingRepositorySQLite", () => {
     expect(
       (
         await Effect.runPromise(
-          repository.getStartOfDayCapital(closedAt, money("995")),
+          repository.getStartOfDayCapital(closedAt, money("995"), "ladder"),
         )
       ).toString(),
     ).toBe("1000");
@@ -896,7 +896,7 @@ describe("PaperTradingRepositorySQLite", () => {
     expect(
       (
         await Effect.runPromise(
-          repository.getStartOfDayCapital(day2, money("980")),
+          repository.getStartOfDayCapital(day2, money("980"), "ladder"),
         )
       ).toString(),
     ).toBe("990");
@@ -1024,6 +1024,308 @@ describe("PaperTradingRepositorySQLite", () => {
       repository.getFlowTradeState("bybit-futures", "BTCUSDT"),
     );
     expect(afterSecond?.capital).toBe(980);
+    db.close();
+  });
+
+  // Pool scoping: a Flow close anchors only the flow pool's baseline; a
+  // Grid read on the same date/DB must not inherit Flow's 10,000 anchor.
+  it("scopes the daily baseline to its capital pool", async () => {
+    const db = new Database(":memory:");
+    const repository = new PaperTradingRepositorySQLite(db);
+    await Effect.runPromise(repository.ensureTables());
+    const closedAt = new Date("2026-08-03T01:00:00.000Z");
+    await Effect.runPromise(
+      repository.recordFlowClose(
+        {
+          id: "flow-pool-1",
+          exchange: "bybit-futures",
+          symbol: "BTCUSDT",
+          timeframe: "5m",
+          side: "LONG",
+          entryPrice: 60_000,
+          exitPrice: 60_000,
+          qty: 0.01,
+          capitalBefore: 10_000,
+          capitalAfter: 10_000,
+          pnl: 0,
+          pnlPct: 0,
+          exitReason: "time",
+          openedAt: new Date(closedAt.getTime() - 600_000),
+          closedAt,
+          capitalBeforeDecimal: "10000",
+          capitalAfterDecimal: "10000",
+          pnlDecimal: "0",
+        },
+        "bybit-futures",
+        "BTCUSDT",
+      ),
+    );
+    expect(
+      (
+        await Effect.runPromise(
+          repository.getStartOfDayCapital(closedAt, money("100"), "grid"),
+        )
+      ).toString(),
+    ).toBe("100");
+    expect(
+      (
+        await Effect.runPromise(
+          repository.getStartOfDayCapital(closedAt, money("100"), "flow"),
+        )
+      ).toString(),
+    ).toBe("10000");
+    db.close();
+  });
+
+  // Exact flow capital reload: the Decimal string survives even when the
+  // REAL mirror rounds (1099.999999996 stored, 1100 displayed).
+  it("reloads flow capitalDecimal exactly", async () => {
+    const db = new Database(":memory:");
+    const repository = new PaperTradingRepositorySQLite(db);
+    await Effect.runPromise(repository.ensureTables());
+    const closedAt = new Date("2026-08-03T02:00:00.000Z");
+    await Effect.runPromise(
+      repository.recordFlowClose(
+        {
+          id: "flow-exact-1",
+          exchange: "bybit-futures",
+          symbol: "BTCUSDT",
+          timeframe: "5m",
+          side: "LONG",
+          entryPrice: 60_000,
+          exitPrice: 60_001,
+          qty: 0.01,
+          capitalBefore: 1100,
+          capitalAfter: 1100,
+          pnl: 0,
+          pnlPct: 0,
+          exitReason: "time",
+          openedAt: new Date(closedAt.getTime() - 600_000),
+          closedAt,
+          capitalBeforeDecimal: "1100",
+          capitalAfterDecimal: "1099.999999996",
+          pnlDecimal: "-0.000000004",
+        },
+        "bybit-futures",
+        "BTCUSDT",
+      ),
+    );
+    const state = await Effect.runPromise(
+      repository.getFlowTradeState("bybit-futures", "BTCUSDT"),
+    );
+    expect(state?.capitalDecimal).toBe("1099.999999996");
+    db.close();
+  });
+
+  // Recovery completion is atomic with booking: the recovery row deletes
+  // inside the close transaction, and a replay after a crash-before-delete
+  // (row still present, trade already booked) completes without a PK clash.
+  it("deletes a grid recovery row inside the booking transaction, idempotently", async () => {
+    const db = new Database(":memory:");
+    const repository = new PaperTradingRepositorySQLite(db);
+    await Effect.runPromise(repository.ensureTables());
+    const closedAt = new Date("2026-08-03T03:00:00.000Z");
+    const trade = {
+      id: "grid-recovery-1",
+      exchange: "bitget-futures",
+      symbol: "BTC/USDT:USDT",
+      timeframe: "15m",
+      side: "long" as const,
+      entryPrice: money("100"),
+      exitPrice: money("99"),
+      capitalBefore: money("1000"),
+      capitalAfter: money("990"),
+      pnlPct: money("-1"),
+      exitReason: "stop" as const,
+      openedAt: new Date(closedAt.getTime() - 600_000),
+      closedAt,
+    };
+    const flatState = {
+      exchange: "bitget-futures",
+      symbol: "BTC/USDT:USDT",
+      timeframe: "15m",
+      capital: money("990"),
+      peakCapital: money("1000"),
+      paused: 0,
+      side: null,
+      entryPrice: money(0),
+      gridStepPct: 1,
+      gridMaxGrids: 2,
+      gridPauseAfterLossBars: 0,
+      feePct: 0.2,
+      slippageBps: 5,
+      trendFilterPeriod: 10,
+      maxPositionPct: 100,
+      maxDrawdownPct: 100,
+      leverage: 1,
+      killed: false,
+      lastTimestamp: closedAt,
+      updatedAt: closedAt,
+    } satisfies GridPaperState;
+    await Effect.runPromise(
+      repository.saveConfirmedCloseRecovery!({
+        id: "grid-close:grid-recovery-1",
+        engine: "grid",
+        exchange: "bitget-futures",
+        symbol: "BTC/USDT:USDT",
+        payload: "{}",
+        createdAt: closedAt.toISOString(),
+      }),
+    );
+    await Effect.runPromise(
+      repository.recordGridExit(trade, flatState, "grid-close:grid-recovery-1"),
+    );
+    expect(
+      await Effect.runPromise(
+        repository.listConfirmedCloseRecoveries(
+          "grid",
+          "bitget-futures",
+          "BTC/USDT:USDT",
+        ),
+      ),
+    ).toHaveLength(0);
+    // Legacy crash window: row somehow still present after booking.
+    await Effect.runPromise(
+      repository.saveConfirmedCloseRecovery!({
+        id: "grid-close:grid-recovery-1",
+        engine: "grid",
+        exchange: "bitget-futures",
+        symbol: "BTC/USDT:USDT",
+        payload: "{}",
+        createdAt: closedAt.toISOString(),
+      }),
+    );
+    await Effect.runPromise(
+      repository.recordGridExit(trade, flatState, "grid-close:grid-recovery-1"),
+    );
+    const trades = await Effect.runPromise(
+      repository.listRecentGridTrades(
+        "bitget-futures",
+        "BTC/USDT:USDT",
+        "15m",
+        10,
+      ),
+    );
+    expect(trades).toHaveLength(1);
+    expect(
+      await Effect.runPromise(
+        repository.listConfirmedCloseRecoveries(
+          "grid",
+          "bitget-futures",
+          "BTC/USDT:USDT",
+        ),
+      ),
+    ).toHaveLength(0);
+    db.close();
+  });
+
+  // A flow partial fill books its own dated entry AND reduces tracked qty
+  // in one transaction; deleting its recovery row rides the same tx.
+  it("recordFlowPartialFill books the fill and reduces qty atomically", async () => {
+    const db = new Database(":memory:");
+    const repository = new PaperTradingRepositorySQLite(db);
+    await Effect.runPromise(repository.ensureTables());
+    const closedAt = new Date("2026-08-03T04:00:00.000Z");
+    await Effect.runPromise(
+      repository.saveFlowTradeState({
+        exchange: "bybit-futures",
+        symbol: "BTCUSDT",
+        side: "LONG",
+        entryPrice: 60_000,
+        qty: 1,
+        entryTime: closedAt.getTime() - 600_000,
+        stopPrice: 59_000,
+        lastPeak: 60_100,
+        exitAt: closedAt.getTime() + 600_000,
+        orderId: "entry-1",
+        capital: 1000,
+        capitalDecimal: "1000",
+        atr: 100,
+        stage: "initial",
+        entryOfiSign: 1,
+        lastPrice: 59_900,
+        killed: false,
+        updatedAt: closedAt.getTime() - 600_000,
+      }),
+    );
+    await Effect.runPromise(
+      repository.saveConfirmedCloseRecovery!({
+        id: "flow-close:partial-1",
+        engine: "flow",
+        exchange: "bybit-futures",
+        symbol: "BTCUSDT",
+        payload: "{}",
+        createdAt: closedAt.toISOString(),
+      }),
+    );
+    await Effect.runPromise(
+      repository.recordFlowPartialFill!(
+        {
+          id: "partial-1",
+          exchange: "bybit-futures",
+          symbol: "BTCUSDT",
+          timeframe: "5m",
+          side: "LONG",
+          entryPrice: 60_000,
+          exitPrice: 59_900,
+          qty: 0.4,
+          capitalBefore: 1000,
+          capitalAfter: 960,
+          pnl: -40,
+          pnlPct: -4,
+          exitReason: "stop",
+          openedAt: new Date(closedAt.getTime() - 600_000),
+          closedAt,
+          capitalBeforeDecimal: "1000",
+          capitalAfterDecimal: "960",
+          pnlDecimal: "-40",
+        },
+        {
+          exchange: "bybit-futures",
+          symbol: "BTCUSDT",
+          side: "LONG",
+          entryPrice: 60_000,
+          qty: 0.6,
+          entryTime: closedAt.getTime() - 600_000,
+          stopPrice: 59_000,
+          lastPeak: 60_100,
+          exitAt: closedAt.getTime() + 600_000,
+          orderId: "entry-1",
+          capital: 960,
+          capitalDecimal: "960",
+          peakCapital: 1000,
+          peakCapitalDecimal: "1000",
+          partialFilledQty: 0.4,
+          atr: 100,
+          stage: "initial",
+          entryOfiSign: 1,
+          lastPrice: 59_900,
+          killed: false,
+          updatedAt: closedAt.getTime(),
+        },
+        money("1000"),
+        "flow-close:partial-1",
+      ),
+    );
+    expect(
+      (
+        await Effect.runPromise(repository.getTodayRealizedPnl(closedAt))
+      ).toString(),
+    ).toBe("-40");
+    const state = await Effect.runPromise(
+      repository.getFlowTradeState("bybit-futures", "BTCUSDT"),
+    );
+    expect(state?.qty).toBe(0.6);
+    expect(state?.capitalDecimal).toBe("960");
+    expect(
+      await Effect.runPromise(
+        repository.listConfirmedCloseRecoveries(
+          "flow",
+          "bybit-futures",
+          "BTCUSDT",
+        ),
+      ),
+    ).toHaveLength(0);
     db.close();
   });
 

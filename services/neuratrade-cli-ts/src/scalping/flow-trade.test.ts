@@ -197,6 +197,7 @@ class FakeRepo implements PaperTradingRepositoryService {
     _exchange?: string,
     _symbol?: string,
     peakDec?: ReturnType<typeof money>,
+    recoveryId?: string,
   ) => {
     if (this.recordFlowCloseFailsRemaining > 0) {
       this.recordFlowCloseFailsRemaining--;
@@ -206,6 +207,9 @@ class FakeRepo implements PaperTradingRepositoryService {
     }
     return Effect.sync(() => {
       this.flowTrades.push(trade);
+      if (recoveryId !== undefined) {
+        this.recoveries = this.recoveries.filter((r) => r.id !== recoveryId);
+      }
       this.state = {
         exchange: trade.exchange,
         symbol: trade.symbol,
@@ -231,6 +235,27 @@ class FakeRepo implements PaperTradingRepositoryService {
         killed: false,
         updatedAt: trade.closedAt.getTime(),
       };
+    });
+  };
+  recordFlowPartialFillFailsRemaining = 0;
+  recordFlowPartialFill = (
+    trade: (typeof this.flowTrades)[number],
+    heldState: FlowTradeState,
+    _peakDec?: ReturnType<typeof money>,
+    recoveryId?: string,
+  ) => {
+    if (this.recordFlowPartialFillFailsRemaining > 0) {
+      this.recordFlowPartialFillFailsRemaining--;
+      return Effect.fail(
+        new PaperTradingRepositoryError("db gone (test injection)"),
+      );
+    }
+    return Effect.sync(() => {
+      this.flowTrades.push(trade);
+      if (recoveryId !== undefined) {
+        this.recoveries = this.recoveries.filter((r) => r.id !== recoveryId);
+      }
+      this.state = { ...heldState };
     });
   };
   recordLadderTrades = () => Effect.die(new Error("unused"));
@@ -517,29 +542,6 @@ function run(
       opts,
     ),
   );
-}
-
-/** Push the gateway 60 bars past the entry series so the time exit fires. */
-function advancePastEntry(gateway: FakeGateway, repo: FakeRepo): void {
-  const lastTs =
-    gateway.candles[gateway.candles.length - 1]!.timestamp.getTime();
-  const base = gateway.candles[gateway.candles.length - 1]!.close;
-  const later: CandleLike[] = [];
-  let price = base;
-  for (let i = 0; i < 60; i++) {
-    const close = price * 1.0005;
-    later.push({
-      open: price,
-      high: price * 1.001,
-      low: price * 0.999,
-      close,
-      volume: 1000,
-      timestamp: new Date(lastTs + (i + 1) * 300_000),
-    });
-    price = close;
-  }
-  gateway.load(later);
-  repo.oi = [];
 }
 
 const SPEC: ContractSizeSpec = {
@@ -1131,7 +1133,27 @@ describe("flow-trade engine", () => {
     const qty = opened.state.qty!;
     adapter.closePrice = entryPrice + 10;
     adapter.closeFillQty = qty * 0.4;
-    advancePastEntry(gateway, repo);
+    {
+      const lastTs =
+        gateway.candles[gateway.candles.length - 1]!.timestamp.getTime();
+      const base = gateway.candles[gateway.candles.length - 1]!.close;
+      const later: CandleLike[] = [];
+      let price = base;
+      for (let i = 0; i < 60; i++) {
+        const close = price * 1.0005;
+        later.push({
+          open: price,
+          high: price * 1.001,
+          low: price * 0.999,
+          close,
+          volume: 1000,
+          timestamp: new Date(lastTs + (i + 1) * 300_000),
+        });
+        price = close;
+      }
+      gateway.load(later);
+      repo.oi = [];
+    }
 
     const partial = await run(
       repo,
@@ -1144,7 +1166,10 @@ describe("flow-trade engine", () => {
     );
     expect(partial.action).toBe("hold");
     expect(partial.note).toContain("partial close confirmed");
-    expect(repo.flowTrades).toHaveLength(0); // not finalized yet
+    // The partial fill is booked NOW as its own dated entry (10 * 0.4qty).
+    expect(repo.flowTrades).toHaveLength(1);
+    expect(repo.flowTrades[0]?.qty).toBeCloseTo(qty * 0.4, 6);
+    expect(repo.flowTrades[0]?.pnl).toBeCloseTo(10 * qty * 0.4, 6);
     expect(repo.state?.qty).toBeCloseTo(qty * 0.6, 6);
     expect(repo.state?.partialFilledQty).toBeCloseTo(qty * 0.4, 6);
     expect(adapter.positions.get("TESTUSDT")?.quantity).toBeCloseTo(
@@ -1152,7 +1177,8 @@ describe("flow-trade engine", () => {
       6,
     );
 
-    // Venue now fills the remainder; the close finalizes with cumulative PnL.
+    // Venue now fills the remainder; the close finalizes by booking the
+    // remainder fill only (partials already booked, never double-counted).
     adapter.closeFillQty = null;
     const final = await run(
       repo,
@@ -1164,12 +1190,91 @@ describe("flow-trade engine", () => {
       baseOptions({ holdMinutes: 0 }),
     );
     expect(final.action).toBe("closed");
-    expect(repo.flowTrades).toHaveLength(1);
-    const booked = repo.flowTrades[0]!;
-    expect(booked.qty).toBeCloseTo(qty, 6);
-    expect(booked.pnl).toBeCloseTo(10 * qty, 6);
+    expect(repo.flowTrades).toHaveLength(2);
+    const booked = repo.flowTrades[1]!;
+    expect(booked.qty).toBeCloseTo(qty * 0.6, 6);
+    expect(booked.pnl).toBeCloseTo(10 * qty * 0.6, 6);
+    const totalPnl = repo.flowTrades.reduce((sum, t) => sum + t.pnl, 0);
+    expect(totalPnl).toBeCloseTo(10 * qty, 6);
     // The second close requested ONLY the remainder.
     expect(adapter.closed[1]?.size).toBeCloseTo(qty * 0.6, 6);
+  });
+
+  // A confirmed partial fill whose booking keeps failing must retain its
+  // evidence as a recovery payload (not discard it with a state save),
+  // engage the kill switch, and book later without a second venue close.
+  it("retains a confirmed partial fill as recovery when booking fails", async () => {
+    const { gateway, repo } = longFixture();
+    const adapter = new FakeAdapter();
+    const killSwitch = new FakeKillSwitch();
+    const opened = await run(
+      repo,
+      gateway,
+      adapter,
+      new FakeRiskGuard(),
+      killSwitch,
+      new FakeCircuitBreaker(),
+      baseOptions({ holdMinutes: 0 }),
+    );
+    expect(opened.action).toBe("opened");
+    const entryPrice = opened.state.entryPrice!;
+    const qty = opened.state.qty!;
+    adapter.closePrice = entryPrice + 10;
+    adapter.closeFillQty = qty * 0.4;
+    repo.recordFlowPartialFillFailsRemaining = 99;
+    {
+      const lastTs =
+        gateway.candles[gateway.candles.length - 1]!.timestamp.getTime();
+      const base = gateway.candles[gateway.candles.length - 1]!.close;
+      const later: CandleLike[] = [];
+      let price = base;
+      for (let i = 0; i < 60; i++) {
+        const close = price * 1.0005;
+        later.push({
+          open: price,
+          high: price * 1.001,
+          low: price * 0.999,
+          close,
+          volume: 1000,
+          timestamp: new Date(lastTs + (i + 1) * 300_000),
+        });
+        price = close;
+      }
+      gateway.load(later);
+      repo.oi = [];
+    }
+
+    const failed = await run(
+      repo,
+      gateway,
+      adapter,
+      new FakeRiskGuard(),
+      killSwitch,
+      new FakeCircuitBreaker(),
+      baseOptions({ holdMinutes: 0 }),
+    );
+    expect(failed.action).toBe("hold");
+    expect(failed.note).toContain("KILL SWITCH ENGAGED");
+    expect(failed.note).toContain("partial fill unbooked");
+    expect(killSwitch.engaged).toBe(true);
+    expect(repo.flowTrades).toHaveLength(0);
+    expect(repo.recoveries).toHaveLength(1);
+    expect(repo.recoveries[0]?.payload).toContain('"kind":"partial"');
+    repo.recordFlowPartialFillFailsRemaining = 0;
+    await run(
+      repo,
+      gateway,
+      adapter,
+      new FakeRiskGuard(),
+      new FakeKillSwitch(),
+      new FakeCircuitBreaker(),
+      baseOptions({ holdMinutes: 0 }),
+    );
+    // The recovered partial books first; the same iteration may then book
+    // the remainder's next partial, so assert on the first entry.
+    expect(repo.flowTrades.length).toBeGreaterThanOrEqual(1);
+    expect(repo.flowTrades[0]?.qty).toBeCloseTo(qty * 0.4, 6);
+    expect(repo.recoveries).toHaveLength(0);
   });
 
   // Finding 8 (retry leg): recordFlowClose failing twice must be retried
@@ -1190,7 +1295,27 @@ describe("flow-trade engine", () => {
     expect(opened.action).toBe("opened");
     adapter.closePrice = opened.state.entryPrice! + 5;
     repo.recordFlowCloseFailsRemaining = 2;
-    advancePastEntry(gateway, repo);
+    {
+      const lastTs =
+        gateway.candles[gateway.candles.length - 1]!.timestamp.getTime();
+      const base = gateway.candles[gateway.candles.length - 1]!.close;
+      const later: CandleLike[] = [];
+      let price = base;
+      for (let i = 0; i < 60; i++) {
+        const close = price * 1.0005;
+        later.push({
+          open: price,
+          high: price * 1.001,
+          low: price * 0.999,
+          close,
+          volume: 1000,
+          timestamp: new Date(lastTs + (i + 1) * 300_000),
+        });
+        price = close;
+      }
+      gateway.load(later);
+      repo.oi = [];
+    }
 
     const result = await run(
       repo,
@@ -1227,7 +1352,27 @@ describe("flow-trade engine", () => {
     expect(opened.action).toBe("opened");
     adapter.closePrice = opened.state.entryPrice! + 5;
     repo.recordFlowCloseFailsRemaining = 99;
-    advancePastEntry(gateway, repo);
+    {
+      const lastTs =
+        gateway.candles[gateway.candles.length - 1]!.timestamp.getTime();
+      const base = gateway.candles[gateway.candles.length - 1]!.close;
+      const later: CandleLike[] = [];
+      let price = base;
+      for (let i = 0; i < 60; i++) {
+        const close = price * 1.0005;
+        later.push({
+          open: price,
+          high: price * 1.001,
+          low: price * 0.999,
+          close,
+          volume: 1000,
+          timestamp: new Date(lastTs + (i + 1) * 300_000),
+        });
+        price = close;
+      }
+      gateway.load(later);
+      repo.oi = [];
+    }
 
     const failed = await run(
       repo,
@@ -1285,7 +1430,27 @@ describe("flow-trade engine", () => {
     const entryPrice = opened.state.entryPrice!;
     const qty = opened.state.qty!;
     adapter.closePrice = entryPrice + 0.000000001;
-    advancePastEntry(gateway, repo);
+    {
+      const lastTs =
+        gateway.candles[gateway.candles.length - 1]!.timestamp.getTime();
+      const base = gateway.candles[gateway.candles.length - 1]!.close;
+      const later: CandleLike[] = [];
+      let price = base;
+      for (let i = 0; i < 60; i++) {
+        const close = price * 1.0005;
+        later.push({
+          open: price,
+          high: price * 1.001,
+          low: price * 0.999,
+          close,
+          volume: 1000,
+          timestamp: new Date(lastTs + (i + 1) * 300_000),
+        });
+        price = close;
+      }
+      gateway.load(later);
+      repo.oi = [];
+    }
 
     const result = await run(
       repo,

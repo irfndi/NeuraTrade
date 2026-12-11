@@ -1510,7 +1510,7 @@ function executeLadderFillLive(
       capital: toNumber(w.capital),
       peakCapital: toNumber(w.peak),
       startOfDayCapital: toNumber(
-        yield* repo.getStartOfDayCapital(new Date(), w.capital),
+        yield* repo.getStartOfDayCapital(new Date(), w.capital, "ladder"),
       ),
       dailyRealizedPnl: toNumber(todayPnl),
       tradesTodayCount,
@@ -2115,20 +2115,40 @@ function saveLadderStateWithRetry(
 function drainPendingLadderBreakerNotifications(
   repo: PaperTradingRepositoryService,
   services: LadderOptionalServices,
-): Effect.Effect<void, PaperTradingRepositoryError | CircuitBreakerError> {
+): Effect.Effect<boolean, PaperTradingRepositoryError | CircuitBreakerError> {
   return Effect.gen(function* () {
-    if (Option.isNone(services.circuitBreaker)) return;
+    // FIFO, stop at first failure: returns entriesBlocked (true when a
+    // notification remains pending or delivery/cleanup failed). The caller
+    // must NOT abort on this: filled-rung exits still evaluate below.
+    if (Option.isNone(services.circuitBreaker)) return false;
     const pending = yield* repo.listPendingBreakerNotifications();
     for (const notification of pending) {
       // Original UTC day, not today (finding 5).
-      yield* services.circuitBreaker.value.recordTradeResult(
-        toNumber(notification.realizedPnl),
-        toNumber(notification.startOfDayCapital),
-        notification.id,
-        notification.date,
-      );
-      yield* repo.deleteBreakerNotification(notification.id);
+      const applied = yield* services.circuitBreaker.value
+        .recordTradeResult(
+          toNumber(notification.realizedPnl),
+          toNumber(notification.startOfDayCapital),
+          notification.id,
+          notification.date,
+        )
+        .pipe(Effect.result);
+      if (applied._tag === "Failure") {
+        console.warn(
+          `[ladder] breaker drain stopped at ${notification.id}; notification retained, entries blocked, exits still evaluated`,
+        );
+        return true;
+      }
+      const deleted = yield* repo
+        .deleteBreakerNotification(notification.id)
+        .pipe(Effect.result);
+      if (deleted._tag === "Failure") {
+        console.warn(
+          `[ladder] breaker notification ${notification.id} applied but cleanup failed; retained for next drain`,
+        );
+        return true;
+      }
     }
+    return false;
   });
 }
 
@@ -2140,20 +2160,30 @@ function drainPendingLadderBreakerNotifications(
  */
 function recordLadderCloseWithRetry(
   repo: PaperTradingRepositoryService,
-  killSwitch: Option.Option<KillSwitchService>,
+  _killSwitch: Option.Option<KillSwitchService>,
   state: LadderPaperState,
   trades: readonly LadderPaperTrade[],
   breakerPnl: Decimal,
   notificationId: string,
-  failReason: string,
+  _failReason: string,
+  recoveryId?: string,
 ): Effect.Effect<
   readonly BreakerNotificationPending[] | null,
   KillSwitchError
 > {
+  // Does NOT engage the kill switch: the caller first persists a recovery
+  // payload for a venue-confirmed close, then engages. Engaging here would
+  // latch the halt before the evidence was durable.
   return Effect.gen(function* () {
     for (let attempt = 0; attempt < 3; attempt++) {
       const saved = yield* repo
-        .recordLadderClose(state, trades, breakerPnl, notificationId)
+        .recordLadderClose(
+          state,
+          trades,
+          breakerPnl,
+          notificationId,
+          recoveryId,
+        )
         .pipe(Effect.result);
       if (saved._tag === "Success") return saved.success;
       console.warn(
@@ -2165,10 +2195,273 @@ function recordLadderCloseWithRetry(
       );
       if (attempt < 2) yield* Effect.sleep(200 * (attempt + 1));
     }
-    if (Option.isSome(killSwitch)) {
-      yield* killSwitch.value.engage(failReason);
-    }
     return null;
+  });
+}
+
+interface LadderRecoveryPayload {
+  readonly state: LadderPaperState;
+  readonly trades: readonly LadderPaperTrade[];
+  readonly breakerPnl: Decimal;
+  readonly notificationId: string;
+}
+
+function serializeLadderRecovery(
+  state: LadderPaperState,
+  trades: readonly LadderPaperTrade[],
+  breakerPnl: Decimal,
+  notificationId: string,
+): string {
+  return JSON.stringify({
+    kind: "ladder-close",
+    state: JSON.parse(JSON.stringify(state)) as unknown,
+    trades: trades.map((t) => ({
+      ...t,
+      entryPrice: t.entryPrice.toString(),
+      exitPrice: t.exitPrice.toString(),
+      capitalBefore: t.capitalBefore.toString(),
+      capitalAfter: t.capitalAfter.toString(),
+      pnl: t.pnl.toString(),
+      pnlPct: t.pnlPct.toString(),
+      entryFilledQty: t.entryFilledQty?.toString(),
+      exitFilledQty: t.exitFilledQty?.toString(),
+      entryFee: t.entryFee?.toString(),
+      exitFee: t.exitFee?.toString(),
+      openedAt: t.openedAt.toISOString(),
+      closedAt: t.closedAt.toISOString(),
+      candidateLockAt: t.candidateLockAt?.toISOString(),
+      datasetCutoffAt: t.datasetCutoffAt?.toISOString(),
+      entryOpenedAt: t.entryOpenedAt?.toISOString(),
+    })),
+    breakerPnl: breakerPnl.toString(),
+    notificationId,
+  });
+}
+
+interface LadderRecoveryRungJson {
+  readonly rungIndex: number;
+  readonly side: "long" | "short";
+  readonly level: number;
+  readonly step: number;
+  readonly filled: boolean;
+  readonly entryPrice: number;
+  readonly entryBar: number;
+  readonly entryTimestamp: number;
+  readonly filledQty?: number;
+  readonly entryFillSource?: "live";
+  readonly entryOrderId?: string;
+  readonly entryFee?: string;
+}
+
+interface LadderRecoveryStateJson {
+  readonly exchange: string;
+  readonly symbol: string;
+  readonly timeframe: string;
+  readonly initialCapital: number;
+  readonly capital: string;
+  readonly peakCapital: string;
+  readonly totalWins: number;
+  readonly totalLosses: number;
+  readonly longRungs: readonly LadderRecoveryRungJson[];
+  readonly shortRungs: readonly LadderRecoveryRungJson[];
+  readonly longBase: number;
+  readonly shortBase: number;
+  readonly paused: number;
+  readonly gridStepPct: number;
+  readonly gridMaxGrids: number;
+  readonly gridPauseAfterLossBars: number;
+  readonly rungs: number;
+  readonly targetRatio: number;
+  readonly onlyWithTrend: boolean;
+  readonly chopGateAdxThreshold: number;
+  readonly maxHoldBars: number;
+  readonly stopRatio?: number;
+  readonly conservativeIntrabar?: boolean;
+  readonly lastTimestamp: string | null;
+  readonly updatedAt: string;
+}
+
+interface LadderRecoveryTradeJson {
+  readonly id: string;
+  readonly exchange: string;
+  readonly symbol: string;
+  readonly timeframe: string;
+  readonly side: "long" | "short";
+  readonly rungIndex: number;
+  readonly entryPrice: string;
+  readonly exitPrice: string;
+  readonly capitalBefore: string;
+  readonly capitalAfter: string;
+  readonly pnl: string;
+  readonly pnlPct: string;
+  readonly exitReason: LadderPaperTrade["exitReason"];
+  readonly openedAt: string;
+  readonly closedAt: string;
+  readonly fillSource?: "simulated" | "live";
+  readonly entryOrderId?: string;
+  readonly exitOrderId?: string;
+  readonly entryFilledQty?: string;
+  readonly exitFilledQty?: string;
+  readonly entryFee?: string;
+  readonly exitFee?: string;
+  readonly strategyConfigFingerprint?: string;
+  readonly cohortId?: string;
+  readonly candidateLockAt?: string;
+  readonly datasetCutoffAt?: string;
+  readonly entryOpenedAt?: string;
+  readonly executionEnvironment?: LadderPaperTrade["executionEnvironment"];
+}
+
+interface LadderRecoveryJson {
+  readonly kind?: string;
+  readonly state: LadderRecoveryStateJson;
+  readonly trades: readonly LadderRecoveryTradeJson[];
+  readonly breakerPnl: string;
+  readonly notificationId: string;
+}
+
+function parseLadderRecovery(payload: string): LadderRecoveryPayload | null {
+  try {
+    const raw = JSON.parse(payload) as LadderRecoveryJson;
+    if (raw.kind !== "ladder-close") return null;
+    const rung = (r: LadderRecoveryRungJson) => ({
+      rungIndex: r.rungIndex,
+      side: r.side,
+      level: r.level,
+      step: r.step,
+      filled: r.filled,
+      entryPrice: r.entryPrice,
+      entryBar: r.entryBar,
+      entryTimestamp: r.entryTimestamp,
+      filledQty: r.filledQty,
+      entryFillSource: r.entryFillSource,
+      entryOrderId: r.entryOrderId,
+      entryFee: r.entryFee === undefined ? undefined : money(r.entryFee),
+    });
+    const dateOrUndef = (v: string | undefined) =>
+      v === undefined ? undefined : new Date(v);
+    const decOrUndef = (v: string | undefined) =>
+      v === undefined ? undefined : money(v);
+    const st = raw.state;
+    return {
+      state: {
+        exchange: st.exchange,
+        symbol: st.symbol,
+        timeframe: st.timeframe,
+        initialCapital: st.initialCapital,
+        capital: money(st.capital),
+        peakCapital: money(st.peakCapital),
+        totalWins: st.totalWins,
+        totalLosses: st.totalLosses,
+        longRungs: st.longRungs.map(rung),
+        shortRungs: st.shortRungs.map(rung),
+        longBase: st.longBase,
+        shortBase: st.shortBase,
+        paused: st.paused,
+        gridStepPct: st.gridStepPct,
+        gridMaxGrids: st.gridMaxGrids,
+        gridPauseAfterLossBars: st.gridPauseAfterLossBars,
+        rungs: st.rungs,
+        targetRatio: st.targetRatio,
+        onlyWithTrend: st.onlyWithTrend,
+        chopGateAdxThreshold: st.chopGateAdxThreshold,
+        maxHoldBars: st.maxHoldBars,
+        stopRatio: st.stopRatio,
+        conservativeIntrabar: st.conservativeIntrabar ?? true,
+        lastTimestamp: st.lastTimestamp ? new Date(st.lastTimestamp) : null,
+        updatedAt: new Date(st.updatedAt),
+      },
+      trades: raw.trades.map((t) => ({
+        id: t.id,
+        exchange: t.exchange,
+        symbol: t.symbol,
+        timeframe: t.timeframe,
+        side: t.side,
+        rungIndex: t.rungIndex,
+        entryPrice: money(t.entryPrice),
+        exitPrice: money(t.exitPrice),
+        capitalBefore: money(t.capitalBefore),
+        capitalAfter: money(t.capitalAfter),
+        pnl: money(t.pnl),
+        pnlPct: money(t.pnlPct),
+        exitReason: t.exitReason,
+        openedAt: new Date(t.openedAt),
+        closedAt: new Date(t.closedAt),
+        fillSource: t.fillSource,
+        entryOrderId: t.entryOrderId,
+        exitOrderId: t.exitOrderId,
+        entryFilledQty: decOrUndef(t.entryFilledQty),
+        exitFilledQty: decOrUndef(t.exitFilledQty),
+        entryFee: decOrUndef(t.entryFee),
+        exitFee: decOrUndef(t.exitFee),
+        strategyConfigFingerprint: t.strategyConfigFingerprint,
+        cohortId: t.cohortId,
+        candidateLockAt: dateOrUndef(t.candidateLockAt),
+        datasetCutoffAt: dateOrUndef(t.datasetCutoffAt),
+        entryOpenedAt: dateOrUndef(t.entryOpenedAt),
+        executionEnvironment: t.executionEnvironment,
+      })),
+      breakerPnl: money(raw.breakerPnl),
+      notificationId: raw.notificationId,
+    };
+  } catch {
+    return null;
+  }
+}
+
+/** Replay persisted venue-confirmed ladder closes locally (no venue order).
+ *  Returns booked count, or a failure note to hold on (close unbooked). */
+function replayLadderConfirmedCloseRecoveries(
+  repo: PaperTradingRepositoryService,
+  options: LadderPaperTradingOptions,
+  services: LadderOptionalServices,
+): Effect.Effect<
+  { readonly booked: number; readonly failureNote?: string },
+  PaperTradingRepositoryError | KillSwitchError
+> {
+  return Effect.gen(function* () {
+    if (repo.listConfirmedCloseRecoveries === undefined) return { booked: 0 };
+    const recoveries = yield* repo.listConfirmedCloseRecoveries(
+      "ladder",
+      options.exchange,
+      options.symbol,
+    );
+    let booked = 0;
+    for (const recovery of recoveries) {
+      const parsed = parseLadderRecovery(recovery.payload);
+      if (parsed === null) {
+        console.warn(
+          `[ladder] confirmed-close recovery ${recovery.id} is unparseable; failing closed`,
+        );
+        return {
+          booked: 0,
+          failureNote: `confirmed-close recovery ${recovery.id} is unparseable — manual reconciliation required`,
+        };
+      }
+      const committed = yield* recordLadderCloseWithRetry(
+        repo,
+        services.killSwitch,
+        parsed.state,
+        parsed.trades,
+        parsed.breakerPnl,
+        parsed.notificationId,
+        "ladder confirmed close still cannot be booked",
+        recovery.id,
+      );
+      if (committed === null) {
+        if (Option.isSome(services.killSwitch)) {
+          yield* services.killSwitch.value.engage(
+            `confirmed ladder close ${recovery.id} still cannot be booked; recovery retained`,
+          );
+        }
+        return {
+          booked: 0,
+          failureNote: `confirmed ladder close ${recovery.id} still cannot be booked; recovery retained, close unbooked — kill switch engaged`,
+        };
+      }
+      booked++;
+    }
+    return { booked };
   });
 }
 
@@ -2595,6 +2888,95 @@ function ladderRequiredCandles(
     : Math.max(tailWarmup + 1, 2);
 }
 
+/** Retain a venue-confirmed ladder close as a recovery payload BEFORE the
+ *  kill switch engages, then report it unbooked until a later iteration
+ *  books it locally with no second venue order. */
+function persistLadderFailedCloseRecovery(
+  repo: PaperTradingRepositoryService,
+  services: LadderOptionalServices,
+  options: LadderPaperTradingOptions,
+  nextState: LadderPaperState,
+  trades: readonly LadderPaperTrade[],
+  breakerPnl: Decimal,
+  notificationId: string,
+  w: WorkingState,
+  lastClose: number,
+): Effect.Effect<LadderPaperIterationResult, KillSwitchError> {
+  return Effect.gen(function* () {
+    const recoveryId = `ladder-close:${notificationId}`;
+    let recoverySaved = false;
+    if (repo.saveConfirmedCloseRecovery !== undefined) {
+      const saved = yield* repo
+        .saveConfirmedCloseRecovery({
+          id: recoveryId,
+          engine: "ladder",
+          exchange: options.exchange,
+          symbol: options.symbol,
+          payload: serializeLadderRecovery(
+            nextState,
+            trades,
+            breakerPnl,
+            notificationId,
+          ),
+          createdAt: new Date().toISOString(),
+        })
+        .pipe(Effect.result);
+      recoverySaved = saved._tag === "Success";
+    }
+    const reason = `ladder close persistence failed after a confirmed fill (${trades.map((t) => t.exitOrderId ?? t.id).join(",")}); recovery ${recoverySaved ? `saved as ${recoveryId}` : "NOT saved — manual reconciliation required"}`;
+    if (Option.isSome(services.killSwitch)) {
+      yield* services.killSwitch.value.engage(reason);
+    }
+    return ladderHoldResult(
+      nextState,
+      `KILL SWITCH ENGAGED: ${reason}; close unbooked until recovery commits`,
+      w,
+      lastClose,
+      options,
+    );
+  });
+}
+
+/** Immediate delivery of committed notifications ONLY when this
+ *  iteration's drain left the queue empty: never ahead of an earlier
+ *  pending row. Stop at the first failure; a cleanup failure retains the
+ *  row (idempotent claim) without rejecting the booked close. */
+function deliverLadderCommittedNotifications(
+  repo: PaperTradingRepositoryService,
+  services: LadderOptionalServices,
+  committed: readonly BreakerNotificationPending[],
+  queueEmpty: boolean,
+): Effect.Effect<void, never> {
+  return Effect.gen(function* () {
+    if (Option.isNone(services.circuitBreaker) || !queueEmpty) return;
+    for (const notification of committed) {
+      const delivered = yield* services.circuitBreaker.value
+        .recordTradeResult(
+          toNumber(notification.realizedPnl),
+          toNumber(notification.startOfDayCapital),
+          notification.id,
+          notification.date,
+        )
+        .pipe(Effect.result);
+      if (delivered._tag === "Failure") {
+        console.warn(
+          `[ladder] breaker delivery for ${notification.id} failed; pending retained for next drain`,
+        );
+        return;
+      }
+      const deleted = yield* repo
+        .deleteBreakerNotification(notification.id)
+        .pipe(Effect.result);
+      if (deleted._tag === "Failure") {
+        console.warn(
+          `[ladder] breaker notification ${notification.id} applied but cleanup failed; retained for next drain`,
+        );
+        return;
+      }
+    }
+  });
+}
+
 /**
  * Run one paper-trading iteration: fetch candles, advance the ladder over any
  * candles newer than the last processed one, persist, and report.
@@ -2619,7 +3001,29 @@ export function runLadderPaperTradingIteration(
     // drain forever and the breaker never saw the loss. Entry gating is
     // unchanged — entries still wait for a new candle below.
     const services = yield* loadLadderOptionalServices();
-    yield* drainPendingLadderBreakerNotifications(repo, services);
+    // Replay retained venue-confirmed closes BEFORE the drain, so their
+    // notifications are in the queue this iteration's drain sees; then ONE
+    // ordered drain (before any load/market early return, finding 10)
+    // whose failure blocks seeds/fills but never aborts filled-rung exit
+    // evaluation below.
+    const ladderRecovery = yield* replayLadderConfirmedCloseRecoveries(
+      repo,
+      options,
+      services,
+    );
+    if (ladderRecovery.failureNote !== undefined) {
+      const stored =
+        (yield* repo.getLadderState(
+          options.exchange,
+          options.symbol,
+          options.timeframe,
+        )) ?? freshLadderState(options);
+      return ladderHoldResult(stored, ladderRecovery.failureNote);
+    }
+    const drainBlocked = yield* drainPendingLadderBreakerNotifications(
+      repo,
+      services,
+    ).pipe(Effect.orElseSucceed(() => true));
     const loaded = yield* loadLadderState(repo, gateway, options);
     if (loaded.earlyResult) return loaded.earlyResult;
     const state = loaded.state;
@@ -2654,7 +3058,7 @@ export function runLadderPaperTradingIteration(
       services,
     );
     if (guard.early) return guard.early;
-    const breakerOpen = guard.breakerOpen;
+    const breakerOpen = guard.breakerOpen || drainBlocked;
 
     const trendSeries =
       (options.trendFilterPeriod ?? 0) > 0
@@ -2724,30 +3128,24 @@ export function runLadderPaperTradingIteration(
         "ladder close persistence failed after a confirmed fill",
       );
       if (committed === null) {
-        return ladderHoldResult(
+        return yield* persistLadderFailedCloseRecovery(
+          repo,
+          services,
+          options,
           nextState,
-          "KILL SWITCH ENGAGED: ladder close persistence failed after a confirmed fill",
+          trades,
+          breakerPnl,
+          notificationId,
           w,
           last.close,
-          options,
         );
       }
-      // Immediate delivery from the COMMITTED per-day notifications
-      // (findings 3+4): anchored baseline + original date, identical to
-      // what the next drain would replay. A failure here propagates; the
-      // pending rows survive and the pre-candle drain retries them next
-      // iteration (finding 10).
-      if (Option.isSome(services.circuitBreaker)) {
-        for (const notification of committed) {
-          yield* services.circuitBreaker.value.recordTradeResult(
-            toNumber(notification.realizedPnl),
-            toNumber(notification.startOfDayCapital),
-            notification.id,
-            notification.date,
-          );
-          yield* repo.deleteBreakerNotification(notification.id);
-        }
-      }
+      yield* deliverLadderCommittedNotifications(
+        repo,
+        services,
+        committed,
+        !drainBlocked,
+      );
     } else {
       const persisted = yield* saveLadderStateWithRetry(
         repo,

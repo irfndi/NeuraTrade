@@ -174,7 +174,11 @@ function basicRiskViolations(
     // boundary: a day already at exactly the limit is a halted day, not a
     // licence for one more entry (PR #490 finding 1; exact arithmetic per
     // re-review finding 13 — 2.25 stays eligible, 2.26/2.27 trip vs 113).
+    // Zero-limit policy (shared with the breaker): only an actual negative
+    // realized PnL can violate. At limit 0 a clean account (0) passes; any
+    // negative loss at limit 0 violates.
     if (
+      dailyDec.lessThan(0) &&
       dailyDec
         .negated()
         .times(100)

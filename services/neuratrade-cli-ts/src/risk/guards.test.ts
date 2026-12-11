@@ -112,6 +112,36 @@ describe("makeRiskGuard", () => {
     expect(error.violations.some((v) => v.includes("daily loss"))).toBe(true);
   });
 
+  // Zero-limit tolerance: a clean account (0 PnL) at limit 0 passes; any
+  // negative loss at limit 0 violates.
+  it("allows zero realized PnL at a zero daily-loss limit, blocks any loss", async () => {
+    const guard = makeRiskGuard({
+      ...defaultRiskLimits(true),
+      maxDailyLossPct: 0,
+    });
+    await Effect.runPromise(
+      guard.check(
+        baseContext({
+          isLive: true,
+          dailyRealizedPnl: 0,
+          productType: "USDT-FUTURES",
+        }),
+      ),
+    );
+    const error = await Effect.runPromise(
+      guard
+        .check(
+          baseContext({
+            isLive: true,
+            dailyRealizedPnl: -0.01,
+            productType: "USDT-FUTURES",
+          }),
+        )
+        .pipe(Effect.flip),
+    );
+    expect(error.violations.some((v) => v.includes("daily loss"))).toBe(true);
+  });
+
   it("blocks when position size exceeds the max", async () => {
     const guard = makeRiskGuard(defaultRiskLimits(true));
     const error = await Effect.runPromise(

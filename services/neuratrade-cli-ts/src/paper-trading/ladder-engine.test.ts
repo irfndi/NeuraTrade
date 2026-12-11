@@ -378,11 +378,11 @@ describe("runLadderPaperTradingIteration (persistence + resume)", () => {
         ),
       );
 
-    // Iteration 1: close commits, breaker apply fails -> iteration fails,
+    // Iteration 1: close commits, breaker apply fails -> the booked close
+    // still resolves (delivery failure no longer rejects the iteration),
     // pending notification retained, candle timestamp already advanced.
-    await expect(runWith(failingBreaker)).rejects.toBeInstanceOf(
-      CircuitBreakerError,
-    );
+    const first = await runWith(failingBreaker);
+    expect(first.closedThisIteration).toBeGreaterThan(0);
     const pending = await Effect.runPromise(
       repo.listPendingBreakerNotifications(),
     );
@@ -408,6 +408,87 @@ describe("runLadderPaperTradingIteration (persistence + resume)", () => {
     expect(
       await Effect.runPromise(repo.listPendingBreakerNotifications()),
     ).toHaveLength(0);
+  });
+
+  // A venue-confirmed ladder close whose local commit keeps failing must
+  // retain its evidence as a recovery payload BEFORE the kill switch
+  // engages, then book locally on a later iteration with no venue order.
+  it("retains a confirmed ladder close as recovery and replays it locally", async () => {
+    const db = new Database(":memory:");
+    const repo = new PaperTradingRepositorySQLite(db);
+    const opts = baseOptions();
+    const candles = oscillatorSeries();
+    const gateway = {
+      fetchTick: () => Effect.fail({ reason: "not used" } as never),
+      fetchOHLCV: () => Effect.succeed(candles as Candle[]),
+      fetchOrderBook: () => Effect.fail({ reason: "not used" } as never),
+      fetchSymbols: () => Effect.fail({ reason: "not used" } as never),
+      fetchDemoSymbols: () => Effect.fail({ reason: "not used" } as never),
+      fetch24hrVolumes: () => Effect.succeed({}),
+      fetchFundingRates: () => Effect.succeed([]),
+    };
+    let failsLeft = 3;
+    const flaky = Object.create(repo) as PaperTradingRepositoryService;
+    Object.assign(flaky, {
+      recordLadderClose: (
+        state: LadderPaperState,
+        trades: Parameters<
+          PaperTradingRepositoryService["recordLadderClose"]
+        >[1],
+        pnl: Parameters<PaperTradingRepositoryService["recordLadderClose"]>[2],
+        id: string,
+        recoveryId?: string,
+      ) =>
+        failsLeft-- > 0
+          ? Effect.fail(
+              new PaperTradingRepositoryError("disk full (test injection)"),
+            )
+          : repo.recordLadderClose(state, trades, pnl, id, recoveryId),
+    });
+    const delivered: number[] = [];
+    const breaker: CircuitBreakerService = {
+      recordTradeResult: (pnl) =>
+        Effect.sync(() => {
+          delivered.push(pnl);
+        }),
+      isOpen: () => Effect.succeed(false),
+      getReason: () => Effect.succeed(""),
+      currentDailyLossPct: () => Effect.succeed(0),
+      reset: () => Effect.void,
+    };
+    const runWith = (r: PaperTradingRepositoryService) =>
+      Effect.runPromise(
+        runLadderPaperTradingIteration(opts).pipe(
+          Effect.provideService(PaperTradingRepository, r),
+          Effect.provideService(MarketDataGateway, gateway),
+          Effect.provideService(CircuitBreaker, breaker),
+        ),
+      );
+
+    const first = await runWith(flaky);
+    expect(first.note).toContain("KILL SWITCH ENGAGED");
+    expect(first.note).toContain("unbooked");
+    expect(
+      await Effect.runPromise(
+        repo.listConfirmedCloseRecoveries("ladder", opts.exchange, opts.symbol),
+      ),
+    ).toHaveLength(1);
+    const tradeCount = () =>
+      (
+        db.query("SELECT COUNT(*) AS n FROM ladder_paper_trades").get() as {
+          n: number;
+        }
+      ).n;
+    expect(tradeCount()).toBe(0);
+
+    await runWith(flaky);
+    expect(tradeCount()).toBeGreaterThan(0);
+    expect(
+      await Effect.runPromise(
+        repo.listConfirmedCloseRecoveries("ladder", opts.exchange, opts.symbol),
+      ),
+    ).toHaveLength(0);
+    expect(delivered).toHaveLength(1);
   });
 
   it("does not replay indicator warmup bars in forward-only mode", async () => {

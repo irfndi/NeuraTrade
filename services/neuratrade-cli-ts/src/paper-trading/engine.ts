@@ -508,6 +508,7 @@ function processPaperMarket(
     const startOfDayCapital = yield* services.repo.getStartOfDayCapital(
       new Date(),
       capital,
+      "paper",
     );
     const state = { capital, peakCapital, todayPnl, startOfDayCapital };
     if (position) {

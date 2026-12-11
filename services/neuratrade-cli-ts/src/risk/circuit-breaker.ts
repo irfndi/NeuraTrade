@@ -67,6 +67,7 @@ const ensureTableSQL = `
 CREATE TABLE IF NOT EXISTS risk_circuit_breaker (
   date TEXT PRIMARY KEY,
   daily_pnl REAL NOT NULL DEFAULT 0,
+  daily_pnl_decimal TEXT,
   open BOOLEAN NOT NULL DEFAULT 0,
   reason TEXT NOT NULL DEFAULT '',
   updated_at DATETIME NOT NULL
@@ -115,12 +116,13 @@ CREATE TABLE IF NOT EXISTS risk_circuit_breaker_resets (
 `;
 
 const ensureTodayRowSQL = `
-INSERT INTO risk_circuit_breaker (date, daily_pnl, open, reason, updated_at)
-VALUES (?, 0, 0, '', datetime('now'))
+INSERT INTO risk_circuit_breaker (date, daily_pnl, daily_pnl_decimal, open, reason, updated_at)
+VALUES (?, 0, '0', 0, '', datetime('now'))
 ON CONFLICT(date) DO NOTHING;
 `;
 interface DailyBreakerRow {
   dailyPnl: number;
+  dailyPnlDecimal: Decimal;
   open: boolean;
   reason: string;
 }
@@ -131,6 +133,22 @@ class CircuitBreakerSQLite implements CircuitBreakerService {
     private readonly maxDailyLossPct: number,
   ) {
     this.db.exec(ensureTableSQL);
+    // Additive migration: exact Decimal accumulation column on older files.
+    // Reads prefer it (COALESCE fallback to the REAL mirror for legacy rows).
+    const breakerCols = new Set(
+      (
+        this.db
+          .query("PRAGMA table_info(risk_circuit_breaker)")
+          .all() as Array<{
+          name: string;
+        }>
+      ).map((c) => c.name),
+    );
+    if (!breakerCols.has("daily_pnl_decimal")) {
+      this.db.exec(
+        "ALTER TABLE risk_circuit_breaker ADD COLUMN daily_pnl_decimal TEXT",
+      );
+    }
     this.db.exec(ensureResetTableSQL);
     this.db.exec(ensureAppliedTableSQL);
     // Anchor today's row so a missing row is genuine unknown state (see the
@@ -144,45 +162,65 @@ class CircuitBreakerSQLite implements CircuitBreakerService {
    *  row on the observed date is vanished state and reads fail closed. */
   private observedRowDate: string | null = null;
 
-  /** Single-statement UPSERT: accumulates daily_pnl and re-evaluates the
-   *  open latch atomically inside SQLite's ON CONFLICT clause, so
-   *  concurrent recordTradeResult calls cannot lose updates (no
-   *  read-then-write window). Params: ?1 date key, ?2 per-trade pnl %,
-   *  ?3 max daily loss % (reused). */
-  private accumulateSQL = `
-INSERT INTO risk_circuit_breaker (date, daily_pnl, open, reason, updated_at)
-VALUES (
-  ?1,
-  ?2,
-  CASE WHEN ?2 <= -?3 THEN 1 ELSE 0 END,
-  CASE WHEN ?2 <= -?3 THEN
-    printf('Daily loss %.2f%% reached threshold %.2f%%', ABS(?2), ?3)
-    ELSE '' END,
-  datetime('now')
-)
-ON CONFLICT(date) DO UPDATE SET
-  daily_pnl = daily_pnl + excluded.daily_pnl,
-  open = CASE
-    WHEN risk_circuit_breaker.open = 1 THEN 1
-    WHEN risk_circuit_breaker.daily_pnl + excluded.daily_pnl <= -?3 THEN 1
-    ELSE 0
-  END,
-  reason = CASE
-    WHEN risk_circuit_breaker.open = 1 THEN risk_circuit_breaker.reason
-    WHEN risk_circuit_breaker.daily_pnl + excluded.daily_pnl <= -?3 THEN
-      printf('Daily loss %.2f%% reached threshold %.2f%%',
-             ABS(risk_circuit_breaker.daily_pnl + excluded.daily_pnl), ?3)
-    ELSE ''
-  END,
-  updated_at = excluded.updated_at
-`;
+  /** Exact Decimal accumulation, inside the claim transaction: reads the
+   *  stored decimal total, adds this trade's exact pnl %, trips iff the
+   *  total is negative and its magnitude reaches the limit (zero-limit
+   *  policy shared with guards.ts: a clean account at limit 0 passes, any
+   *  negative total at limit 0 trips). REAL is only a display mirror. */
+  private accumulateDecimal(
+    targetDate: string,
+    pnlPct: Decimal,
+    wasOpen: boolean,
+    priorReason: string,
+  ): void {
+    const row = this.db
+      .query(
+        `SELECT COALESCE(daily_pnl_decimal, CAST(daily_pnl AS TEXT)) AS total_value, open, reason
+         FROM risk_circuit_breaker WHERE date = ?`,
+      )
+      .get(targetDate) as {
+      total_value: string;
+      open: number;
+      reason: string;
+    } | null;
+    const prior = row ? new Decimal(row.total_value) : new Decimal(0);
+    const total = prior.plus(pnlPct);
+    const limit = new Decimal(String(this.maxDailyLossPct));
+    const trips =
+      total.lessThan(0) && total.negated().greaterThanOrEqualTo(limit);
+    const open = wasOpen || row?.open === 1 || trips;
+    const reason =
+      row?.open === 1 || wasOpen
+        ? (row?.reason ?? priorReason)
+        : trips
+          ? `Daily loss ${total.negated().toFixed(2)}% reached threshold ${limit.toFixed(2)}%`
+          : "";
+    this.db
+      .query(
+        `INSERT INTO risk_circuit_breaker (date, daily_pnl, daily_pnl_decimal, open, reason, updated_at)
+         VALUES (?, ?, ?, ?, ?, datetime('now'))
+         ON CONFLICT(date) DO UPDATE SET
+           daily_pnl = excluded.daily_pnl,
+           daily_pnl_decimal = excluded.daily_pnl_decimal,
+           open = excluded.open,
+           reason = excluded.reason,
+           updated_at = excluded.updated_at`,
+      )
+      .run(
+        targetDate,
+        total.toNumber(),
+        total.toString(),
+        open ? 1 : 0,
+        reason,
+      );
+  }
 
   private openBreaker(reason: string, dateKey: string = todayKey()): void {
     // Preserves the accumulated daily_pnl while forcing the breaker open.
     this.db
       .query(
-        `INSERT INTO risk_circuit_breaker (date, daily_pnl, open, reason, updated_at)
-         VALUES (?, 0, 1, ?, datetime('now'))
+        `INSERT INTO risk_circuit_breaker (date, daily_pnl, daily_pnl_decimal, open, reason, updated_at)
+         VALUES (?, 0, '0', 1, ?, datetime('now'))
          ON CONFLICT(date) DO UPDATE SET
            open = 1,
            reason = CASE
@@ -197,17 +235,20 @@ ON CONFLICT(date) DO UPDATE SET
   private readRow(): DailyBreakerRow | null {
     const row = this.db
       .query(
-        "SELECT daily_pnl, open, reason FROM risk_circuit_breaker WHERE date = ?",
+        `SELECT COALESCE(daily_pnl_decimal, CAST(daily_pnl AS TEXT)) AS total_value, open, reason
+         FROM risk_circuit_breaker WHERE date = ?`,
       )
       .get(todayKey()) as {
-      daily_pnl: number;
+      total_value: string;
       open: number;
       reason: string;
     } | null;
     if (!row) return null;
     this.observedRowDate = todayKey();
+    const dailyPnlDecimal = new Decimal(row.total_value);
     return {
-      dailyPnl: row.daily_pnl,
+      dailyPnl: dailyPnlDecimal.toNumber(),
+      dailyPnlDecimal,
       open: row.open === 1,
       reason: row.reason,
     };
@@ -262,24 +303,20 @@ ON CONFLICT(date) DO UPDATE SET
           }
           // Decimal division: float (2.26/113)*100 is 1.9999999999999998 and
           // would miss a 2% trip at the exact boundary (mirrors guards.ts).
-          const pnlPct = new Decimal(String(realizedPnl))
+          // The percentage itself stays Decimal end to end; converting it
+          // to a REAL before accumulation lost exact boundaries across
+          // closes (0.29+0.29+0.29+1.13 accumulated to -1.999...8).
+          const pnlPctDec = new Decimal(String(realizedPnl))
             .div(new Decimal(String(startOfDayCapital)))
-            .times(100)
-            .toNumber();
-          if (!claim(pnlPct)) return;
-          this.db
-            .query(this.accumulateSQL)
-            .run(targetDate, pnlPct, this.maxDailyLossPct);
+            .times(100);
+          if (!claim(pnlPctDec.toNumber())) return;
+          this.accumulateDecimal(targetDate, pnlPctDec, false, "");
           // The UPSERT guarantees the target day's row exists; remember
           // TODAY's row only, so a later disappearance is detected as
           // vanished state by the read paths (which only read today).
           if (targetDate === todayKey()) this.observedRowDate = targetDate;
         };
-        if (notificationId === undefined) {
-          apply();
-        } else {
-          this.db.transaction(apply)();
-        }
+        this.db.transaction(apply)();
       },
       catch: (err) =>
         new CircuitBreakerError(
@@ -364,7 +401,7 @@ ON CONFLICT(date) DO UPDATE SET
             "breaker is open; a mid-day reset requires authorized: true so the halt stays auditable",
           );
         }
-        if (!existing.open && existing.dailyPnl === 0) {
+        if (!existing.open && existing.dailyPnlDecimal.isZero()) {
           return; // Nothing accumulated today; leave no audit noise.
         }
         // Archive the halt before clearing the latch: the daily PnL, reason
