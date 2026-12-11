@@ -21,7 +21,7 @@ NC=\033[0m
 .PHONY: help all services-setup telegram-setup cli-ts-setup fmt fmt-check lint typecheck \
 	test test-cli-ts test-frontend build-ts logs-ts autoresearch-test autoresearch-once \
 	autoresearch-loop autoresearch-parallel champion-paper champion-demo champion-soak \
-	native-check native-box native-ship
+	native-check native-box native-ship bd-close-qa
 
 all: typecheck
 
@@ -135,6 +135,11 @@ test-cli-ts: ## Run TypeScript CLI tests
 	else \
 		echo "$(YELLOW)Skipping TypeScript CLI tests - bun not found (local skip; CI fails)$(NC)"; \
 	fi
+
+bd-close-qa: ## Close a bd issue only with QA evidence (ISSUE_ID/UNIT_TESTS/INTEGRATION_TESTS/E2E_TESTS/COVERAGE_RESULT/EVIDENCE env vars)
+	@ISSUE_ID="$$ISSUE_ID" UNIT_TESTS="$$UNIT_TESTS" INTEGRATION_TESTS="$$INTEGRATION_TESTS" \
+		E2E_TESTS="$$E2E_TESTS" COVERAGE_RESULT="$$COVERAGE_RESULT" EVIDENCE="$$EVIDENCE" \
+		./scripts/bd-close-with-qa.sh
 
 test-frontend: ## Run Telegram service tests
 	@if [ ! -d "services/telegram-service" ]; then echo "$(RED)missing services/telegram-service$(NC)" >&2; exit 1; fi; \
