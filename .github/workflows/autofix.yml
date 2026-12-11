@@ -74,7 +74,7 @@ jobs:
               # Pinned to telegram-service package.json's oxlint version;
               # `|| echo` stays because unfixable findings are noise for a
               # format job, not a reason to fail it.
-              bunx oxlint@1.89.0 --fix . || echo "::warning::oxlint --fix reported findings (non-fatal)"
+              ./node_modules/.bin/oxlint --fix . || echo "::warning::oxlint --fix reported findings (non-fatal)"
             )
           fi
           if [ -d "services/neuratrade-cli-ts" ]; then
@@ -82,7 +82,7 @@ jobs:
               cd services/neuratrade-cli-ts
               bunx oxfmt@0.62.0
               # Pinned to neuratrade-cli-ts package.json's oxlint (1.90.0).
-              bunx oxlint@1.90.0 --fix . || echo "::warning::oxlint --fix reported findings (non-fatal)"
+              ./node_modules/.bin/oxlint --fix . || echo "::warning::oxlint --fix reported findings (non-fatal)"
             )
           fi
 

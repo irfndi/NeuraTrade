@@ -63,7 +63,7 @@ jobs:
       - name: Run Telegram lint
         # Pinned to services/telegram-service/package.json's oxlint (1.89.0),
         # mirroring the oxfmt pin above: an unpinned linter track drifts.
-        run: cd services/telegram-service && bunx oxlint@1.89.0 .
+        run: cd services/telegram-service && ./node_modules/.bin/oxlint .
 
       - name: Run Telegram build
         run: cd services/telegram-service && bun run build
@@ -89,7 +89,7 @@ jobs:
       - name: Run TypeScript CLI lint
         # Pinned to services/neuratrade-cli-ts/package.json's oxlint (1.90.0;
         # differs from telegram-service's 1.89.0), mirroring oxfmt above.
-        run: cd services/neuratrade-cli-ts && bunx oxlint@1.90.0 .
+        run: cd services/neuratrade-cli-ts && ./node_modules/.bin/oxlint .
 
       - name: Run TypeScript CLI typecheck
         run: cd services/neuratrade-cli-ts && bunx tsc --noEmit
