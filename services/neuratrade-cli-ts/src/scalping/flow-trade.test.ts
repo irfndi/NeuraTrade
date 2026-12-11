@@ -102,8 +102,10 @@ class FakeRepo implements PaperTradingRepositoryService {
   getPortfolio = () => Effect.die(new Error("unused"));
   setPortfolio = () => Effect.die(new Error("unused"));
   listRecentTrades = () => Effect.die(new Error("unused"));
-  countTradesForDate = () => Effect.succeed(this.tradesToday);
-  getTodayRealizedPnl = () => Effect.succeed(money(this.realizedPnlToday));
+  countTradesForDate: PaperTradingRepositoryService["countTradesForDate"] = () =>
+    Effect.succeed(this.tradesToday);
+  getTodayRealizedPnl: PaperTradingRepositoryService["getTodayRealizedPnl"] = () =>
+    Effect.succeed(money(this.realizedPnlToday));
   getStartOfDayCapital = (
     _date: Date,
     currentCapital: ReturnType<typeof money>,
@@ -850,18 +852,14 @@ describe("flow-trade engine", () => {
     for (const failAt of ["pnl", "count"] as const) {
       const { gateway, repo } = longFixture();
       if (failAt === "pnl") {
-        repo.getTodayRealizedPnl = (() =>
-          Effect.fail(
-            new PaperTradingRepositoryError("db gone (test injection)"),
-          )) as unknown as typeof repo.getTodayRealizedPnl;
+        repo.getTodayRealizedPnl = () =>
+          Effect.fail(new PaperTradingRepositoryError("db gone (test injection)"));
       } else {
-        repo.countTradesForDate = (() =>
-          Effect.fail(
-            new PaperTradingRepositoryError("db gone (test injection)"),
-          )) as unknown as typeof repo.countTradesForDate;
+        repo.countTradesForDate = () =>
+          Effect.fail(new PaperTradingRepositoryError("db gone (test injection)"));
       }
       const adapter = new FakeAdapter();
-      let caught: unknown = null;
+      let caughtError: PaperTradingRepositoryError | null = null;
       try {
         await run(
           repo,
@@ -873,9 +871,10 @@ describe("flow-trade engine", () => {
           baseOptions(),
         );
       } catch (error) {
-        caught = error;
+        caughtError =
+          error instanceof PaperTradingRepositoryError ? error : null;
       }
-      expect(caught instanceof PaperTradingRepositoryError).toBe(true);
+      expect(caughtError).not.toBeNull();
       expect(adapter.orders).toHaveLength(0);
     }
   });

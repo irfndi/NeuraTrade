@@ -574,43 +574,37 @@ describe("GatewayState service", () => {
             const real = yield* FileSystem.FileSystem;
             const proxy = new Proxy(real, {
               get(target, prop) {
-                const value = Reflect.get(target, prop, target);
-                if (typeof value !== "function") return value;
                 if (prop === "writeFileString") {
-                  return (path: string, ...rest: unknown[]) => {
+                  const original = target.writeFileString;
+                  return (path: string, data: string) => {
                     writtenPaths.push(path);
-                    return (value as (...a: unknown[]) => unknown).call(
-                      target,
-                      path,
-                      ...rest,
-                    );
+                    return original(path, data);
                   };
                 }
                 if (prop === "rename") {
-                  return (...args: unknown[]) =>
+                  const original = target.rename;
+                  return (from: string, to: string) =>
                     failRename
-                      ? Effect.fail(
-                          new Error("rename boom (test injection)") as never,
-                        )
-                      : (value as (...a: unknown[]) => unknown).call(
-                          target,
-                          ...args,
-                        );
+                      ? Effect.fail(new Error("rename boom (test injection)"))
+                      : original(from, to);
                 }
                 if (prop === "remove") {
-                  return (path: string, ...rest: unknown[]) => {
+                  const original = target.remove;
+                  return (
+                    path: string,
+                    options?: {
+                      readonly recursive?: boolean | undefined;
+                      readonly force?: boolean | undefined;
+                    },
+                  ) => {
                     removedPaths.push(path);
-                    return (value as (...a: unknown[]) => unknown).call(
-                      target,
-                      path,
-                      ...rest,
-                    );
+                    return original(path, options);
                   };
                 }
-                return (value as (...a: unknown[]) => unknown).bind(target);
+                return target[prop as keyof FileSystem.FileSystem];
               },
             });
-            return proxy as unknown as FileSystem.FileSystem;
+            return proxy;
           }),
         );
         const runWrite = (mode: string) =>
