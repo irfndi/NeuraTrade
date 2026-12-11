@@ -70,7 +70,9 @@ if [[ -n "$missing" ]]; then
   exit 1
 fi
 
-e2e_lc="$(printf '%s' "$E2E" | tr '[:upper:]' '[:lower:]')"
+# Trim surrounding whitespace first so " n/a " cannot slip past the bare-N/A check.
+e2e_trimmed="$(printf '%s' "$E2E" | sed -e 's/^[[:space:]]*//' -e 's/[[:space:]]*$//')"
+e2e_lc="$(printf '%s' "$e2e_trimmed" | tr '[:upper:]' '[:lower:]')"
 if [[ "$e2e_lc" == "n/a" || "$e2e_lc" == "na" ]]; then
   printf "bd-close-qa: refusing to close: E2E_TESTS cannot be bare N/A; provide a real command output.\n" >&2
   exit 1
@@ -81,7 +83,22 @@ if ! command -v bd >/dev/null 2>&1; then
   exit 1
 fi
 
-if ! bd show "$ISSUE_ID" >/dev/null 2>&1; then
+# Every bd call runs under a deadline (AGENTS.md: every IO has a timeout);
+# a locked/stalled beads DB must fail closed, never hang the gate.
+BD_TIMEOUT="${BD_TIMEOUT:-60}"
+if command -v timeout >/dev/null 2>&1; then
+  TIMEOUT_BIN=(timeout)
+elif command -v gtimeout >/dev/null 2>&1; then
+  TIMEOUT_BIN=(gtimeout)
+else
+  printf "bd-close-qa: refusing to close: no timeout binary (timeout/gtimeout) on PATH; cannot bound bd calls.\n" >&2
+  exit 1
+fi
+run_bd() {
+  "${TIMEOUT_BIN[@]}" "$BD_TIMEOUT" bd "$@"
+}
+
+if ! run_bd show "$ISSUE_ID" >/dev/null 2>&1; then
   printf "bd-close-qa: refusing to close: issue not found: %s\n" "$ISSUE_ID" >&2
   exit 1
 fi
@@ -95,10 +112,11 @@ NOTE+=$'e2e_or_smoke: '"$E2E"$'\n'
 NOTE+=$'coverage: '"$COVERAGE"$'\n'
 NOTE+=$'evidence: '"$EVIDENCE"
 
-bd update "$ISSUE_ID" --notes "$NOTE" >/dev/null
-bd close "$ISSUE_ID" --reason "QA gate passed: test evidence recorded" >/dev/null
+# Append, never replace: preserves existing notes and any concurrent worker's QA evidence.
+run_bd note "$ISSUE_ID" "$NOTE" >/dev/null
+run_bd close "$ISSUE_ID" --reason "QA gate passed: test evidence recorded" >/dev/null
 
-if ! bd show "$ISSUE_ID" --json | grep -q '"status": "closed"'; then
+if ! run_bd show "$ISSUE_ID" --json | grep -q '"status": "closed"'; then
   printf "bd-close-qa: failed to close %s. Check blockers/dependencies and close manually after resolving them.\n" "$ISSUE_ID" >&2
   exit 1
 fi
