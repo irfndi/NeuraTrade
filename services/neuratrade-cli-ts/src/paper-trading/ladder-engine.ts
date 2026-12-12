@@ -619,6 +619,16 @@ function ladderTradeFromClose(
     exitReason: close.reason,
     openedAt,
     closedAt,
+    // Pause eligibility (review 6315959838 #5): stamped risk-exit closes
+    // are eligible; an unstamped stop/liquidation (account-drawdown
+    // exit) is explicitly ineligible so recovery replay cannot restart
+    // the pause for it. Non-risk closes carry no eligibility.
+    pauseEligible:
+      close.pauseAfterLoss === true
+        ? true
+        : close.reason === "stop" || close.reason === "liquidation"
+          ? false
+          : undefined,
     fillSource: close.fillSource,
     entryOrderId: close.entryOrderId,
     exitOrderId: close.exitOrderId,
@@ -2099,6 +2109,17 @@ interface LadderExcludedSideBases {
  *  reconciliation path. */
 const DEFINITE_ENTRY_REJECTION_PREFIX = "ladder definite entry rejection";
 
+/** Marker on the synthetic failure that DEFERS a batch at a confirmed
+ *  revived candidate (review 6315959838 #2): the candidate's own fill
+ *  candle was never exit-evaluated with the revived rung included, so
+ *  no later-candle order modeled without it may execute first. The
+ *  executor's failure path converts this into a hold — confirmed
+ *  entries stay in their checkpoints (fill candle marked exit-only
+ *  AT checkpoint time, #6) and confirmed exits stay in recovery rows
+ *  — and the next iteration re-models the fill candle before any
+ *  later candle, which then remains normally eligible. */
+const REVIVED_DEFERRED_PREFIX = "ladder revived entry deferred";
+
 /** Set entry leverage before submission; any failure is a definite
  *  rejection (nothing was sent yet) carrying the #2 marker. */
 function setLadderEntryLeverage(
@@ -2176,12 +2197,16 @@ function ladderOpeningFallback(
  *   iteration end), so every retained pre-today close (exact
  *   Decimal) folds into the opening fallback — current-day pending
  *   PnL stays on the loss side of the guard.
- * - Dated watchlist baseline wins over the member-cash fallback
- *   when the scalar is absent (#6): the byDate value IS today's
- *   verified opening (the provider already subtracted booked PnL),
- *   so — stored anchor aside — it is used directly instead of
- *   feeding it through the repository derivation, which would
- *   subtract booked PnL a second time.
+ * - Dated watchlist baseline wins over the scalar derivation
+ *   whenever it carries today (#6, 6315959838 #3): the byDate value
+ *   IS today's verified opening (the provider already subtracted
+ *   booked PnL), so — stored anchor aside — it is used directly
+ *   instead of feeding the scalar through the repository
+ *   derivation. Supplying BOTH used to derive the day opening from
+ *   the scalar (1000) while the first booked close anchored at the
+ *   dated value (800), so the 2% guard admitted entries the dated
+ *   opening forbids. The scalar path remains only when no dated
+ *   opening is supplied for the day.
  */
 function resolveLadderEntryStartOfDayCapital(
   repo: PaperTradingRepositoryService,
@@ -2203,10 +2228,7 @@ function resolveLadderEntryStartOfDayCapital(
               iterationDayKey,
             ),
           );
-    const datedOpening =
-      resolvedBaselines.capital === undefined
-        ? resolvedBaselines.byDate?.get(iterationDayKey)
-        : undefined;
+    const datedOpening = resolvedBaselines.byDate?.get(iterationDayKey);
     if (datedOpening !== undefined) {
       const anchored =
         repo.getAnchoredStartOfDayCapital === undefined
@@ -2514,6 +2536,16 @@ function executeLadderCloseLive(
   productType: FuturesProductType,
   marginMode: FuturesMarginMode,
   leverage: number,
+  /**
+   * Confirmed held quantity as an exact Decimal (review 6315959838
+   * #4): when the matched entry is in this batch it wins over the
+   * modeled `close.qty` number — routing a confirmed
+   * `0.250000004` through `toNumber` (8dp) sent a 0.25 request whose
+   * full fill then misread as a complete close, booking the rung
+   * closed with dust still held. The partial-vs-full confirmation
+   * below compares against this Decimal, never the rounded request.
+   */
+  confirmedQty?: Decimal,
 ): Effect.Effect<
   FuturesOrderFill | null,
   ExchangeError | RiskError | PaperTradingRepositoryError,
@@ -2523,9 +2555,11 @@ function executeLadderCloseLive(
     const side: FuturesOrderSide = close.side === "long" ? "sell" : "buy";
     const exitPrice = money(close.exitPrice);
     const closeQty =
-      close.qty !== undefined && close.qty > 0
-        ? money(close.qty)
-        : ladderRungQty(w.capital, options, exitPrice).qty;
+      confirmedQty !== undefined && confirmedQty.greaterThan(0)
+        ? confirmedQty
+        : close.qty !== undefined && close.qty > 0
+          ? money(close.qty)
+          : ladderRungQty(w.capital, options, exitPrice).qty;
     // Nothing orderable to send: keep the paper model for this rung.
     if (closeQty.lessThanOrEqualTo(0)) return null;
     const result = yield* adapter
@@ -2851,18 +2885,24 @@ function executeLadderCloseStep(
     const matchedEntry = entries.find((entry) =>
       entryMatchesCloseLifetime(entry, close),
     );
-    const effectiveClose: LadderCloseEvent =
+    // Pass the confirmed quantity as a Decimal (review 6315959838
+    // #4): never round it through `toNumber` into the modeled
+    // `close.qty` number — the request AND the partial check in
+    // executeLadderCloseLive must compare against the exact held
+    // quantity (0.250000004 held vs a 0.25 request misbooks dust).
+    const confirmedQty =
       matchedEntry !== undefined && matchedEntry.fill.filledQty.greaterThan(0)
-        ? { ...close, qty: toNumber(matchedEntry.fill.filledQty) }
-        : close;
+        ? matchedEntry.fill.filledQty
+        : undefined;
     const confirmed = yield* executeLadderCloseLive(
-      effectiveClose,
+      close,
       w,
       options,
       adapter,
       productType,
       marginMode,
       leverage,
+      confirmedQty,
     );
     // Persist EACH confirmed rung exit incrementally, BEFORE the next
     // event is attempted (finding 4): a later failure must never
@@ -3057,6 +3097,28 @@ function ladderLiveEntryFromOutcome(
       ? outcome.bracket?.stopLoss
       : undefined,
   };
+}
+
+/** Mark a superseded duplicate fill (and its dependent modeled
+ *  closes) so dispatch excludes them like a blocked fill's without
+ *  restoring them as unsent geometry. Returns true when marked. */
+function ladderMarkSupersededFill(
+  fill: LadderFillEvent,
+  confirmedSlotLifetimes: ReadonlyMap<string, number | undefined>,
+  supersededFills: Set<LadderFillEvent>,
+  closes: readonly LadderCloseEvent[],
+  supersededCloseIndexes: Set<number>,
+): boolean {
+  if (!ladderFillSupersededByConfirmedSlot(fill, confirmedSlotLifetimes)) {
+    return false;
+  }
+  supersededFills.add(fill);
+  for (let i = 0; i < closes.length; i++) {
+    if (fillMatchesCloseLifetime(fill, closes[i]!)) {
+      supersededCloseIndexes.add(i);
+    }
+  }
+  return true;
 }
 
 /** Release a slot's confirmed lifetime when its close settles. */
@@ -3324,13 +3386,15 @@ function executeLadderBarLive(
       // position. Its dependent modeled closes are excluded like a
       // blocked fill's; it is NOT restored as unsent geometry.
       const slotKey = `${fill.side}:${fill.rungIndex}`;
-      if (ladderFillSupersededByConfirmedSlot(fill, confirmedSlotLifetimes)) {
-        supersededFills.add(fill);
-        for (let i = 0; i < closes.length; i++) {
-          if (fillMatchesCloseLifetime(fill, closes[i]!)) {
-            supersededCloseIndexes.add(i);
-          }
-        }
+      if (
+        ladderMarkSupersededFill(
+          fill,
+          confirmedSlotLifetimes,
+          supersededFills,
+          closes,
+          supersededCloseIndexes,
+        )
+      ) {
         continue;
       }
       // The persistence callback runs INSIDE executeLadderFillLive,
@@ -3383,6 +3447,27 @@ function executeLadderBarLive(
       entries.push(ladderLiveEntryFromOutcome(fill, confirmed, outcome));
       confirmedFills.add(fill);
       confirmedSlotLifetimes.set(slotKey, fill.entryTimestamp);
+      // Settle the revived entry's candle before any later-candle
+      // order (review 6315959838 #2): a capture-only candidate
+      // confirmed here opens a rung the modeled bars never carried,
+      // so its fill candle's exits (both held stop and revived stop
+      // together) were never evaluated. Dispatching the modeled
+      // later-candle steps first would send them against the stale
+      // model — the old long's T3 stop at its pre-revival boundary
+      // before the T2 stop that closes both. Defer the rest of the
+      // batch: the failure path holds with this entry checkpointed
+      // (fill candle exit-only from checkpoint time, #6) and exits
+      // recovery-retained, and the next iteration re-models the fill
+      // candle first. Later candles stay eligible once it settles.
+      if (
+        ladderRevivedUnevaluatedFromTs(entries, fills, closes) !== undefined
+      ) {
+        return yield* Effect.fail(
+          new ExchangeError(
+            `${REVIVED_DEFERRED_PREFIX}: ${fill.side} rung ${fill.rungIndex} confirmed with unevaluated fill-candle exits — later-candle orders deferred until that candle settles`,
+          ),
+        );
+      }
       stampPendingBracketOnLiveRung(w, fill, outcome);
       if (outcome.bracketPending) {
         // STOP submitting entries after the first bracket failure
@@ -3403,8 +3488,24 @@ function executeLadderBarLive(
     // as filled and the next candle would skip its real entry (or later
     // send a reduce-only order for a position never opened). Geometry
     // comes from the pre-bar snapshot (#5); side bases likewise.
+    //
+    // EXCEPT capture-only carried-pause candidates (review
+    // 6315959838 #1): they never changed the model (no rung marked
+    // filled, no seed installed), so restoring an armed rung for one
+    // would PLANT geometry the model never had — a sweep ending on
+    // the carried candle persisted that rung, reconciliation seeded
+    // the ladder from it, and the next candle missed the fresh-seed
+    // entry it would have taken modeled in one call. Genuine
+    // model-changing unsent fills (ordinary fills, modeled provisional
+    // candidates) keep their armed restoration.
     const unsentFills = orderableFills.filter(
-      (fill) => !confirmedFills.has(fill) && !supersededFills.has(fill),
+      (fill) =>
+        !confirmedFills.has(fill) &&
+        !supersededFills.has(fill) &&
+        !(
+          fill.candidateOrigin === "carried" &&
+          fill.candidateModeledFilled !== true
+        ),
     );
     const { excludedRungs, excludedSideBases, excludedFillLifetimes } =
       unsentRestoreGeometry(unsentFills, snapshot, w, options);
@@ -4387,6 +4488,10 @@ function serializeLadderRecovery(
       candidateLockAt: t.candidateLockAt?.toISOString(),
       datasetCutoffAt: t.datasetCutoffAt?.toISOString(),
       entryOpenedAt: t.entryOpenedAt?.toISOString(),
+      // Pause eligibility rides the recovery payload (review
+      // 6315959838 #5); `false` must survive serialization (only
+      // `undefined` is dropped by JSON.stringify).
+      pauseEligible: t.pauseEligible,
     })),
     breakerPnl: breakerPnl.toString(),
     notificationId,
@@ -4506,6 +4611,7 @@ const ladderRecoveryTradeSchema = S.Struct({
   ]),
   openedAt: ladderIsoTimestamp,
   closedAt: ladderIsoTimestamp,
+  pauseEligible: S.optional(S.Boolean),
   fillSource: S.optional(S.Union([S.Literal("simulated"), S.Literal("live")])),
   entryOrderId: S.optional(S.String),
   exitOrderId: S.optional(S.String),
@@ -4695,6 +4801,7 @@ function parseLadderRecovery(payload: string): LadderRecoveryPayload | null {
         exitReason: t.exitReason,
         openedAt: new Date(t.openedAt),
         closedAt: new Date(t.closedAt),
+        pauseEligible: t.pauseEligible,
         fillSource: t.fillSource,
         entryOrderId: t.entryOrderId,
         exitOrderId: t.exitOrderId,
@@ -4899,12 +5006,21 @@ function ladderReplayPaused(
     options.gridPauseAfterLossBars > 0
       ? Math.floor(options.gridPauseAfterLossBars)
       : Math.max(0, Math.floor(snapshot.gridPauseAfterLossBars));
+  // Pause ELIGIBILITY is persisted per close (review 6315959838 #5):
+  // an account-drawdown exit shares the `"stop"` reason but normal
+  // booking never starts a pause for it, so it must not restart one
+  // here either — only its carried-bar consumption applies. A losing
+  // boundary stop (`pauseEligible: true`) still restores the pause
+  // even when a profitable sibling replayed first and marked the
+  // candle consumed. Legacy payloads without the field fall back to
+  // the reason+loss rule they were written under.
   const lossRestoresPause =
     pauseDuration > 0 &&
     trades.some(
       (trade) =>
         (trade.exitReason === "stop" || trade.exitReason === "liquidation") &&
-        trade.pnl.lessThan(0),
+        trade.pnl.lessThan(0) &&
+        trade.pauseEligible !== false,
     );
   if (lossRestoresPause) return pauseDuration;
   // Once per recovered candle, not per close (review 6315242773 #3):
@@ -5953,6 +6069,27 @@ function reconcileLiveLadderAccounting(
   );
 }
 
+/** Fill-candle timestamp of a confirmed entry whose exits this batch
+ *  never evaluated (review 6315959838 #6): a capture-only revived
+ *  candidate (not modeled filled, no modeled close for its lifetime).
+ *  The confirmed-entry CHECKPOINT persists this candle exit-only at
+ *  write time — not only on the later success path — so a process
+ *  stop between the checkpoint and that path cannot let a restart
+ *  commit past the fill candle (its stop check) unevaluated when the
+ *  venue history lacks a candle for the timestamp. */
+function ladderUnevaluatedRevivedFillTs(
+  fill: LadderFillEvent,
+  closes: readonly LadderCloseEvent[],
+): number | undefined {
+  if (fill.candidateOrigin === undefined) return undefined;
+  if (fill.candidateModeledFilled === true) return undefined;
+  if (fill.entryTimestamp === undefined) return undefined;
+  if (closes.some((close) => fillMatchesCloseLifetime(fill, close))) {
+    return undefined;
+  }
+  return fill.entryTimestamp;
+}
+
 /**
  * Live-bar outcome for the caller (review 6309269704 #7): on venue
  * success the per-rung recovery ids ride along so the caller's batch
@@ -6015,6 +6152,58 @@ function ladderLiveSuccessOutcome(
     Object.assign(outcome, { revivedUnevaluatedFromTs });
   }
   return outcome;
+}
+
+/** Checkpoint state with a pending revived fill candle (review
+ *  6315959838 #6): merges the fill timestamp into exitOnlyCandles at
+ *  checkpoint write time; unchanged state for ordinary fills. */
+function ladderEntryStateWithRevivedMarker(
+  entryState: LadderPaperState,
+  fill: LadderFillEvent,
+  closes: readonly LadderCloseEvent[],
+): LadderPaperState {
+  const revivedFillTs = ladderUnevaluatedRevivedFillTs(fill, closes);
+  if (revivedFillTs === undefined) return entryState;
+  return {
+    ...entryState,
+    exitOnlyCandles: mergeLadderExitOnlyCandles(entryState.exitOnlyCandles, [
+      revivedFillTs,
+    ]),
+  };
+}
+
+/** Hold outcome for a revived-entry deferral (review 6315959838
+ *  #2), or null when the failure is anything else (or nothing was
+ *  retained, in which case the ordinary rollback path applies).
+ *  Extracted from the executor's failure handling for complexity. */
+function ladderDeferredRevivedOutcome(
+  failureReason: string,
+  partialAppliedThrough: number,
+  persistedEntryCount: number,
+  entryW: WorkingState,
+  snapshot: WorkingState,
+  partialRecoveryIds: readonly string[],
+): LadderLiveOutcome | null {
+  if (!failureReason.startsWith(REVIVED_DEFERRED_PREFIX)) return null;
+  if (partialAppliedThrough < 0 && persistedEntryCount <= 0) return null;
+  return {
+    recoveryIds: [...partialRecoveryIds],
+    holdResult: {
+      action: "hold",
+      capital: toNumber(snapshot.capital),
+      peakCapital: toNumber(snapshot.peak),
+      openRungs: openRungCount(entryW),
+      closedThisIteration: 0,
+      bookingStatus: partialAppliedThrough >= 0 ? "unbooked" : "booked",
+      note:
+        `live ladder execution deferred at a revived entry (entry retained in checkpoint with its fill candle exit-only pending; ` +
+        `later-candle orders deferred until that candle's exits settle` +
+        (partialAppliedThrough >= 0
+          ? `; ${partialRecoveryIds.length} confirmed rung exit(s) retained in recovery ${partialRecoveryIds.join(",")}, close unbooked`
+          : "") +
+        `): ${failureReason}`,
+    },
+  };
 }
 
 interface LadderLiveOutcome {
@@ -6780,11 +6969,23 @@ function executeLadderLiveEvents(
         const at = list.findIndex((r) => r.rungIndex === fill.rungIndex);
         if (at >= 0) list[at] = stamped;
         else list.push(stamped);
-        const entryState = workingToState(
+        const entryStateBase = workingToState(
           options,
           entryW,
           state.lastTimestamp,
           state,
+        );
+        // Exit-only marker AT CHECKPOINT TIME (review 6315959838 #6):
+        // a revived capture-only entry's fill candle was never
+        // exit-evaluated with the rung included, so the checkpoint
+        // itself must pend it — a process stop before the success
+        // path's marker write would otherwise let a restart whose
+        // venue history lacks that candle commit the prefix past it
+        // without ever checking the rung's stop.
+        const entryState = ladderEntryStateWithRevivedMarker(
+          entryStateBase,
+          fill,
+          closes,
         );
         // Record the unretained entry BEFORE the checkpoint/kill-switch
         // attempts (review 6312368739 #5): if all saves fail AND engage
@@ -6866,11 +7067,19 @@ function executeLadderLiveEvents(
             bracketStopLoss: undefined,
           };
         }
-        const entryState = workingToState(
+        const entryStateBase = workingToState(
           options,
           entryW,
           state.lastTimestamp,
           state,
+        );
+        // Keep the checkpoint-time exit-only marker (review
+        // 6315959838 #6): this re-save must not clobber the pending
+        // revived fill candle persisted by onConfirmedEntry.
+        const entryState = ladderEntryStateWithRevivedMarker(
+          entryStateBase,
+          fill,
+          closes,
         );
         const saved = yield* repo
           .saveLadderState(entryState)
@@ -7004,6 +7213,25 @@ function executeLadderLiveEvents(
         },
       };
     }
+    // Revived-entry deferral (review 6315959838 #2): dispatch stopped
+    // the moment a capture-only candidate confirmed, BEFORE any
+    // later-candle order modeled without the revived rung could send.
+    // The entry is retained in its checkpoint with the fill candle
+    // exit-only pending (#6) and every confirmed exit before it is
+    // recovery-retained, so the next iteration re-models the fill
+    // candle (revived rung included) and settles its exits before
+    // the later candles — which stay normally eligible — execute.
+    // Never falls through to the plain rollback below, which would
+    // discard the confirmed revived entry from the ledger.
+    const deferredOutcome = ladderDeferredRevivedOutcome(
+      failureReason,
+      partialAppliedThrough,
+      persistedEntryCount,
+      entryW,
+      snapshot,
+      partialRecoveryIds,
+    );
+    if (deferredOutcome !== null) return deferredOutcome;
     if (partialAppliedThrough >= 0) {
       // At least one rung exit confirmed (and recovery-persisted) before
       // the failure. Review 6309269704 #9: the partial snapshot stays

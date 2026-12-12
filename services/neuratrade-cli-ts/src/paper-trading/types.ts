@@ -200,6 +200,17 @@ export interface LadderPaperTrade {
   readonly openedAt: Date;
   readonly closedAt: Date;
   /**
+   * Whether this close may START/restart the post-loss pause (review
+   * 6315959838 #5): boundary/liquidation/position stops stamped by
+   * `applyLadderRiskExit` carry `true`; an account-drawdown exit (same
+   * `"stop"` reason, `pauseAfterLoss: false` in the model) carries
+   * `false`. Persisted in the recovery payload so replay restores a
+   * loss pause only for eligible closes — inferring from the reason
+   * alone restarted the pause for drawdown exits. Absent on legacy
+   * rows/payloads (replay falls back to the reason+loss rule).
+   */
+  readonly pauseEligible?: boolean;
+  /**
    * Exchange fill evidence for a LIVE rung (mirrors GridPaperTrade). Undefined
    * for simulated paper fills — those have no venue order behind them.
    */
