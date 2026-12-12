@@ -468,6 +468,9 @@ describe("runLadderPaperTradingIteration (persistence + resume)", () => {
     const first = await runWith(flaky);
     expect(first.note).toContain("KILL SWITCH ENGAGED");
     expect(first.note).toContain("unbooked");
+    // Finding 3: the hold exposes LAST BOOKED capital (fresh account =
+    // initial 100), never the unbooked post-close nextState capital.
+    expect(first.capital).toBe(100);
     expect(
       await Effect.runPromise(
         repo.listConfirmedCloseRecoveries("ladder", opts.exchange, opts.symbol),
@@ -1941,5 +1944,322 @@ describe("live 2-candle rolling window — target exits", () => {
         )
         .get()?.n,
     ).toBe(0);
+  });
+
+  // Review 6299861620 finding 5: a concurrent run commits an earlier
+  // -3% close while this iteration is mid-bar (after its drain). The
+  // stale drain said "empty"; delivery must re-read the queue and defer
+  // this iteration's gain behind the earlier loss instead of applying
+  // gain-first (which leaves the breaker closed past its limit).
+  it("defers delivery behind a concurrent earlier pending notification", async () => {
+    const db = new Database(":memory:");
+    const repo = new PaperTradingRepositorySQLite(db);
+    const opts = baseOptions();
+    const candles = oscillatorSeries();
+    const gateway = {
+      fetchTick: () => Effect.fail({ reason: "not used" } as never),
+      fetchOHLCV: () => Effect.succeed(candles as Candle[]),
+      fetchOrderBook: () => Effect.fail({ reason: "not used" } as never),
+      fetchSymbols: () => Effect.fail({ reason: "not used" } as never),
+      fetchDemoSymbols: () => Effect.fail({ reason: "not used" } as never),
+      fetch24hrVolumes: () => Effect.succeed({}),
+      fetchFundingRates: () => Effect.succeed([]),
+    };
+    const delivered: number[] = [];
+    const breaker: CircuitBreakerService = {
+      recordTradeResult: (pnl) =>
+        Effect.sync(() => {
+          delivered.push(pnl);
+        }),
+      isOpen: () => Effect.succeed(false),
+      getReason: () => Effect.succeed(""),
+      currentDailyLossPct: () => Effect.succeed(0),
+      reset: () => Effect.void,
+    };
+    // Wrap the commit: simulate the concurrent run inserting ITS pending
+    // row moments before this iteration's close commits (after the
+    // iteration-start drain already returned "empty").
+    const racing = Object.create(repo) as PaperTradingRepositoryService;
+    Object.assign(racing, {
+      recordLadderClose: (
+        state: LadderPaperState,
+        trades: Parameters<
+          PaperTradingRepositoryService["recordLadderClose"]
+        >[1],
+        pnl: Parameters<PaperTradingRepositoryService["recordLadderClose"]>[2],
+        id: string,
+        recoveryId?: string,
+      ) =>
+        Effect.gen(function* () {
+          db.query(
+            `INSERT INTO breaker_notifications_pending
+             (id, realized_pnl_decimal, start_of_day_capital_decimal, date, created_at)
+             VALUES (?, ?, ?, ?, ?)`,
+          ).run(
+            "alien-loss",
+            "-3",
+            "100",
+            (trades[0]?.closedAt ?? new Date()).toISOString().slice(0, 10),
+            new Date().toISOString(),
+          );
+          return yield* repo.recordLadderClose(
+            state,
+            trades,
+            pnl,
+            id,
+            recoveryId,
+          );
+        }),
+    });
+
+    const result = await Effect.runPromise(
+      runLadderPaperTradingIteration(opts).pipe(
+        Effect.provideService(PaperTradingRepository, racing),
+        Effect.provideService(MarketDataGateway, gateway),
+        Effect.provideService(CircuitBreaker, breaker),
+      ),
+    );
+    expect(result.closedThisIteration).toBeGreaterThan(0);
+    // Deferred: nothing applied ahead of the alien row.
+    expect(delivered).toHaveLength(0);
+    const pending = await Effect.runPromise(
+      repo.listPendingBreakerNotifications(),
+    );
+    expect(pending).toHaveLength(2);
+    expect(pending[0]?.id).toBe("alien-loss");
+    expect(pending[1]?.realizedPnl.toString()).not.toBe("-3");
+    db.close();
+  });
+
+  // Review 6299861620 finding 4: two rungs stop out; the first close
+  // confirms, the second returns no fill. The confirmed exit must be
+  // recovery-persisted before the second is attempted and survive the
+  // rollback (bookable next iteration); only the unconfirmed rung stays
+  // open, and the hold result exposes last-booked capital (finding 3).
+  it("retains a confirmed rung exit when a later rung exit fails", async () => {
+    const db = new Database(":memory:");
+    const repo = new PaperTradingRepositorySQLite(db);
+    const opts: LadderPaperTradingOptions = {
+      ...baseOptions(),
+      isLive: true,
+      maxPositionPct: 50,
+      productType: "USDT-FUTURES",
+      marginMode: "isolated",
+    };
+    // Dip fills both long rungs (levels 99 and 98); the rally to 100.2
+    // then targets both (99.99 / 98.98) on the next bar.
+    const series = [
+      candle(100, 100, 100, 100, 0),
+      candle(100, 100, 97.5, 98, 1),
+      candle(98, 100.2, 98, 100, 2),
+    ];
+    const gateway = {
+      fetchTick: () => Effect.fail({ reason: "n" } as never),
+      fetchOHLCV: () => Effect.succeed(series as Candle[]),
+      fetchOrderBook: () => Effect.fail({ reason: "n" } as never),
+      fetchSymbols: () => Effect.fail({ reason: "n" } as never),
+      fetchDemoSymbols: () => Effect.fail({ reason: "n" } as never),
+      fetch24hrVolumes: () => Effect.succeed({}),
+      fetchFundingRates: () => Effect.succeed([]),
+    };
+    const riskGuard = makeRiskGuard({
+      liveTradingEnabled: true,
+      maxPositionSizePct: 100,
+      maxDailyLossPct: 100,
+      maxDrawdownPct: 100,
+      minCapital: 0,
+      maxTradesPerDay: Number.MAX_SAFE_INTEGER,
+      maxLeverage: 10,
+      allowedProductTypes: ["USDT-FUTURES"],
+    });
+    const base = await Effect.runPromise(
+      makeSimulatedFuturesExchangeAdapterService(
+        gateway,
+        { USDT: 1000 },
+        "bybit-futures",
+      ),
+    );
+    let closeCalls = 0;
+    const flakyClose: FuturesExchangeAdapterService = {
+      ...base,
+      closePosition: (req) => {
+        closeCalls += 1;
+        return closeCalls === 1
+          ? base.closePosition(req)
+          : Effect.succeed(null);
+      },
+    };
+    const run = () =>
+      Effect.runPromise(
+        runLadderPaperTradingIteration(opts).pipe(
+          Effect.provideService(PaperTradingRepository, repo),
+          Effect.provideService(MarketDataGateway, gateway),
+          Effect.provideService(RiskGuard, riskGuard),
+          Effect.provideService(FuturesExchangeAdapter, flakyClose),
+        ),
+      );
+
+    const first = await run();
+    expect(first.action).toBe("hold");
+    expect(first.note).toContain("rolled back");
+    expect(first.note).toContain("retained in recovery");
+    // Last BOOKED capital exposed, not the post-close partial capital.
+    expect(first.capital).toBe(100);
+    // Only the unconfirmed rung remains open in the persisted state.
+    expect(first.openRungs).toBe(1);
+    const recoveries = await Effect.runPromise(
+      repo.listConfirmedCloseRecoveries("ladder", opts.exchange, opts.symbol),
+    );
+    expect(recoveries).toHaveLength(1);
+    expect(recoveries[0]?.payload).toContain('"exitOrderId"');
+    expect(
+      (
+        db.query("SELECT COUNT(*) AS n FROM ladder_paper_trades").get() as {
+          n: number;
+        }
+      ).n,
+    ).toBe(0);
+
+    // Next iteration: the retained confirmed exit books locally with no
+    // venue order; the failed rung's close is not silently booked.
+    await run();
+    expect(
+      (
+        db.query("SELECT COUNT(*) AS n FROM ladder_paper_trades").get() as {
+          n: number;
+        }
+      ).n,
+    ).toBe(1);
+    expect(
+      await Effect.runPromise(
+        repo.listConfirmedCloseRecoveries("ladder", opts.exchange, opts.symbol),
+      ),
+    ).toHaveLength(0);
+    db.close();
+  });
+
+  // Review 6299861620 finding 2: a recovery payload missing the rung
+  // `filled` flag must be rejected loudly (kill switch + row retained),
+  // never booked and deleted.
+  it("rejects a malformed ladder recovery payload missing filled flags", async () => {
+    const db = new Database(":memory:");
+    const repo = new PaperTradingRepositorySQLite(db);
+    await Effect.runPromise(repo.ensureTables());
+    const opts = baseOptions();
+    const gateway = {
+      fetchTick: () => Effect.fail({ reason: "n" } as never),
+      fetchOHLCV: () => Effect.succeed(oscillatorSeries() as Candle[]),
+      fetchOrderBook: () => Effect.fail({ reason: "n" } as never),
+      fetchSymbols: () => Effect.fail({ reason: "n" } as never),
+      fetchDemoSymbols: () => Effect.fail({ reason: "n" } as never),
+      fetch24hrVolumes: () => Effect.succeed({}),
+      fetchFundingRates: () => Effect.succeed([]),
+    };
+    // Hand-craft an otherwise plausible payload whose surviving rung is
+    // missing `filled` (the finding's exact shape).
+    const payload = JSON.stringify({
+      kind: "ladder-close",
+      state: {
+        exchange: opts.exchange,
+        symbol: opts.symbol,
+        timeframe: opts.timeframe,
+        initialCapital: 100,
+        capital: "99",
+        peakCapital: "100",
+        totalWins: 0,
+        totalLosses: 1,
+        longRungs: [
+          {
+            rungIndex: 1,
+            side: "long",
+            level: 99,
+            step: 1,
+            entryPrice: 99,
+            entryBar: 1,
+            entryTimestamp: 900000,
+            filledQty: 0.1,
+          },
+        ],
+        shortRungs: [],
+        longBase: 100,
+        shortBase: 0,
+        paused: 0,
+        gridStepPct: 1,
+        gridMaxGrids: 5,
+        gridPauseAfterLossBars: 0,
+        rungs: 2,
+        targetRatio: 1,
+        onlyWithTrend: false,
+        chopGateAdxThreshold: 0,
+        maxHoldBars: 0,
+        lastTimestamp: "1970-01-01T00:30:00.000Z",
+        updatedAt: "1970-01-01T00:30:00.000Z",
+      },
+      trades: [
+        {
+          id: "ladder-trade:bad",
+          exchange: opts.exchange,
+          symbol: opts.symbol,
+          timeframe: opts.timeframe,
+          side: "long",
+          rungIndex: 1,
+          entryPrice: "99",
+          exitPrice: "98",
+          capitalBefore: "100",
+          capitalAfter: "99",
+          pnl: "-1",
+          pnlPct: "-1",
+          exitReason: "stop",
+          openedAt: "1970-01-01T00:15:00.000Z",
+          closedAt: "1970-01-01T00:30:00.000Z",
+        },
+      ],
+      breakerPnl: "-1",
+      notificationId: "ladder:bad",
+    });
+    await Effect.runPromise(
+      repo.saveConfirmedCloseRecovery!({
+        id: "ladder-close:bad",
+        engine: "ladder",
+        exchange: opts.exchange,
+        symbol: opts.symbol,
+        payload,
+        createdAt: new Date().toISOString(),
+      }),
+    );
+    const engaged: string[] = [];
+    const killSwitch = {
+      engage: (reason: string) => {
+        engaged.push(reason);
+        return Effect.void;
+      },
+      disengage: () => Effect.void,
+      isEngaged: () => Effect.succeed(engaged.length > 0),
+      getReason: () => Effect.succeed(engaged[0] ?? ""),
+    };
+    const result = await Effect.runPromise(
+      runLadderPaperTradingIteration(opts).pipe(
+        Effect.provideService(PaperTradingRepository, repo),
+        Effect.provideService(MarketDataGateway, gateway),
+        Effect.provideService(KillSwitch, killSwitch),
+      ),
+    );
+    expect(result.note).toContain("unparseable");
+    expect(engaged).toHaveLength(1);
+    expect(engaged[0]).toContain("malformed");
+    // Row retained for inspection; nothing booked.
+    expect(
+      await Effect.runPromise(
+        repo.listConfirmedCloseRecoveries("ladder", opts.exchange, opts.symbol),
+      ),
+    ).toHaveLength(1);
+    expect(
+      (
+        db.query("SELECT COUNT(*) AS n FROM ladder_paper_trades").get() as {
+          n: number;
+        }
+      ).n,
+    ).toBe(0);
+    db.close();
   });
 });

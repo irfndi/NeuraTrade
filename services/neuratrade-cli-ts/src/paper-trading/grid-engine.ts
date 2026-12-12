@@ -1494,7 +1494,10 @@ function openGridEntry(
     } = input;
     const { repo, riskGuard } = services;
     if (isLive) {
-      const tradesTodayCount = yield* repo.countTradesForDate(new Date());
+      const tradesTodayCount = yield* repo.countTradesForDate(
+        new Date(),
+        "grid",
+      );
       const riskCheck = yield* riskGuard
         .check({
           isLive: true,
@@ -1907,18 +1910,31 @@ function drainPendingBreakerNotifications(
   });
 }
 
-/** Deliver a just-committed notification ONLY when no earlier pending row
- *  stands ahead of it (the iteration-start drain left the queue empty).
- *  A cleanup failure after a successful apply retains the row and still
- *  returns the booked close (the applied-id claim makes retry a no-op). */
+/** Deliver a just-committed notification ONLY when it is still at the
+ *  head of the CURRENT pending queue (re-read at delivery time, finding
+ *  5): a concurrent run may have committed an earlier close while this
+ *  iteration was mid-bar, and the stale iteration-start drain result
+ *  must not let this close apply ahead of it. An empty queue means
+ *  another run already drained (and applied) this row — delivering
+ *  again is skipped. A cleanup failure after a successful apply
+ *  retains the row and still returns the booked close (the applied-id
+ *  claim makes retry a no-op). */
 function deliverGridNotificationIfQueueEmpty(
   repo: PaperTradingRepositoryService,
   circuitBreaker: CircuitBreakerService,
   notification: BreakerNotificationPending,
-  queueEmpty: boolean,
 ): Effect.Effect<void, never> {
   return Effect.gen(function* () {
-    if (!queueEmpty) {
+    const pending = yield* repo
+      .listPendingBreakerNotifications()
+      .pipe(Effect.result);
+    if (pending._tag === "Failure") {
+      console.warn(
+        `[grid] breaker delivery for ${notification.id} deferred: pending queue re-read failed (commit order preserved)`,
+      );
+      return;
+    }
+    if (pending.success[0]?.id !== notification.id) {
       console.warn(
         `[grid] breaker delivery for ${notification.id} deferred behind earlier pending notifications (commit order preserved)`,
       );
@@ -2235,6 +2251,7 @@ function replayGridConfirmedExitRecoveries(
       "grid",
       options.exchange,
       options.symbol,
+      options.timeframe,
     );
     let bookedCount = 0;
     for (const recovery of recoveries) {
@@ -2262,6 +2279,19 @@ function replayGridConfirmedExitRecoveries(
           booked: 0,
           failureNote: `confirmed-exit recovery ${recovery.id} is unparseable — manual reconciliation required`,
         };
+      }
+      // Timeframe ownership (finding 9): a recovery stored by a different
+      // timeframe engine on the same symbol must never write its snapshot
+      // into this engine's state row. The listing already filters by
+      // timeframe; this guards fakes/legacy listings that ignore it.
+      if (
+        parsed.trade.timeframe !== options.timeframe ||
+        parsed.state.timeframe !== options.timeframe
+      ) {
+        console.warn(
+          `[grid] confirmed-exit recovery ${recovery.id} belongs to timeframe ${parsed.trade.timeframe}/${parsed.state.timeframe}, not ${options.timeframe}; leaving it for its owner`,
+        );
+        continue;
       }
       // The recovery row is deleted inside the booking transaction
       // (keyed by recovery id), so a crash cannot leave a booked close
@@ -2477,9 +2507,10 @@ function processGridBar(
 
     const fundingCost = gridFundingCost(state, options, current);
 
-    const todayPnl = yield* repo.getTodayRealizedPnl();
+    const iterationDate = new Date();
+    const todayPnl = yield* repo.getTodayRealizedPnl(iterationDate, "grid");
     const startOfDayCapital = yield* repo.getStartOfDayCapital(
-      new Date(),
+      iterationDate,
       state.capital,
       "grid",
     );
@@ -2574,7 +2605,6 @@ function processGridBar(
           repo,
           circuitBreaker,
           committed.notification,
-          input.entriesBlocked !== true,
         );
         return { ...close, nextState };
       });

@@ -661,6 +661,20 @@ reachable invalid state found.
   confirmed-cancel condition, breaker-drift persistence, live-only guard);
   residual gateway windows filed as `clever-cabin-09hw`, the Flow exception
   as `clever-cabin-wuqz`.
+- **2026-12-12** — PR #490 CodeRabbit round (review 6299861620). Paper and
+  futures share ONE `paper` daily pool (both transform portfolio id=1);
+  baseline, PnL and trade count are pool-scoped everywhere (flow/grid/
+  ladder read only their own ledger), and the pre-pool baseline migration
+  maps legacy rows into `paper` inside one immediate transaction that
+  also completes an interrupted swap. Breaker delivery re-reads the
+  pending queue at delivery time (never ahead of a concurrent earlier
+  close); already-booked recovery replays are state no-ops (grid/flow/
+  ladder); Grid recovery is timeframe-scoped. Ladder live batches
+  recovery-persist each confirmed rung exit before attempting the next;
+  unbooked ladder/flow holds expose last-booked capital. Recovery
+  payloads are schema-validated before booking (malformed = kill switch,
+  row retained). Flow books fills on the fill's UTC day (venue timestamp
+  when the adapter provides it) and persists `exit_order_id`.
 
 ## Known gaps (accepted, with the reason)
 

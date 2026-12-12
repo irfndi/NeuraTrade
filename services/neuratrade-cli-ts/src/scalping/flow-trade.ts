@@ -21,11 +21,13 @@
  */
 
 import { Effect } from "effect";
+import * as S from "effect/Schema";
 import { Decimal, money, toNumber } from "../utils/money.js";
 import type { ExchangeError } from "../exchange/adapter.js";
 import type {
   FuturesExchangeAdapterService,
   FuturesMarginMode,
+  FuturesOrderFill,
   FuturesPosition,
   FuturesProductType,
 } from "../exchange/futures-adapter.js";
@@ -391,8 +393,13 @@ function openFlowTrade(
         ? money(state.capitalDecimal)
         : money(state.capital);
     const accountCapital = toNumber(accountCapitalDec);
+    // ONE captured UTC date for baseline, PnL and count (findings 8/11):
+    // an iteration crossing midnight must not mix yesterday's baseline
+    // with today's PnL. All three reads are pool-scoped to "flow" so the
+    // baseline and the ledger total measure the same account.
+    const iterationDate = new Date(now);
     const startOfDayCapital = yield* repo.getStartOfDayCapital(
-      new Date(now),
+      iterationDate,
       accountCapitalDec,
       "flow",
     );
@@ -401,8 +408,14 @@ function openFlowTrade(
     // would have refused had the unavailable history been readable. The
     // repository error propagates (FlowTradeError includes it) and no order
     // is placed; zero is reported only by a successful empty read.
-    const dailyRealizedPnl = yield* repo.getTodayRealizedPnl();
-    const tradesTodayCount = yield* repo.countTradesForDate(new Date(now));
+    const dailyRealizedPnl = yield* repo.getTodayRealizedPnl(
+      iterationDate,
+      "flow",
+    );
+    const tradesTodayCount = yield* repo.countTradesForDate(
+      iterationDate,
+      "flow",
+    );
 
     // True persisted high-water mark (finding 6): 1000→1250→1100 must read
     // as a 12% drawdown. Seeded from configured capital only for a genuinely
@@ -679,23 +692,160 @@ interface FlowRecoveryPayload {
   readonly peakCapitalDecimal?: string;
 }
 
+/**
+ * Strict recovery-payload validation (finding 4): decode at the
+ * boundary with a schema, then check the semantic invariants. A payload
+ * that parses as JSON but lacks required fields/types fails closed as
+ * unparseable (recovery row retained, kill switch engaged by the
+ * caller) — never booked and deleted.
+ */
+const flowDecimalText = S.String.check(
+  S.makeFilter<string>(
+    (value) => {
+      try {
+        return money(value).isFinite();
+      } catch {
+        return false;
+      }
+    },
+    { message: "must be a finite decimal" },
+  ),
+);
+const flowIsoTimestamp = S.String.check(
+  S.makeFilter<string>((value) => !Number.isNaN(Date.parse(value)), {
+    message: "must be an ISO timestamp",
+  }),
+);
+const flowNonEmpty = S.String.check(S.isMinLength(1));
+const flowNullableFinite = S.NullishOr(S.Finite);
+
+const flowRecoveryTradeSchema = S.Struct({
+  id: flowNonEmpty,
+  exchange: flowNonEmpty,
+  symbol: flowNonEmpty,
+  timeframe: flowNonEmpty,
+  side: S.String,
+  entryPrice: S.Finite,
+  exitPrice: S.Finite,
+  qty: S.Finite,
+  capitalBefore: S.Finite,
+  capitalAfter: S.Finite,
+  pnl: S.Finite,
+  pnlPct: S.Finite,
+  exitReason: S.String,
+  openedAt: flowIsoTimestamp,
+  closedAt: flowIsoTimestamp,
+  entryPriceDecimal: S.optional(flowDecimalText),
+  exitPriceDecimal: S.optional(flowDecimalText),
+  qtyDecimal: S.optional(flowDecimalText),
+  capitalBeforeDecimal: S.optional(flowDecimalText),
+  capitalAfterDecimal: S.optional(flowDecimalText),
+  pnlDecimal: S.optional(flowDecimalText),
+  pnlPctDecimal: S.optional(flowDecimalText),
+  exitOrderId: S.optional(S.String),
+});
+
+const flowRecoveryHeldStateSchema = S.Struct({
+  exchange: flowNonEmpty,
+  symbol: flowNonEmpty,
+  side: S.NullishOr(S.String),
+  entryPrice: flowNullableFinite,
+  qty: flowNullableFinite,
+  entryTime: flowNullableFinite,
+  stopPrice: flowNullableFinite,
+  lastPeak: flowNullableFinite,
+  exitAt: flowNullableFinite,
+  orderId: S.NullishOr(S.String),
+  capital: S.Finite,
+  peakCapital: S.optional(S.Finite),
+  peakCapitalDecimal: S.optional(flowDecimalText),
+  capitalDecimal: S.optional(flowDecimalText),
+  partialFilledQty: S.optional(S.Finite),
+  partialPnlDecimal: S.optional(flowDecimalText),
+  atr: flowNullableFinite,
+  stage: S.NullishOr(S.String),
+  entryOfiSign: flowNullableFinite,
+  lastPrice: flowNullableFinite,
+  killed: S.Boolean,
+  updatedAt: S.Finite,
+});
+
+const flowRecoverySchema = S.Struct({
+  kind: S.Union([S.Literal("close"), S.Literal("partial")]),
+  trade: flowRecoveryTradeSchema,
+  heldState: S.optional(flowRecoveryHeldStateSchema),
+  peakCapitalDecimal: S.optional(flowDecimalText),
+});
+
+type FlowRecoveryDecoded = typeof flowRecoverySchema.Type;
+
+/** Fill-day attribution (finding 13): the adapter's fill timestamp
+ *  (venue execution time where provided, else fill receipt time) —
+ *  never the iteration-start clock, which can sit on the wrong side of
+ *  UTC midnight. A missing/invalid timestamp falls back to receipt. */
+function flowFillTimestamp(fill: FuturesOrderFill): Date {
+  return !Number.isNaN(fill.timestamp.getTime()) ? fill.timestamp : new Date();
+}
+
+function validFlowRecoverySemantics(decoded: FlowRecoveryDecoded): boolean {
+  const t = decoded.trade;
+  if (t.side !== "LONG" && t.side !== "SHORT") return false;
+  if (t.qty <= 0) return false;
+  if (
+    t.exitReason !== "stop" &&
+    t.exitReason !== "emergency" &&
+    t.exitReason !== "time"
+  ) {
+    return false;
+  }
+  if (decoded.kind !== "partial") return true;
+  const held = decoded.heldState;
+  return (
+    held !== undefined &&
+    held.exchange === t.exchange &&
+    held.symbol === t.symbol &&
+    held.qty !== undefined &&
+    held.qty !== null &&
+    held.qty >= 0 &&
+    (held.side === "LONG" || held.side === "SHORT")
+  );
+}
+
 function parseFlowRecoveryPayload(payload: string): FlowRecoveryPayload | null {
   try {
-    const raw = JSON.parse(payload) as {
-      kind?: string;
-      trade: FlowTradeRecord & { openedAt: string; closedAt: string };
-      heldState?: FlowTradeState;
-      peakCapitalDecimal?: string;
-    };
+    const decoded = S.decodeUnknownSync(flowRecoverySchema)(
+      JSON.parse(payload) as unknown,
+    );
+    if (!validFlowRecoverySemantics(decoded)) return null;
+    const held = decoded.heldState;
     return {
-      kind: raw.kind === "partial" ? "partial" : "close",
+      kind: decoded.kind,
       trade: {
-        ...raw.trade,
-        openedAt: new Date(raw.trade.openedAt),
-        closedAt: new Date(raw.trade.closedAt),
+        ...decoded.trade,
+        side: decoded.trade.side as FlowTradeRecord["side"],
+        exitReason: decoded.trade.exitReason as FlowTradeRecord["exitReason"],
+        openedAt: new Date(decoded.trade.openedAt),
+        closedAt: new Date(decoded.trade.closedAt),
       },
-      heldState: raw.heldState,
-      peakCapitalDecimal: raw.peakCapitalDecimal,
+      heldState:
+        held === undefined
+          ? undefined
+          : {
+              ...held,
+              side: (held.side ?? null) as FlowTradeState["side"],
+              entryPrice: held.entryPrice ?? null,
+              qty: held.qty ?? null,
+              entryTime: held.entryTime ?? null,
+              stopPrice: held.stopPrice ?? null,
+              lastPeak: held.lastPeak ?? null,
+              exitAt: held.exitAt ?? null,
+              orderId: held.orderId ?? null,
+              atr: held.atr ?? null,
+              stage: (held.stage ?? null) as FlowTradeState["stage"],
+              entryOfiSign: held.entryOfiSign ?? null,
+              lastPrice: held.lastPrice ?? null,
+            },
+      peakCapitalDecimal: decoded.peakCapitalDecimal,
     };
   } catch {
     return null;
@@ -741,6 +891,7 @@ function recoverFlowConfirmedCloses(
   opts: FlowTradeOptions,
   state: FlowTradeState,
   now: number,
+  killSwitch: KillSwitchService,
 ): Effect.Effect<FlowGateResult, FlowTradeError> {
   return Effect.gen(function* () {
     if (repo.listConfirmedCloseRecoveries === undefined) return { state };
@@ -755,6 +906,11 @@ function recoverFlowConfirmedCloses(
       if (parsed === null) {
         console.warn(
           `[flow] confirmed-close recovery ${recovery.id} payload is unparseable; failing closed until an operator clears it`,
+        );
+        // Loud failure (finding 4): a malformed payload latches the kill
+        // switch and the row stays for inspection — never booked+deleted.
+        yield* killSwitch.engage(
+          `flow confirmed-close recovery ${recovery.id} is malformed; manual reconciliation required`,
         );
         return {
           state: nextState,
@@ -818,6 +974,9 @@ interface FlowPartialArgs {
   readonly orderId: string;
   readonly remainderDec: Decimal;
   readonly requestedQty: number;
+  /** Venue/fill receipt timestamp: the ledger entry and its daily anchor
+   *  belong to the FILL's UTC day, not the iteration-start day. */
+  readonly fillTimestamp: Date;
 }
 
 /** Book one confirmed partial fill as its own dated ledger entry in the
@@ -886,8 +1045,11 @@ function bookFlowPartialFill(
         ? toNumber(bookedPnlDec.div(capitalBeforeDec).times(100))
         : 0,
       exitReason: reason,
-      openedAt: new Date(input.state.entryTime ?? now),
-      closedAt: new Date(now),
+      openedAt: new Date(input.state.entryTime ?? args.fillTimestamp.getTime()),
+      // The FILL's UTC day anchors this ledger entry (finding 13), not
+      // the iteration-start day: a fill after midnight must land on the
+      // new day or the next day's loss read omits it.
+      closedAt: args.fillTimestamp,
       entryPriceDecimal: entryPriceDec.toString(),
       exitPriceDecimal: exitPriceDec.toString(),
       qtyDecimal: filledDec.toString(),
@@ -936,7 +1098,17 @@ function bookFlowPartialFill(
       }
       const killReason = `confirmed flow partial fill ${partialTrade.id} (venue order ${orderId}) could not be booked locally; recovery ${recoverySaved ? `saved as ${recoveryId}` : "NOT saved — manual reconciliation required"}`;
       yield* input.killSwitch.engage(killReason);
-      const killedState = { ...held, killed: true };
+      // Persist the kill latch against the LAST BOOKED state (finding
+      // 14): `held` carries the unbooked post-fill qty/capital, and
+      // saving it would persist unreconciled PnL without a ledger row.
+      // The proposed values live only in the recovery payload until the
+      // booking transaction commits them together.
+      const killedState = {
+        ...input.state,
+        killed: true,
+        lastPrice: exitPrice,
+        updatedAt: now,
+      };
       yield* repo.saveFlowTradeState(killedState).pipe(Effect.ignore);
       return flowHoldResult(
         killedState,
@@ -998,6 +1170,8 @@ function closeFlowPosition(
     }
     const exitPriceDec = close.filledPrice;
     const exitPrice = toNumber(exitPriceDec);
+    // Fill-day attribution (finding 13): see flowFillTimestamp.
+    const fillTimestamp = flowFillTimestamp(close);
     const entryPrice = input.state.entryPrice ?? exitPrice;
     const entryPriceDec = money(entryPrice);
     const priceDiff =
@@ -1034,6 +1208,7 @@ function closeFlowPosition(
         orderId: close.orderId,
         remainderDec: requestedDec.minus(filledDec),
         requestedQty: qty,
+        fillTimestamp,
       });
     }
     // Full close of the remainder: book THIS fill as its own dated entry.
@@ -1074,8 +1249,10 @@ function closeFlowPosition(
         ? toNumber(pnlDec.div(capitalBeforeDec).times(100))
         : 0,
       exitReason: reason,
-      openedAt: new Date(input.state.entryTime ?? now),
-      closedAt: new Date(now),
+      openedAt: new Date(input.state.entryTime ?? fillTimestamp.getTime()),
+      // Fill's UTC day (finding 13): ledger row and daily anchor both
+      // key off closedAt in the booking transaction.
+      closedAt: fillTimestamp,
       entryPriceDecimal: entryPriceDec.toString(),
       exitPriceDecimal: exitPriceDec.toString(),
       qtyDecimal: totalQtyDec.toString(),
@@ -1250,6 +1427,7 @@ export function iterateFlowTrade(
       opts,
       loadedState,
       now,
+      killSwitch,
     );
     if (recovered.earlyResult) return recovered.earlyResult;
     const gate = yield* guardFlowState(

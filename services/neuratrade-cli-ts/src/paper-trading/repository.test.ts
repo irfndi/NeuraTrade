@@ -2194,4 +2194,446 @@ describe("PaperTradingRepositorySQLite", () => {
     expect(liqRows[0].bankruptcy_price).toBe(65500);
     db.close();
   });
+
+  // Review 6299861620 finding 8: daily PnL and count must use the SAME
+  // pool scope as the baseline — a Grid gain must not offset a Flow loss
+  // in Flow's guard, and the ladder guard must see its own ledger.
+  it("scopes daily PnL and trade count to the capital pool", async () => {
+    const db = new Database(":memory:");
+    const repository = new PaperTradingRepositorySQLite(db);
+    await Effect.runPromise(repository.ensureTables());
+    const closedAt = new Date("2026-08-05T02:00:00.000Z");
+    const base = {
+      exchange: "bybit-futures",
+      symbol: "BTCUSDT",
+      timeframe: "5m",
+      side: "LONG" as const,
+      entryPrice: 100,
+      exitPrice: 100,
+      qty: 1,
+      pnlPct: 0,
+      exitReason: "time" as const,
+      openedAt: new Date(closedAt.getTime() - 600_000),
+      closedAt,
+    };
+    // Flow: -20 on its own ledger.
+    await Effect.runPromise(
+      repository.recordFlowClose(
+        {
+          ...base,
+          id: "pool-flow-1",
+          capitalBefore: 1000,
+          capitalAfter: 980,
+          pnl: -20,
+          capitalBeforeDecimal: "1000",
+          capitalAfterDecimal: "980",
+          pnlDecimal: "-20",
+          entryPriceDecimal: "100",
+          exitPriceDecimal: "100",
+          qtyDecimal: "1",
+          pnlPctDecimal: "-2",
+          exitOrderId: "venue-flow-1",
+        },
+        "bybit-futures",
+        "BTCUSDT",
+      ),
+    );
+    // Grid: +30 on its own ledger.
+    await Effect.runPromise(
+      repository.recordGridExit(
+        {
+          id: "pool-grid-1",
+          exchange: "bybit-futures",
+          symbol: "BTC/USDT:USDT",
+          timeframe: "15m",
+          side: "long",
+          entryPrice: money("100"),
+          exitPrice: money("103"),
+          capitalBefore: money("1000"),
+          capitalAfter: money("1030"),
+          pnlPct: money("3"),
+          exitReason: "target",
+          openedAt: new Date(closedAt.getTime() - 3_600_000),
+          closedAt,
+        },
+        {
+          exchange: "bybit-futures",
+          symbol: "BTC/USDT:USDT",
+          timeframe: "15m",
+          initialCapital: 1000,
+          capital: money("1030"),
+          peakCapital: money("1030"),
+          paused: 0,
+          side: null,
+          entryPrice: money(0),
+          gridStepPct: 1,
+          gridMaxGrids: 2,
+          gridPauseAfterLossBars: 0,
+          feePct: 0.2,
+          slippageBps: 5,
+          trendFilterPeriod: 10,
+          maxPositionPct: 100,
+          maxDrawdownPct: 100,
+          leverage: 1,
+          killed: false,
+          lastTimestamp: closedAt,
+          updatedAt: closedAt,
+        },
+      ),
+    );
+    // Ladder: +5 on its own ledger.
+    await Effect.runPromise(
+      repository.recordLadderTrades([
+        {
+          id: "pool-ladder-1",
+          exchange: "bybit-futures",
+          symbol: "ENA/USDT:USDT",
+          timeframe: "15m",
+          side: "long",
+          rungIndex: 1,
+          entryPrice: money("100"),
+          exitPrice: money("101"),
+          capitalBefore: money("1000"),
+          capitalAfter: money("1005"),
+          pnl: money("5"),
+          pnlPct: money("0.5"),
+          exitReason: "target",
+          openedAt: new Date(closedAt.getTime() - 600_000),
+          closedAt,
+        },
+      ]),
+    );
+
+    const pnl = (pool?: string) =>
+      Effect.runPromise(repository.getTodayRealizedPnl(closedAt, pool)).then(
+        (d) => d.toString(),
+      );
+    expect(await pnl("flow")).toBe("-20");
+    expect(await pnl("grid")).toBe("30");
+    expect(await pnl("ladder")).toBe("5");
+    // Legacy aggregate (no pool) is unchanged for reporting callers.
+    expect(await pnl()).toBe("10");
+    expect(
+      await Effect.runPromise(repository.countTradesForDate(closedAt, "flow")),
+    ).toBe(1);
+    expect(
+      await Effect.runPromise(
+        repository.countTradesForDate(closedAt, "ladder"),
+      ),
+    ).toBe(1);
+
+    // Finding 10 (minor): the venue order id persists on the flow row.
+    const row = db
+      .query("SELECT exit_order_id FROM flow_trades WHERE id = ?")
+      .get("pool-flow-1") as { exit_order_id: string | null };
+    expect(row.exit_order_id).toBe("venue-flow-1");
+    db.close();
+  });
+
+  // Finding 10 (minor): partial-fill booking also persists exit_order_id.
+  it("persists exit_order_id on flow partial fills", async () => {
+    const db = new Database(":memory:");
+    const repository = new PaperTradingRepositorySQLite(db);
+    await Effect.runPromise(repository.ensureTables());
+    const closedAt = new Date("2026-08-06T02:00:00.000Z");
+    await Effect.runPromise(
+      repository.recordFlowPartialFill!(
+        {
+          id: "pool-flow-partial-1",
+          exchange: "bybit-futures",
+          symbol: "BTCUSDT",
+          timeframe: "5m",
+          side: "LONG",
+          entryPrice: 100,
+          exitPrice: 99,
+          qty: 0.4,
+          capitalBefore: 1000,
+          capitalAfter: 999.6,
+          pnl: -0.4,
+          pnlPct: -0.04,
+          exitReason: "time",
+          openedAt: new Date(closedAt.getTime() - 600_000),
+          closedAt,
+          entryPriceDecimal: "100",
+          exitPriceDecimal: "99",
+          qtyDecimal: "0.4",
+          capitalBeforeDecimal: "1000",
+          capitalAfterDecimal: "999.6",
+          pnlDecimal: "-0.4",
+          pnlPctDecimal: "-0.04",
+          exitOrderId: "venue-partial-1",
+        },
+        {
+          exchange: "bybit-futures",
+          symbol: "BTCUSDT",
+          side: "LONG",
+          entryPrice: 100,
+          qty: 0.6,
+          entryTime: closedAt.getTime() - 600_000,
+          stopPrice: 95,
+          lastPeak: 100,
+          exitAt: closedAt.getTime() + 600_000,
+          orderId: "entry-1",
+          capital: 999.6,
+          capitalDecimal: "999.6",
+          peakCapital: 1000,
+          peakCapitalDecimal: "1000",
+          partialFilledQty: 0.4,
+          atr: 2,
+          stage: "initial",
+          entryOfiSign: 1,
+          lastPrice: 99,
+          killed: false,
+          updatedAt: closedAt.getTime(),
+        },
+        money("1000"),
+      ),
+    );
+    const row = db
+      .query("SELECT exit_order_id FROM flow_trades WHERE id = ?")
+      .get("pool-flow-partial-1") as { exit_order_id: string | null };
+    expect(row.exit_order_id).toBe("venue-partial-1");
+    db.close();
+  });
+
+  // Findings 1/6: a pre-pool (date-only) baseline upgrades mid-day into
+  // the pool that actually reads it ('paper'), preserving the opening
+  // capital instead of re-anchoring at post-gain capital.
+  it("carries a legacy date-only baseline into the paper pool", async () => {
+    const db = new Database(":memory:");
+    db.exec(`
+      CREATE TABLE paper_start_of_day_capital (
+        date TEXT PRIMARY KEY,
+        start_capital REAL NOT NULL,
+        start_capital_decimal TEXT,
+        updated_at DATETIME NOT NULL
+      );
+      INSERT INTO paper_start_of_day_capital
+        (date, start_capital, start_capital_decimal, updated_at)
+      VALUES ('2026-08-07', 100, '100', '2026-08-07T00:00:00.000Z');
+    `);
+    const repository = new PaperTradingRepositorySQLite(db);
+    await Effect.runPromise(repository.ensureTables());
+    const day = new Date("2026-08-07T12:00:00.000Z");
+    expect(
+      (
+        await Effect.runPromise(
+          repository.getStartOfDayCapital(day, money("110"), "paper"),
+        )
+      ).toString(),
+    ).toBe("100");
+    // The legacy 'futures' alias reads the same shared pool.
+    expect(
+      (
+        await Effect.runPromise(
+          repository.getStartOfDayCapital(day, money("110"), "futures"),
+        )
+      ).toString(),
+    ).toBe("100");
+    const defaultRows = (
+      db
+        .query(
+          "SELECT COUNT(*) AS n FROM paper_start_of_day_capital WHERE pool = 'default'",
+        )
+        .get() as { n: number }
+    ).n;
+    expect(defaultRows).toBe(0);
+    db.close();
+  });
+
+  // Finding 7: an interrupted pre-atomic swap (empty live table +
+  // populated `_new` staging) is completed by ensureTables instead of
+  // being skipped with the baselines orphaned in staging.
+  it("completes an interrupted baseline table swap from staging", async () => {
+    const db = new Database(":memory:");
+    db.exec(`
+      CREATE TABLE paper_start_of_day_capital (
+        date TEXT NOT NULL,
+        pool TEXT NOT NULL DEFAULT 'paper',
+        start_capital REAL NOT NULL,
+        start_capital_decimal TEXT,
+        updated_at DATETIME NOT NULL,
+        PRIMARY KEY (date, pool)
+      );
+      CREATE TABLE paper_start_of_day_capital_new (
+        date TEXT NOT NULL,
+        pool TEXT NOT NULL DEFAULT 'paper',
+        start_capital REAL NOT NULL,
+        start_capital_decimal TEXT,
+        updated_at DATETIME NOT NULL,
+        PRIMARY KEY (date, pool)
+      );
+      INSERT INTO paper_start_of_day_capital_new
+        (date, pool, start_capital, start_capital_decimal, updated_at)
+      VALUES ('2026-08-08', 'paper', 100, '100', '2026-08-08T00:00:00.000Z');
+    `);
+    const repository = new PaperTradingRepositorySQLite(db);
+    await Effect.runPromise(repository.ensureTables());
+    const day = new Date("2026-08-08T12:00:00.000Z");
+    expect(
+      (
+        await Effect.runPromise(
+          repository.getStartOfDayCapital(day, money("110"), "paper"),
+        )
+      ).toString(),
+    ).toBe("100");
+    const staging = db
+      .query(
+        "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'paper_start_of_day_capital_new'",
+      )
+      .get();
+    expect(staging).toBeNull();
+    db.close();
+  });
+
+  // Finding 12: an already-booked Flow recovery replay is a NO-OP for
+  // position state — a second process that books the same recovery must
+  // not overwrite newer state (e.g. a newly opened position).
+  it("treats an already-booked flow recovery as a state no-op", async () => {
+    const db = new Database(":memory:");
+    const repository = new PaperTradingRepositorySQLite(db);
+    await Effect.runPromise(repository.ensureTables());
+    const closedAt = new Date("2026-08-09T02:00:00.000Z");
+    const trade = {
+      id: "flow-replay-1",
+      exchange: "bybit-futures",
+      symbol: "BTCUSDT",
+      timeframe: "5m",
+      side: "LONG" as const,
+      entryPrice: 100,
+      exitPrice: 99,
+      qty: 1,
+      capitalBefore: 1000,
+      capitalAfter: 999,
+      pnl: -1,
+      pnlPct: -0.1,
+      exitReason: "time" as const,
+      openedAt: new Date(closedAt.getTime() - 600_000),
+      closedAt,
+      capitalBeforeDecimal: "1000",
+      capitalAfterDecimal: "999",
+      pnlDecimal: "-1",
+    };
+    await Effect.runPromise(
+      repository.recordFlowClose(trade, "bybit-futures", "BTCUSDT"),
+    );
+    // A newer position opens after the booking.
+    const newerState = {
+      exchange: "bybit-futures",
+      symbol: "BTCUSDT",
+      side: "SHORT" as const,
+      entryPrice: 98,
+      qty: 2,
+      entryTime: closedAt.getTime() + 60_000,
+      stopPrice: 99,
+      lastPeak: 98,
+      exitAt: closedAt.getTime() + 3_600_000,
+      orderId: "new-entry",
+      capital: 1005,
+      capitalDecimal: "1005",
+      peakCapital: 1005,
+      peakCapitalDecimal: "1005",
+      atr: 2,
+      stage: "initial" as const,
+      entryOfiSign: -1,
+      lastPrice: 98,
+      killed: false,
+      updatedAt: closedAt.getTime() + 60_000,
+    };
+    await Effect.runPromise(repository.saveFlowTradeState(newerState));
+    // Replay the already-booked close through its recovery id.
+    await Effect.runPromise(
+      repository.recordFlowClose(
+        trade,
+        "bybit-futures",
+        "BTCUSDT",
+        undefined,
+        "flow-close:flow-replay-1",
+      ),
+    );
+    const after = await Effect.runPromise(
+      repository.getFlowTradeState("bybit-futures", "BTCUSDT"),
+    );
+    expect(after?.side).toBe("SHORT");
+    expect(after?.qty).toBe(2);
+    expect(after?.capital).toBe(1005);
+    const count = (
+      db.query("SELECT COUNT(*) AS n FROM flow_trades").get() as {
+        n: number;
+      }
+    ).n;
+    expect(count).toBe(1);
+    db.close();
+  });
+
+  // Finding 9 (replay half): an already-booked Grid recovery replay must
+  // not write its older snapshot over newer stored state.
+  it("treats an already-booked grid recovery as a state no-op", async () => {
+    const db = new Database(":memory:");
+    const repository = new PaperTradingRepositorySQLite(db);
+    await Effect.runPromise(repository.ensureTables());
+    const closedAt = new Date("2026-08-10T02:00:00.000Z");
+    const trade: GridPaperTrade = {
+      id: "grid-replay-1",
+      exchange: "bitget-futures",
+      symbol: "BTC/USDT:USDT",
+      timeframe: "15m",
+      side: "long",
+      entryPrice: money("70000"),
+      exitPrice: money("70100"),
+      capitalBefore: money("1000"),
+      capitalAfter: money("1002"),
+      pnlPct: money("0.2"),
+      exitReason: "target",
+      openedAt: new Date(closedAt.getTime() - 3_600_000),
+      closedAt,
+    };
+    const flatState = (capital: string): GridPaperState => ({
+      exchange: trade.exchange,
+      symbol: trade.symbol,
+      timeframe: trade.timeframe,
+      initialCapital: 1000,
+      capital: money(capital),
+      peakCapital: money("1002"),
+      paused: 0,
+      side: null,
+      entryPrice: money(0),
+      gridStepPct: 1,
+      gridMaxGrids: 2,
+      gridPauseAfterLossBars: 0,
+      feePct: 0.2,
+      slippageBps: 5,
+      trendFilterPeriod: 10,
+      maxPositionPct: 100,
+      maxDrawdownPct: 100,
+      leverage: 1,
+      killed: false,
+      lastTimestamp: closedAt,
+      updatedAt: closedAt,
+    });
+    await Effect.runPromise(
+      repository.recordGridExit(trade, flatState("1002")),
+    );
+    // A newer state lands (next position) before the stale replay.
+    await Effect.runPromise(
+      repository.saveGridState({
+        ...flatState("1010"),
+        side: "long",
+        entryPrice: money("70100"),
+      }),
+    );
+    await Effect.runPromise(
+      repository.recordGridExit(
+        trade,
+        flatState("1002"),
+        "grid-close:grid-replay-1",
+      ),
+    );
+    const after = await Effect.runPromise(
+      repository.getGridState(trade.exchange, trade.symbol, trade.timeframe),
+    );
+    expect(after?.capital.toString()).toBe("1010");
+    expect(after?.side).toBe("long");
+    db.close();
+  });
 });

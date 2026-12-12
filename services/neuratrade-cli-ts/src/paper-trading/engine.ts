@@ -413,6 +413,7 @@ function openPaperEntry(
     }
     const tradesTodayCount = yield* services.repo.countTradesForDate(
       new Date(),
+      "paper",
     );
     const riskCheck = yield* services.riskGuard
       .check({
@@ -504,9 +505,15 @@ function processPaperMarket(
       toOrderBookMetrics(orderBook),
       options.composerConfig,
     );
-    const todayPnl = yield* services.repo.getTodayRealizedPnl();
+    // One date + the shared signal pool ("paper": spot and futures both
+    // transform portfolio id=1) for baseline and PnL alike (findings 1/8).
+    const iterationDate = new Date();
+    const todayPnl = yield* services.repo.getTodayRealizedPnl(
+      iterationDate,
+      "paper",
+    );
     const startOfDayCapital = yield* services.repo.getStartOfDayCapital(
-      new Date(),
+      iterationDate,
       capital,
       "paper",
     );

@@ -2456,6 +2456,11 @@ function paperTradeProgram(args: PaperTradeArgs) {
         }
         if (paperRepo.saveLadderPortfolioMember === undefined) return;
         const ladderResult = input.result as LadderPaperIterationResult;
+        // Unbooked confirmed closes must never persist capital/equity to
+        // the portfolio (review 6299861620 finding 3): the engine exposes
+        // last-booked values on those holds, and this guard keeps the CLI
+        // from writing even those until the recovery commits.
+        if (ladderResult.note.includes("close unbooked")) return;
         ladderLiveCapital.set(input.entryKey, ladderResult.capital);
         // Call through the repo object — extracting the method unbound loses `this.db`.
         yield* paperRepo.saveLadderPortfolioMember({

@@ -195,6 +195,8 @@ export interface BybitOrder extends BybitOrderAck {
   readonly avgPrice: string;
   readonly cumExecQty: string;
   readonly cumExecFee: string;
+  /** Venue last-update time (ms epoch string) when reported. */
+  readonly updatedTime?: string;
 }
 
 /** Normalized order passed to the local BigInt pre-trade guard. */
@@ -323,6 +325,7 @@ const BybitOrderWireSchema = S.Struct({
   avgPrice: tolerantString("0"),
   cumExecQty: tolerantString("0"),
   cumExecFee: tolerantString("0"),
+  updatedTime: tolerantString("0"),
 });
 
 type BybitOrderWire = typeof BybitOrderWireSchema.Type;
@@ -445,6 +448,7 @@ function toBybitOrder(wire: BybitOrderWire): BybitOrder {
     avgPrice: wire.avgPrice ?? "0",
     cumExecQty: wire.cumExecQty ?? "0",
     cumExecFee: wire.cumExecFee ?? "0",
+    updatedTime: wire.updatedTime ?? "0",
   };
 }
 
@@ -1470,7 +1474,16 @@ function pollBybitOrderFill(
       filledQty,
       filledPrice,
       fee: money(data.cumExecFee).abs(),
-      timestamp: new Date(),
+      // Venue execution/update time when the venue reports it (ms epoch
+      // string): booking paths attribute the fill to ITS UTC day, which
+      // a local confirmation clock can place on the wrong side of
+      // midnight (PR #490 review 6299861620 finding 13).
+      timestamp: (() => {
+        const updatedMs = Number(data.updatedTime);
+        return Number.isFinite(updatedMs) && updatedMs > 0
+          ? new Date(updatedMs)
+          : new Date();
+      })(),
       leverage: input.leverage,
     };
   });

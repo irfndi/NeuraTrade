@@ -102,14 +102,34 @@ class FakeRepo implements PaperTradingRepositoryService {
   getPortfolio = () => Effect.die(new Error("unused"));
   setPortfolio = () => Effect.die(new Error("unused"));
   listRecentTrades = () => Effect.die(new Error("unused"));
-  countTradesForDate: PaperTradingRepositoryService["countTradesForDate"] =
-    () => Effect.succeed(this.tradesToday);
-  getTodayRealizedPnl: PaperTradingRepositoryService["getTodayRealizedPnl"] =
-    () => Effect.succeed(money(this.realizedPnlToday));
+  /** Every daily-risk read's (date, pool), to assert one-date/pool scope. */
+  dailyReads: Array<{
+    readonly kind: "baseline" | "pnl" | "count";
+    readonly date?: Date;
+    readonly pool?: string;
+  }> = [];
+  countTradesForDate: PaperTradingRepositoryService["countTradesForDate"] = (
+    date,
+    pool,
+  ) => {
+    this.dailyReads.push({ kind: "count", date, pool });
+    return Effect.succeed(this.tradesToday);
+  };
+  getTodayRealizedPnl: PaperTradingRepositoryService["getTodayRealizedPnl"] = (
+    date,
+    pool,
+  ) => {
+    this.dailyReads.push({ kind: "pnl", date, pool });
+    return Effect.succeed(money(this.realizedPnlToday));
+  };
   getStartOfDayCapital = (
-    _date: Date,
+    date: Date,
     currentCapital: ReturnType<typeof money>,
-  ) => Effect.succeed(currentCapital);
+    pool?: string,
+  ) => {
+    this.dailyReads.push({ kind: "baseline", date, pool });
+    return Effect.succeed(currentCapital);
+  };
   /** Set by tests that assert what the risk guard is handed. */
   tradesToday = 0;
   realizedPnlToday = 0;
@@ -305,6 +325,8 @@ class FakeAdapter implements FuturesExchangeAdapterService {
   closeReturnsNull = false;
   /** When set, the venue fills only this qty of the close (partial fill). */
   closeFillQty: number | null = null;
+  /** When set, the close fill carries this venue timestamp (finding 13). */
+  closeTimestamp: Date | null = null;
   closePosition = (request: ClosePositionRequest) => {
     const self = this;
     return Effect.sync(() => {
@@ -328,7 +350,7 @@ class FakeAdapter implements FuturesExchangeAdapterService {
         filledQty: money(filled),
         filledPrice: money(self.closePrice),
         fee: self.closeFee,
-        timestamp: new Date(),
+        timestamp: self.closeTimestamp ?? new Date(),
       };
     });
   };
@@ -1258,6 +1280,13 @@ describe("flow-trade engine", () => {
     expect(failed.note).toContain("partial fill unbooked");
     expect(killSwitch.engaged).toBe(true);
     expect(repo.flowTrades).toHaveLength(0);
+    // Finding 14: the persisted kill latch rides the LAST BOOKED state —
+    // unbooked post-fill qty/capital never persist without a ledger row.
+    expect(repo.state?.killed).toBe(true);
+    expect(repo.state?.qty).toBeCloseTo(qty, 6);
+    expect(repo.state?.capital).toBeCloseTo(opened.state.capital, 6);
+    expect(failed.state.qty).toBeCloseTo(qty, 6);
+    expect(failed.state.capital).toBeCloseTo(opened.state.capital, 6);
     expect(repo.recoveries).toHaveLength(1);
     expect(repo.recoveries[0]?.payload).toContain('"kind":"partial"');
     repo.recordFlowPartialFillFailsRemaining = 0;
@@ -1275,6 +1304,91 @@ describe("flow-trade engine", () => {
     expect(repo.flowTrades.length).toBeGreaterThanOrEqual(1);
     expect(repo.flowTrades[0]?.qty).toBeCloseTo(qty * 0.4, 6);
     expect(repo.recoveries).toHaveLength(0);
+  });
+
+  // Findings 8/11: every daily-risk read at entry uses ONE captured UTC
+  // date and the "flow" pool, so an iteration crossing midnight cannot
+  // mix yesterday's baseline with today's PnL, and Grid/paper ledger
+  // rows cannot leak into Flow's guard.
+  it("reads baseline, PnL and count under one date and the flow pool", async () => {
+    const { gateway, repo } = longFixture();
+    const adapter = new FakeAdapter();
+    repo.dailyReads.length = 0;
+    const opened = await run(
+      repo,
+      gateway,
+      adapter,
+      new FakeRiskGuard(),
+      new FakeKillSwitch(),
+      new FakeCircuitBreaker(),
+      baseOptions(),
+    );
+    expect(opened.action).toBe("opened");
+    const kinds = repo.dailyReads.map((r) => r.kind).sort();
+    expect(kinds).toEqual(["baseline", "count", "pnl"]);
+    for (const read of repo.dailyReads) {
+      expect(read.pool).toBe("flow");
+      expect(read.date).toBeInstanceOf(Date);
+    }
+    const times = repo.dailyReads.map((r) => r.date?.getTime());
+    expect(times[0]).toBe(times[1]);
+    expect(times[1]).toBe(times[2]);
+  });
+
+  // Finding 13: a fill books on the FILL's UTC day (venue timestamp),
+  // not the iteration-start day — a fill after midnight must land on
+  // the new day or the next day's loss read omits it.
+  it("books a full close on the fill timestamp's UTC day", async () => {
+    const { gateway, repo } = longFixture();
+    const adapter = new FakeAdapter();
+    const killSwitch = new FakeKillSwitch();
+    const opened = await run(
+      repo,
+      gateway,
+      adapter,
+      new FakeRiskGuard(),
+      killSwitch,
+      new FakeCircuitBreaker(),
+      baseOptions({ holdMinutes: 0 }),
+    );
+    expect(opened.action).toBe("opened");
+    const lastTs =
+      gateway.candles[gateway.candles.length - 1]!.timestamp.getTime();
+    const base = gateway.candles[gateway.candles.length - 1]!.close;
+    const later: CandleLike[] = [];
+    let price = base;
+    for (let i = 0; i < 60; i++) {
+      const close = price * 1.0005;
+      later.push({
+        open: price,
+        high: price * 1.001,
+        low: price * 0.999,
+        close,
+        volume: 1000,
+        timestamp: new Date(lastTs + (i + 1) * 300_000),
+      });
+      price = close;
+    }
+    gateway.load(later);
+    repo.oi = [];
+    // Venue fill timestamp on a fixed past day: booking must key off it,
+    // not the real-clock iteration start.
+    adapter.closeTimestamp = new Date("2026-01-15T00:00:10.000Z");
+
+    const result = await run(
+      repo,
+      gateway,
+      adapter,
+      new FakeRiskGuard(),
+      killSwitch,
+      new FakeCircuitBreaker(),
+      baseOptions({ holdMinutes: 0 }),
+    );
+    expect(result.action).toBe("closed");
+    expect(repo.flowTrades).toHaveLength(1);
+    expect(repo.flowTrades[0]?.closedAt.toISOString()).toBe(
+      "2026-01-15T00:00:10.000Z",
+    );
   });
 
   // Finding 8 (retry leg): recordFlowClose failing twice must be retried

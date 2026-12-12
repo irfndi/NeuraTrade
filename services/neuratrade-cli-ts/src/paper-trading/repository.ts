@@ -15,6 +15,35 @@ import type {
 } from "./types.js";
 import type { FlowTradeState } from "../scalping/flow-trade.js";
 
+/**
+ * Capital-pool key normalization (review 6299861620 finding 1): paper spot
+ * and futures both load `paper_portfolio.id = 1` and write `paper_trades`,
+ * so they share ONE daily baseline/PnL pool. The legacy "futures" key is
+ * an alias of "paper". Undefined stays undefined (legacy aggregate reads).
+ */
+function normalizeCapitalPool(pool?: string): string | undefined {
+  if (pool === undefined) return undefined;
+  return pool === "futures" ? "paper" : pool;
+}
+
+/** Ledger table each named pool books its closes into (literal whitelist). */
+function capitalPoolTradeTable(pool: string): string {
+  switch (pool) {
+    case "paper":
+      return "paper_trades";
+    case "grid":
+      return "grid_paper_trades";
+    case "flow":
+      return "flow_trades";
+    case "ladder":
+      return "ladder_paper_trades";
+    default:
+      // Unknown pool keys read the shared signal ledger rather than every
+      // ledger (fail toward the account every caller actually transforms).
+      return "paper_trades";
+  }
+}
+
 /** Persisted JSON shape of a ladder rung (mirrors LadderPaperRungState). */
 interface LadderRungJson {
   readonly rungIndex: number;
@@ -392,6 +421,11 @@ export interface PaperTradingRepositoryService {
 
   readonly countTradesForDate: (
     date: Date,
+    /** Capital-pool scope (paper/grid/ladder/flow). Pools sharing one
+     *  SQLite file must count only their own ledger rows so the daily
+     *  trade limit and the daily baseline measure the same account.
+     *  Omitted = legacy aggregate over paper+grid+flow (reporting). */
+    pool?: string,
   ) => Effect.Effect<number, PaperTradingRepositoryError, never>;
 
   /**
@@ -399,9 +433,15 @@ export interface PaperTradingRepositoryService {
    * tests/replays pin both daily assertions to one explicit day instead of
    * relying on SQLite `date('now')` vs the JS clock across UTC midnight
    * (PR #490 re-review finding 11). Read-only; anchors nothing.
+   *
+   * `pool` scopes the ledger total to the SAME capital pool as the
+   * baseline read (PR #490 review 6299861620 finding 8): paper/futures
+   * share the "paper" pool (portfolio id=1), grid/flow/ladder read only
+   * their own ledger. Omitted = legacy aggregate (paper+grid+flow).
    */
   readonly getTodayRealizedPnl: (
     date?: Date,
+    pool?: string,
   ) => Effect.Effect<Decimal, PaperTradingRepositoryError, never>;
 
   readonly getStartOfDayCapital: (
@@ -602,6 +642,10 @@ export interface PaperTradingRepositoryService {
     engine: string,
     exchange: string,
     symbol: string,
+    /** When set, only recoveries whose payload trades/state belong to this
+     *  timeframe are listed: two engines on the same symbol+exchange but
+     *  different timeframes must never replay each other's closes. */
+    timeframe?: string,
   ) => Effect.Effect<
     readonly ConfirmedCloseRecovery[],
     PaperTradingRepositoryError,
@@ -1044,6 +1088,7 @@ CREATE TABLE IF NOT EXISTS flow_trades (
   capital_after_decimal TEXT,
   pnl_decimal TEXT,
   pnl_pct_decimal TEXT,
+  exit_order_id TEXT,
   exit_reason TEXT NOT NULL,
   opened_at DATETIME NOT NULL,
   closed_at DATETIME NOT NULL
@@ -1308,48 +1353,13 @@ export class PaperTradingRepositorySQLite implements PaperTradingRepositoryServi
           "flow_trades capital_after_decimal TEXT",
           "flow_trades pnl_decimal TEXT",
           "flow_trades pnl_pct_decimal TEXT",
+          "flow_trades exit_order_id TEXT",
         ]) {
           const [table, column, type] = tableColumn.split(" ");
           addColumn(`ALTER TABLE ${table} ADD COLUMN ${column} ${type}`);
         }
 
-        // Migrate the pre-pool start-of-day table (PK(date) only) to
-        // PK(date, pool): recreate preserving rows as pool 'default'.
-        // Fresh databases already have the composite PK and skip this.
-        {
-          const sotdCols = this.db
-            .query("PRAGMA table_info(paper_start_of_day_capital)")
-            .all() as Array<{ name: string; pk: number }>;
-          const pkCount = sotdCols.filter((c) => c.pk > 0).length;
-          const hasPool = sotdCols.some((c) => c.name === "pool");
-          if (sotdCols.length > 0 && (pkCount < 2 || !hasPool)) {
-            const decExpr = sotdCols.some(
-              (c) => c.name === "start_capital_decimal",
-            )
-              ? "COALESCE(start_capital_decimal, CAST(start_capital AS TEXT))"
-              : "CAST(start_capital AS TEXT)";
-            const poolExpr = sotdCols.some((c) => c.name === "pool")
-              ? "COALESCE(pool, 'default')"
-              : "'default'";
-            this.db.exec(`
-              CREATE TABLE IF NOT EXISTS paper_start_of_day_capital_new (
-                date TEXT NOT NULL,
-                pool TEXT NOT NULL DEFAULT 'default',
-                start_capital REAL NOT NULL,
-                start_capital_decimal TEXT,
-                updated_at DATETIME NOT NULL,
-                PRIMARY KEY (date, pool)
-              );
-              INSERT OR IGNORE INTO paper_start_of_day_capital_new
-                (date, pool, start_capital, start_capital_decimal, updated_at)
-              SELECT date, ${poolExpr}, start_capital, ${decExpr}, updated_at
-              FROM paper_start_of_day_capital;
-              DROP TABLE paper_start_of_day_capital;
-              ALTER TABLE paper_start_of_day_capital_new
-                RENAME TO paper_start_of_day_capital;
-            `);
-          }
-        }
+        this.migrateStartOfDayCapitalTable();
 
         // The CREATE TABLE IF NOT EXISTS above cannot add columns to a
         // watchlist table created by an older schema, so check pragma and
@@ -1424,6 +1434,120 @@ export class PaperTradingRepositorySQLite implements PaperTradingRepositoryServi
           err,
         ),
     });
+  }
+
+  private migrateStartOfDayCapitalTable(): void {
+    // Migrate the pre-pool start-of-day table (PK(date) only) to
+    // PK(date, pool). Legacy date-only rows map to the 'paper' pool —
+    // the shared signal-portfolio pool (paper + futures both transform
+    // portfolio id=1) that read the pre-pool table — NOT a dead
+    // 'default' pool nobody reads, which silently re-anchored mid-day
+    // upgrades at post-gain capital (review 6299861620 findings 1/6).
+    // The whole swap runs in ONE immediate transaction: a crash after
+    // DROP but before RENAME used to leave an empty composite table
+    // that every retry then skipped, orphaning the copied baselines in
+    // `_new` (finding 7). A leftover `_new` from the pre-atomic code
+    // is detected and completed (or discarded when the live table
+    // already holds rows) inside the same transaction.
+    {
+      const tableExists = (name: string): boolean =>
+        this.db
+          .query(
+            "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ? LIMIT 1",
+          )
+          .get(name) !== null;
+      const rowCount = (name: string): number =>
+        (
+          this.db.query(`SELECT COUNT(*) AS n FROM ${name}`).get() as {
+            n: number;
+          }
+        ).n;
+      const sotdCols = this.db
+        .query("PRAGMA table_info(paper_start_of_day_capital)")
+        .all() as Array<{ name: string; pk: number }>;
+      const pkCount = sotdCols.filter((c) => c.pk > 0).length;
+      const hasPool = sotdCols.some((c) => c.name === "pool");
+      const needsSwap = sotdCols.length > 0 && (pkCount < 2 || !hasPool);
+      const hasStaging = tableExists("paper_start_of_day_capital_new");
+      if (needsSwap || hasStaging) {
+        this.db.exec("BEGIN IMMEDIATE");
+        try {
+          if (hasStaging && tableExists("paper_start_of_day_capital")) {
+            // Interrupted pre-atomic swap: the staging table holds the
+            // copied baselines only when the live table was dropped
+            // (the CREATE IF NOT EXISTS above then made an EMPTY
+            // composite table). Complete the swap in that case;
+            // otherwise the live table is authoritative, drop staging.
+            if (
+              rowCount("paper_start_of_day_capital") === 0 &&
+              rowCount("paper_start_of_day_capital_new") > 0
+            ) {
+              this.db.exec(`
+                DROP TABLE paper_start_of_day_capital;
+                ALTER TABLE paper_start_of_day_capital_new
+                  RENAME TO paper_start_of_day_capital;
+              `);
+            } else {
+              this.db.exec(
+                "DROP TABLE IF EXISTS paper_start_of_day_capital_new",
+              );
+            }
+          }
+          if (needsSwap) {
+            const colsNow = this.db
+              .query("PRAGMA table_info(paper_start_of_day_capital)")
+              .all() as Array<{ name: string; pk: number }>;
+            const stillNeedsSwap =
+              colsNow.length > 0 &&
+              (colsNow.filter((c) => c.pk > 0).length < 2 ||
+                !colsNow.some((c) => c.name === "pool"));
+            if (stillNeedsSwap) {
+              const decExpr = colsNow.some(
+                (c) => c.name === "start_capital_decimal",
+              )
+                ? "COALESCE(start_capital_decimal, CAST(start_capital AS TEXT))"
+                : "CAST(start_capital AS TEXT)";
+              const poolExpr = colsNow.some((c) => c.name === "pool")
+                ? "CASE WHEN pool IS NULL OR pool = 'default' THEN 'paper' ELSE pool END"
+                : "'paper'";
+              this.db.exec(`
+                CREATE TABLE paper_start_of_day_capital_new (
+                  date TEXT NOT NULL,
+                  pool TEXT NOT NULL DEFAULT 'paper',
+                  start_capital REAL NOT NULL,
+                  start_capital_decimal TEXT,
+                  updated_at DATETIME NOT NULL,
+                  PRIMARY KEY (date, pool)
+                );
+                INSERT OR IGNORE INTO paper_start_of_day_capital_new
+                  (date, pool, start_capital, start_capital_decimal, updated_at)
+                SELECT date, ${poolExpr}, start_capital, ${decExpr}, updated_at
+                FROM paper_start_of_day_capital;
+                DROP TABLE paper_start_of_day_capital;
+                ALTER TABLE paper_start_of_day_capital_new
+                  RENAME TO paper_start_of_day_capital;
+              `);
+            }
+          }
+          // Databases already migrated by the intermediate build carry
+          // their legacy rows under the dead 'default' pool: carry them
+          // into the pool that actually reads them ('paper'), first
+          // anchor winning, so a mid-day upgrade keeps its baseline.
+          this.db.exec(`
+            INSERT OR IGNORE INTO paper_start_of_day_capital
+              (date, pool, start_capital, start_capital_decimal, updated_at)
+            SELECT date, 'paper', start_capital, start_capital_decimal,
+              updated_at
+            FROM paper_start_of_day_capital WHERE pool = 'default';
+            DELETE FROM paper_start_of_day_capital WHERE pool = 'default';
+          `);
+          this.db.exec("COMMIT");
+        } catch (swapErr) {
+          this.db.exec("ROLLBACK");
+          throw swapErr;
+        }
+      }
+    }
   }
 
   getOpenPosition(
@@ -1890,19 +2014,26 @@ export class PaperTradingRepositorySQLite implements PaperTradingRepositoryServi
 
   countTradesForDate(
     date: Date,
+    pool?: string,
   ): Effect.Effect<number, PaperTradingRepositoryError, never> {
     return Effect.try({
       try: () => {
+        // Pool-scoped count (finding 8): the daily trade limit must count
+        // the same ledger the baseline/PnL reads measure. 'futures' is the
+        // legacy alias of the shared signal pool ('paper' — both engines
+        // transform portfolio id=1). Omitted = legacy aggregate.
+        const scoped = normalizeCapitalPool(pool);
+        const tables =
+          scoped === undefined
+            ? ["paper_trades", "grid_paper_trades", "flow_trades"]
+            : [capitalPoolTradeTable(scoped)];
+        const union = tables
+          .map((t) => `SELECT closed_at FROM ${t}`)
+          .join(" UNION ALL ");
         const row = this.db
           .query(
             `SELECT COUNT(*) AS count
-             FROM (
-               SELECT closed_at FROM paper_trades
-               UNION ALL
-               SELECT closed_at FROM grid_paper_trades
-               UNION ALL
-               SELECT closed_at FROM flow_trades
-             ) AS all_paper_trades
+             FROM (${union}) AS scoped_trades
              WHERE date(closed_at) = date(?)`,
           )
           .get(date.toISOString()) as { count: number } | null;
@@ -1918,6 +2049,7 @@ export class PaperTradingRepositorySQLite implements PaperTradingRepositoryServi
 
   getTodayRealizedPnl(
     date?: Date,
+    pool?: string,
   ): Effect.Effect<Decimal, PaperTradingRepositoryError, never> {
     return Effect.try({
       try: () => {
@@ -1925,48 +2057,53 @@ export class PaperTradingRepositorySQLite implements PaperTradingRepositoryServi
         // JS today (UTC ISO) matches SQLite date('now') without consulting
         // two clocks; callers may pin a day for tests/replays.
         const dateKey = (date ?? new Date()).toISOString().slice(0, 10);
-        const paperRows = this.db
-          .query(
-            `SELECT COALESCE(pnl_decimal, CAST(pnl AS TEXT)) AS pnl_value
-             FROM paper_trades
-             WHERE date(closed_at) = ?`,
-          )
-          .all(dateKey) as Array<{ pnl_value: string }>;
-        const gridRows = this.db
-          .query(
-            `SELECT
-               COALESCE(capital_after_decimal, CAST(capital_after AS TEXT)) AS capital_after_value,
-               COALESCE(capital_before_decimal, CAST(capital_before AS TEXT)) AS capital_before_value
-             FROM grid_paper_trades
-             WHERE date(closed_at) = ?`,
-          )
-          .all(dateKey) as Array<{
-          capital_after_value: string;
-          capital_before_value: string;
-        }>;
-        const flowRows = this.db
-          .query(
-            `SELECT COALESCE(pnl_decimal, CAST(pnl AS TEXT)) AS pnl_value
-             FROM flow_trades
-             WHERE date(closed_at) = ?`,
-          )
-          .all(dateKey) as Array<{ pnl_value: string }>;
-        const paperPnl = paperRows.reduce(
-          (total, row) => total.plus(new Decimal(row.pnl_value)),
-          new Decimal(0),
-        );
-        const flowPnl = flowRows.reduce(
-          (total, row) => total.plus(new Decimal(row.pnl_value)),
-          new Decimal(0),
-        );
-        const gridPnl = gridRows.reduce(
-          (total, row) =>
-            total
-              .plus(new Decimal(row.capital_after_value))
-              .minus(new Decimal(row.capital_before_value)),
-          money(0),
-        );
-        return gridPnl.plus(paperPnl).plus(flowPnl);
+        // Pool scope (finding 8): baseline and PnL must measure the SAME
+        // account. A pool key reads only its own ledger — Flow's guard
+        // must not see a Grid gain offset its flow loss, and the ladder
+        // guard must see its own ladder ledger (previously excluded).
+        // Omitted pool keeps the legacy aggregate for reporting callers.
+        const scoped = normalizeCapitalPool(pool);
+        const readPnlRows = (table: string): Decimal => {
+          const rows = this.db
+            .query(
+              `SELECT COALESCE(pnl_decimal, CAST(pnl AS TEXT)) AS pnl_value
+               FROM ${table} WHERE date(closed_at) = ?`,
+            )
+            .all(dateKey) as Array<{ pnl_value: string }>;
+          return rows.reduce(
+            (total, row) => total.plus(new Decimal(row.pnl_value)),
+            money(0),
+          );
+        };
+        const readGridPnl = (): Decimal => {
+          const rows = this.db
+            .query(
+              `SELECT
+                 COALESCE(capital_after_decimal, CAST(capital_after AS TEXT)) AS capital_after_value,
+                 COALESCE(capital_before_decimal, CAST(capital_before AS TEXT)) AS capital_before_value
+               FROM grid_paper_trades
+               WHERE date(closed_at) = ?`,
+            )
+            .all(dateKey) as Array<{
+            capital_after_value: string;
+            capital_before_value: string;
+          }>;
+          return rows.reduce(
+            (total, row) =>
+              total
+                .plus(new Decimal(row.capital_after_value))
+                .minus(new Decimal(row.capital_before_value)),
+            money(0),
+          );
+        };
+        if (scoped !== undefined) {
+          return scoped === "grid"
+            ? readGridPnl()
+            : readPnlRows(capitalPoolTradeTable(scoped));
+        }
+        return readGridPnl()
+          .plus(readPnlRows("paper_trades"))
+          .plus(readPnlRows("flow_trades"));
       },
       catch: (err) =>
         new PaperTradingRepositoryError(
@@ -1989,7 +2126,9 @@ export class PaperTradingRepositorySQLite implements PaperTradingRepositoryServi
             `SELECT COALESCE(start_capital_decimal, CAST(start_capital AS TEXT)) AS start_capital_value
              FROM paper_start_of_day_capital WHERE date = ? AND pool = ?`,
           )
-          .get(dateKey, pool) as { start_capital_value: string } | null;
+          .get(dateKey, normalizeCapitalPool(pool) ?? pool) as {
+          start_capital_value: string;
+        } | null;
         if (row) return new Decimal(row.start_capital_value);
         // No trade yet today, so no row: the capital in hand IS the day's
         // opening capital. The row is written by the first trade's recording
@@ -2642,8 +2781,21 @@ export class PaperTradingRepositorySQLite implements PaperTradingRepositoryServi
         this.db.transaction(() => {
           const violation = this.ladderProvenanceViolation(trades);
           if (violation !== undefined) throw new Error(violation);
-          for (const trade of trades) this.insertLadderTradeRow(trade);
-          this.upsertLadderStateRow(state);
+          // Already-booked recovery replay is a NO-OP for position state
+          // (finding 9's rule, ladder analogue): when every trade in the
+          // retained payload already booked (e.g. the success path booked
+          // after an incremental per-rung recovery was persisted), writing
+          // the stored snapshot would reopen rungs a later close settled.
+          const alreadyBooked =
+            recoveryId !== undefined &&
+            trades.length > 0 &&
+            trades.every((t) =>
+              this.tradeExistsInTx("ladder_paper_trades", t.id),
+            );
+          if (!alreadyBooked) {
+            for (const trade of trades) this.insertLadderTradeRow(trade);
+            this.upsertLadderStateRow(state);
+          }
           if (recoveryId !== undefined) {
             this.db
               .query("DELETE FROM confirmed_close_recovery WHERE id = ?")
@@ -2775,6 +2927,7 @@ export class PaperTradingRepositorySQLite implements PaperTradingRepositoryServi
     engine: string,
     exchange: string,
     symbol: string,
+    timeframe?: string,
   ): Effect.Effect<
     readonly ConfirmedCloseRecovery[],
     PaperTradingRepositoryError,
@@ -2797,7 +2950,27 @@ export class PaperTradingRepositorySQLite implements PaperTradingRepositoryServi
           payload: string;
           created_at: string;
         }>;
-        return rows.map((r) => ({
+        // Timeframe scope (finding 9): the recovery key has no timeframe
+        // column, so filter on the payload's trade/state timeframe. An
+        // unparseable payload stays listed for every timeframe so the
+        // owning engine still fails closed on it instead of silently
+        // skipping another timeframe's corrupt row.
+        const scoped =
+          timeframe === undefined
+            ? rows
+            : rows.filter((r) => {
+                try {
+                  const parsed = JSON.parse(r.payload) as {
+                    trade?: { timeframe?: unknown };
+                    state?: { timeframe?: unknown };
+                  };
+                  const tf = parsed.trade?.timeframe ?? parsed.state?.timeframe;
+                  return tf === undefined || tf === timeframe;
+                } catch {
+                  return true;
+                }
+              });
+        return scoped.map((r) => ({
           id: r.id,
           engine: r.engine,
           exchange: r.exchange,
@@ -2994,7 +3167,9 @@ export class PaperTradingRepositorySQLite implements PaperTradingRepositoryServi
         `SELECT COALESCE(start_capital_decimal, CAST(start_capital AS TEXT)) AS start_capital_value
          FROM paper_start_of_day_capital WHERE date = ? AND pool = ?`,
       )
-      .get(dateKey, pool) as { start_capital_value: string } | null;
+      .get(dateKey, normalizeCapitalPool(pool) ?? pool) as {
+      start_capital_value: string;
+    } | null;
     return row ? new Decimal(row.start_capital_value) : null;
   }
 
@@ -3038,7 +3213,7 @@ export class PaperTradingRepositorySQLite implements PaperTradingRepositoryServi
       )
       .run(
         dateKey,
-        pool,
+        normalizeCapitalPool(pool) ?? pool,
         toNumber(capitalBefore),
         capitalBefore.toString(),
         new Date().toISOString(),
@@ -3080,14 +3255,19 @@ export class PaperTradingRepositorySQLite implements PaperTradingRepositoryServi
       try: () => {
         let committed: BreakerNotificationPending | null = null;
         this.db.transaction(() => {
-          // Recovery replay is idempotent: if the retained close already
-          // booked, skip the insert instead of PK-colliding, still land
-          // state + delete the recovery row in this same transaction.
+          // Recovery replay is idempotent AND a no-op for position state
+          // when the close already booked (finding 9): a concurrent run
+          // may have booked it and advanced state past this snapshot, so
+          // writing the stored state would resurrect the closed position.
+          // Skip the insert and the state write; still consume the
+          // recovery row and keep the (idempotent) breaker notification.
           const alreadyBooked =
             recoveryId !== undefined &&
             this.tradeExistsInTx("grid_paper_trades", trade.id);
-          if (!alreadyBooked) this.insertGridTradeRow(trade);
-          this.upsertGridStateRow(state);
+          if (!alreadyBooked) {
+            this.insertGridTradeRow(trade);
+            this.upsertGridStateRow(state);
+          }
           this.deleteRecoveryRowInTx(recoveryId);
           const dateKey = trade.closedAt.toISOString().slice(0, 10);
           this.ensureStartOfDayCapital(dateKey, trade.capitalBefore, "grid");
@@ -3482,8 +3662,8 @@ export class PaperTradingRepositorySQLite implements PaperTradingRepositoryServi
                 qty, capital_before, capital_after, pnl, pnl_pct,
                 entry_price_decimal, exit_price_decimal, qty_decimal,
                 capital_before_decimal, capital_after_decimal, pnl_decimal,
-                pnl_pct_decimal, exit_reason, opened_at, closed_at)
-               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+                pnl_pct_decimal, exit_order_id, exit_reason, opened_at, closed_at)
+               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
               )
               .run(
                 trade.id,
@@ -3505,10 +3685,19 @@ export class PaperTradingRepositorySQLite implements PaperTradingRepositoryServi
                 capitalAfterDec,
                 dec(trade.pnlDecimal, trade.pnl),
                 dec(trade.pnlPctDecimal, trade.pnlPct),
+                trade.exitOrderId ?? null,
                 trade.exitReason,
                 trade.openedAt.toISOString(),
                 trade.closedAt.toISOString(),
               );
+          // Already-booked replay is a NO-OP for position state and the
+          // daily anchor (finding 12): another process booked this close
+          // and may since have opened a new position — the stored flat
+          // snapshot must not overwrite it. Only consume the recovery row.
+          if (alreadyBooked) {
+            this.deleteRecoveryRowInTx(recoveryId);
+            return;
+          }
           // Flat state, NOT a delete: capitalAfter stays the persisted
           // account capital so the next iteration reloads it instead of
           // resetting to the configured opening capital (finding 5). The
@@ -3620,8 +3809,8 @@ export class PaperTradingRepositorySQLite implements PaperTradingRepositoryServi
                   qty, capital_before, capital_after, pnl, pnl_pct,
                   entry_price_decimal, exit_price_decimal, qty_decimal,
                   capital_before_decimal, capital_after_decimal, pnl_decimal,
-                  pnl_pct_decimal, exit_reason, opened_at, closed_at)
-                 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+                  pnl_pct_decimal, exit_order_id, exit_reason, opened_at, closed_at)
+                 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
               )
               .run(
                 trade.id,
@@ -3643,10 +3832,16 @@ export class PaperTradingRepositorySQLite implements PaperTradingRepositoryServi
                 capitalAfterDec,
                 dec(trade.pnlDecimal, trade.pnl),
                 dec(trade.pnlPctDecimal, trade.pnlPct),
+                trade.exitOrderId ?? null,
                 trade.exitReason,
                 trade.openedAt.toISOString(),
                 trade.closedAt.toISOString(),
               );
+          } else {
+            // Already-booked replay: NO-OP for held position state and
+            // the daily anchor (finding 12) — only consume the row.
+            this.deleteRecoveryRowInTx(recoveryId);
+            return;
           }
           // Held state (reduced qty, advanced exact capital) lands in the
           // SAME transaction as the fill row: neither can survive without
