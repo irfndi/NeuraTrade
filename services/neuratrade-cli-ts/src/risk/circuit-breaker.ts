@@ -37,8 +37,8 @@ export interface CircuitBreakerService {
    * global and separate.
    */
   readonly recordTradeResult: (
-    realizedPnl: number,
-    startOfDayCapital: number,
+    realizedPnl: Decimal | number,
+    startOfDayCapital: Decimal | number,
     notificationId?: string,
     dateKey?: string,
     pool?: string,
@@ -83,6 +83,8 @@ CREATE TABLE IF NOT EXISTS risk_circuit_breaker (
   pool TEXT NOT NULL DEFAULT '',
   daily_pnl REAL NOT NULL DEFAULT 0,
   daily_pnl_decimal TEXT,
+  daily_pnl_money_decimal TEXT,
+  daily_baseline_decimal TEXT,
   open BOOLEAN NOT NULL DEFAULT 0,
   reason TEXT NOT NULL DEFAULT '',
   updated_at DATETIME NOT NULL,
@@ -184,6 +186,20 @@ export function migrateCircuitBreakerSchema(db: Database): void {
         "ALTER TABLE risk_circuit_breaker ADD COLUMN daily_pnl_decimal TEXT",
       );
     }
+    // Exact monetary accumulation (review 6312368739 #15): the trip
+    // decision cross-multiplies the money total against
+    // baseline * limit instead of summing per-close percentages, whose
+    // Decimal division (-1/300*100 three times) lands a hair under 2%.
+    if (!breakerCols.has("daily_pnl_money_decimal")) {
+      db.exec(
+        "ALTER TABLE risk_circuit_breaker ADD COLUMN daily_pnl_money_decimal TEXT",
+      );
+    }
+    if (!breakerCols.has("daily_baseline_decimal")) {
+      db.exec(
+        "ALTER TABLE risk_circuit_breaker ADD COLUMN daily_baseline_decimal TEXT",
+      );
+    }
     // Additive pool migration (review 6310298142 #7): older files keyed
     // the latch by date alone. SQLite cannot alter a PK in place, so
     // swap to PK(date, pool) atomically. Legacy rows ride under BOTH
@@ -209,18 +225,20 @@ export function migrateCircuitBreakerSchema(db: Database): void {
             pool TEXT NOT NULL DEFAULT '',
             daily_pnl REAL NOT NULL DEFAULT 0,
             daily_pnl_decimal TEXT,
+            daily_pnl_money_decimal TEXT,
+            daily_baseline_decimal TEXT,
             open BOOLEAN NOT NULL DEFAULT 0,
             reason TEXT NOT NULL DEFAULT '',
             updated_at DATETIME NOT NULL,
             PRIMARY KEY (date, pool)
           );
           INSERT OR IGNORE INTO risk_circuit_breaker_new
-            (date, pool, daily_pnl, daily_pnl_decimal, open, reason, updated_at)
-          SELECT date, '', daily_pnl, daily_pnl_decimal, open, reason, updated_at
+            (date, pool, daily_pnl, daily_pnl_decimal, daily_pnl_money_decimal, daily_baseline_decimal, open, reason, updated_at)
+          SELECT date, '', daily_pnl, daily_pnl_decimal, daily_pnl_money_decimal, daily_baseline_decimal, open, reason, updated_at
           FROM risk_circuit_breaker;
           INSERT OR IGNORE INTO risk_circuit_breaker_new
-            (date, pool, daily_pnl, daily_pnl_decimal, open, reason, updated_at)
-          SELECT date, 'grid', daily_pnl, daily_pnl_decimal, open, reason, updated_at
+            (date, pool, daily_pnl, daily_pnl_decimal, daily_pnl_money_decimal, daily_baseline_decimal, open, reason, updated_at)
+          SELECT date, 'grid', daily_pnl, daily_pnl_decimal, daily_pnl_money_decimal, daily_baseline_decimal, open, reason, updated_at
           FROM risk_circuit_breaker;
           INSERT OR IGNORE INTO risk_circuit_breaker_migration_halt
             (date, stamped_at)
@@ -254,6 +272,68 @@ export function migrateCircuitBreakerSchema(db: Database): void {
   }
 }
 
+interface BreakerAccumRow {
+  total_value: string;
+  daily_pnl_money_decimal: string | null;
+  daily_baseline_decimal: string | null;
+  open: number;
+  reason: string;
+}
+
+/** Prior money total for an accumulation row (review 6312368739 #15):
+ *  the exact money column when present; legacy rows seed it once from
+ *  their stored percentage against this close's baseline. */
+function priorMoneyForAccumRow(
+  row: BreakerAccumRow | null,
+  baseline: Decimal,
+): Decimal {
+  if (row === null) return new Decimal(0);
+  if (
+    row.daily_pnl_money_decimal !== null &&
+    row.daily_pnl_money_decimal !== undefined
+  ) {
+    return new Decimal(row.daily_pnl_money_decimal);
+  }
+  return new Decimal(row.total_value).times(baseline).div(100);
+}
+
+/** Stored first baseline for a pool/day, when the money leg has one. */
+function storedBaselineOf(row: BreakerAccumRow | null): Decimal | undefined {
+  if (row === null) return undefined;
+  const text = row.daily_baseline_decimal;
+  return text === null || text === undefined ? undefined : new Decimal(text);
+}
+
+/** Percentage total + trip decision for one accumulation (review
+ *  6312368739 #15): same-baseline trips cross-multiply the money
+ *  total; a changed baseline falls back to the accumulated
+ *  percentage leg (ratios preserved, never per-close float rounding). */
+function breakerAccumTotals(
+  row: BreakerAccumRow | null,
+  pnlMoney: Decimal,
+  baseline: Decimal,
+  limit: Decimal,
+  baselineUnchanged: boolean,
+  priorMoney: Decimal,
+) {
+  const moneyTotal = priorMoney.plus(pnlMoney);
+  const priorPct = row ? new Decimal(row.total_value) : new Decimal(0);
+  const pctTotal = baselineUnchanged
+    ? baseline.isZero()
+      ? priorPct
+      : moneyTotal.times(100).div(baseline)
+    : priorPct.plus(pnlMoney.times(100).div(baseline));
+  const moneyTrips =
+    baselineUnchanged &&
+    moneyTotal.lessThan(0) &&
+    moneyTotal.negated().times(100).greaterThanOrEqualTo(baseline.times(limit));
+  const pctTrips =
+    !baselineUnchanged &&
+    pctTotal.lessThan(0) &&
+    pctTotal.negated().greaterThanOrEqualTo(limit);
+  return { pctTotal, moneyTotal, trips: moneyTrips || pctTrips };
+}
+
 class CircuitBreakerSQLite implements CircuitBreakerService {
   constructor(
     private readonly db: Database,
@@ -272,47 +352,81 @@ class CircuitBreakerSQLite implements CircuitBreakerService {
    *  reads fail closed. */
   private readonly observedRowKeys = new Set<string>();
 
-  /** Exact Decimal accumulation, inside the claim transaction: reads the
-   *  stored decimal total, adds this trade's exact pnl %, trips iff the
-   *  total is negative and its magnitude reaches the limit (zero-limit
-   *  policy shared with guards.ts: a clean account at limit 0 passes, any
-   *  negative total at limit 0 trips). REAL is only a display mirror. */
+  /** `${date}|${pool}` keys observed OPEN in this process (review
+   *  6312368739 #14): a vanished open row must never be recreated
+   *  closed by the next break-even close. */
+  private readonly observedOpenRowKeys = new Set<string>();
+
+  /** Exact monetary accumulation, inside the claim transaction
+   *  (review 6312368739 #15): the trip decision cross-multiplies the
+   *  accumulated MONEY total against baseline * limit — summing
+   *  per-close percentages first loses exact boundaries (-1/-4/-1 on a
+   *  300 baseline at 2% summed to -1.999...9% and never tripped). The
+   *  stored percentage (daily_pnl_decimal) is derived once from the
+   *  money total, never built from rounded per-close percentages; when
+   *  a pool/day sees a DIFFERENT baseline, ratios are preserved by
+   *  accumulating the percentage leg instead and the money leg is
+   *  dropped (NULL) so it can never be misread against the new
+   *  baseline. Zero-limit policy shared with guards.ts: a clean
+   *  account at limit 0 passes, any negative total at limit 0 trips.
+   *  REAL is only a display mirror. */
   private accumulateDecimal(
     targetDate: string,
-    pnlPct: Decimal,
+    pnlMoney: Decimal,
+    baseline: Decimal,
     wasOpen: boolean,
     priorReason: string,
     pool: string = "",
   ): void {
+    const key = `${targetDate}|${pool}`;
     const row = this.db
       .query(
-        `SELECT COALESCE(daily_pnl_decimal, CAST(daily_pnl AS TEXT)) AS total_value, open, reason
+        `SELECT COALESCE(daily_pnl_decimal, CAST(daily_pnl AS TEXT)) AS total_value,
+                daily_pnl_money_decimal, daily_baseline_decimal, open, reason
          FROM risk_circuit_breaker WHERE date = ? AND pool = ?`,
       )
-      .get(targetDate, pool) as {
-      total_value: string;
-      open: number;
-      reason: string;
-    } | null;
-    const prior = row ? new Decimal(row.total_value) : new Decimal(0);
-    const total = prior.plus(pnlPct);
+      .get(targetDate, pool) as BreakerAccumRow | null;
+    if (row === null && this.observedRowKeys.has(key)) {
+      // Vanished row (review 6312368739 #14): this exact date+pool was
+      // observed in this process and its row is gone. Recreating it
+      // closed from a break-even close would erase the latched loss
+      // and let the drain delete the notification. Fail closed (the
+      // surrounding transaction rolls the claim back, so the pending
+      // notification is retained). A never-observed key is a genuine
+      // first close for a new pool/day and stays valid.
+      throw new Error(
+        `circuit-breaker row for ${targetDate} pool=${pool} was observed earlier and has vanished; refusing to recreate it closed`,
+      );
+    }
     const limit = new Decimal(String(this.maxDailyLossPct));
-    const trips =
-      total.lessThan(0) && total.negated().greaterThanOrEqualTo(limit);
+    const storedBaseline = storedBaselineOf(row);
+    const baselineUnchanged =
+      storedBaseline === undefined || storedBaseline.equals(baseline);
+    const priorMoney = priorMoneyForAccumRow(row, baseline);
+    const { pctTotal, moneyTotal, trips } = breakerAccumTotals(
+      row,
+      pnlMoney,
+      baseline,
+      limit,
+      baselineUnchanged,
+      priorMoney,
+    );
     const open = wasOpen || row?.open === 1 || trips;
     const reason =
       row?.open === 1 || wasOpen
         ? (row?.reason ?? priorReason)
         : trips
-          ? `Daily loss ${total.negated().toFixed(2)}% reached threshold ${limit.toFixed(2)}%`
+          ? `Daily loss ${pctTotal.negated().toFixed(2)}% reached threshold ${limit.toFixed(2)}%`
           : "";
     this.db
       .query(
-        `INSERT INTO risk_circuit_breaker (date, pool, daily_pnl, daily_pnl_decimal, open, reason, updated_at)
-         VALUES (?, ?, ?, ?, ?, ?, datetime('now'))
+        `INSERT INTO risk_circuit_breaker (date, pool, daily_pnl, daily_pnl_decimal, daily_pnl_money_decimal, daily_baseline_decimal, open, reason, updated_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, datetime('now'))
          ON CONFLICT(date, pool) DO UPDATE SET
            daily_pnl = excluded.daily_pnl,
            daily_pnl_decimal = excluded.daily_pnl_decimal,
+           daily_pnl_money_decimal = excluded.daily_pnl_money_decimal,
+           daily_baseline_decimal = excluded.daily_baseline_decimal,
            open = excluded.open,
            reason = excluded.reason,
            updated_at = excluded.updated_at`,
@@ -320,11 +434,14 @@ class CircuitBreakerSQLite implements CircuitBreakerService {
       .run(
         targetDate,
         pool,
-        total.toNumber(),
-        total.toString(),
+        pctTotal.toNumber(),
+        pctTotal.toString(),
+        baselineUnchanged ? moneyTotal.toString() : null,
+        baselineUnchanged ? (storedBaseline ?? baseline).toString() : null,
         open ? 1 : 0,
         reason,
       );
+    if (open) this.observedOpenRowKeys.add(key);
   }
 
   private openBreaker(
@@ -348,6 +465,8 @@ class CircuitBreakerSQLite implements CircuitBreakerService {
     if (dateKey === todayKey()) {
       this.observedRowKeys.add(`${dateKey}|${pool}`);
     }
+    this.observedRowKeys.add(`${dateKey}|${pool}`);
+    this.observedOpenRowKeys.add(`${dateKey}|${pool}`);
   }
 
   private readRow(
@@ -366,6 +485,7 @@ class CircuitBreakerSQLite implements CircuitBreakerService {
     } | null;
     if (!row) return null;
     this.observedRowKeys.add(`${date}|${pool}`);
+    if (row.open === 1) this.observedOpenRowKeys.add(`${date}|${pool}`);
     const dailyPnlDecimal = new Decimal(row.total_value);
     return {
       dailyPnl: dailyPnlDecimal.toNumber(),
@@ -492,8 +612,8 @@ class CircuitBreakerSQLite implements CircuitBreakerService {
   }
 
   recordTradeResult(
-    realizedPnl: number,
-    startOfDayCapital: number,
+    realizedPnl: Decimal | number,
+    startOfDayCapital: Decimal | number,
     notificationId?: string,
     dateKey?: string,
     pool?: string,
@@ -507,6 +627,18 @@ class CircuitBreakerSQLite implements CircuitBreakerService {
           );
         }
         const poolKey = pool ?? "";
+        // Exact inputs stay exact (review 6312368739 A4): drains pass the
+        // persisted Decimal strings through; a legacy NUMBER caller is
+        // coerced exactly once, HERE at the boundary, via its decimal
+        // string form — never via toNumber arithmetic.
+        const pnlMoney =
+          realizedPnl instanceof Decimal
+            ? realizedPnl
+            : new Decimal(String(realizedPnl));
+        const baselineDec =
+          startOfDayCapital instanceof Decimal
+            ? startOfDayCapital
+            : new Decimal(String(startOfDayCapital));
         const apply = () => {
           // Idempotent replay guard: claim the notification id first, inside
           // the same transaction as the accumulation, so a replay after a
@@ -524,36 +656,55 @@ class CircuitBreakerSQLite implements CircuitBreakerService {
               .run(notificationId, targetDate, pnlPct);
             return result.changes > 0;
           };
-          if (startOfDayCapital <= 0) {
+          if (baselineDec.lessThanOrEqualTo(0)) {
             // Zero/negative start-of-day capital means the daily loss limit
             // cannot be expressed as a percentage — fail closed instead of
             // recording 0% (which would let losses through unmeasured).
             if (!claim(0)) return;
             this.openBreaker(
-              `Start-of-day capital ${startOfDayCapital} is not positive; trading halted`,
+              `Start-of-day capital ${baselineDec.toString()} is not positive; trading halted`,
               targetDate,
               poolKey,
             );
             return;
           }
-          // Decimal division: float (2.26/113)*100 is 1.9999999999999998 and
-          // would miss a 2% trip at the exact boundary (mirrors guards.ts).
-          // The percentage itself stays Decimal end to end; converting it
-          // to a REAL before accumulation lost exact boundaries across
-          // closes (0.29+0.29+0.29+1.13 accumulated to -1.999...8).
-          const pnlPctDec = new Decimal(String(realizedPnl))
-            .div(new Decimal(String(startOfDayCapital)))
-            .times(100);
-          if (!claim(pnlPctDec.toNumber())) return;
-          this.accumulateDecimal(targetDate, pnlPctDec, false, "", poolKey);
-          // The UPSERT guarantees the target day's row exists; remember
-          // TODAY's row only, so a later disappearance is detected as
-          // vanished state by the read paths (which only read today).
-          if (targetDate === todayKey()) {
-            this.observedRowKeys.add(`${targetDate}|${poolKey}`);
-          }
+          const pnlPctForClaim = baselineDec.isZero()
+            ? new Decimal(0)
+            : pnlMoney.times(100).div(baselineDec);
+          if (!claim(pnlPctForClaim.toNumber())) return;
+          this.accumulateDecimal(
+            targetDate,
+            pnlMoney,
+            baselineDec,
+            false,
+            "",
+            poolKey,
+          );
         };
-        this.db.transaction(apply)();
+        // BEGIN IMMEDIATE before ANY read (review 6312368739 #16): a
+        // deferred SELECT-first transaction can fail SQLITE_BUSY
+        // instantly on lock upgrade without honoring busy_timeout,
+        // losing the PnL of an already-committed scale-out. The
+        // immediate write lock waits for brief contention instead;
+        // claim + accumulation stay in this same transaction.
+        this.db.exec("BEGIN IMMEDIATE");
+        try {
+          apply();
+          this.db.exec("COMMIT");
+        } catch (err) {
+          try {
+            this.db.exec("ROLLBACK");
+          } catch {
+            // No transaction was active; surface the original failure.
+          }
+          throw err;
+        }
+        // The UPSERT guarantees the target day's row exists; remember
+        // today's row only, so a later disappearance is detected as
+        // vanished state by the read paths (which only read today).
+        if (targetDate === todayKey()) {
+          this.observedRowKeys.add(`${targetDate}|${poolKey}`);
+        }
       },
       catch: (err) =>
         new CircuitBreakerError(

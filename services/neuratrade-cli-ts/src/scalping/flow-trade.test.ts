@@ -1306,11 +1306,12 @@ describe("flow-trade engine", () => {
     expect(repo.recoveries).toHaveLength(0);
   });
 
-  // Findings 8/11: every daily-risk read at entry uses ONE captured UTC
-  // date and the "flow" pool, so an iteration crossing midnight cannot
-  // mix yesterday's baseline with today's PnL, and Grid/paper ledger
-  // rows cannot leak into Flow's guard.
-  it("reads baseline, PnL and count under one date and the flow pool", async () => {
+  // Findings 8/11 + review 6312368739 #13: every daily-risk read at entry
+  // uses ONE captured UTC date and THIS account's flow pool
+  // (exchange:symbol), so an iteration crossing midnight cannot mix
+  // yesterday's baseline with today's PnL, and another flow account's
+  // ledger rows cannot leak into this guard.
+  it("reads baseline, PnL and count under one date and the flow account pool", async () => {
     const { gateway, repo } = longFixture();
     const adapter = new FakeAdapter();
     repo.dailyReads.length = 0;
@@ -1327,7 +1328,7 @@ describe("flow-trade engine", () => {
     const kinds = repo.dailyReads.map((r) => r.kind).sort();
     expect(kinds).toEqual(["baseline", "count", "pnl"]);
     for (const read of repo.dailyReads) {
-      expect(read.pool).toBe("flow");
+      expect(read.pool).toBe("flow:bybit-futures:TESTUSDT");
       expect(read.date).toBeInstanceOf(Date);
     }
     const times = repo.dailyReads.map((r) => r.date?.getTime());

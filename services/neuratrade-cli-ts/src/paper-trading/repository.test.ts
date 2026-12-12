@@ -3,7 +3,7 @@ import { Database } from "bun:sqlite";
 import { Effect } from "effect";
 import { money } from "../utils/money.js";
 import { makeCircuitBreakerService } from "../risk/circuit-breaker.js";
-import { PaperTradingRepositorySQLite } from "./repository.js";
+import { flowPoolKey, PaperTradingRepositorySQLite } from "./repository.js";
 import type {
   PaperTradingRepositoryService,
   WatchlistEntry,
@@ -422,6 +422,258 @@ describe("PaperTradingRepositorySQLite", () => {
       repository.getGridState(trade.exchange, trade.symbol, trade.timeframe),
     );
     expect(afterReplay?.capital.toString()).toBe("1002");
+    db.close();
+  });
+
+  // Review 6312368739 A1: the atomic grid exit applies the SAME live
+  // provenance gate as recordGridTrade — an untagged live exit is
+  // rejected and inserts nothing.
+  it("recordGridExit rejects a live trade without provenance like recordGridTrade", async () => {
+    const db = new Database(":memory:");
+    const repository = new PaperTradingRepositorySQLite(db);
+    await Effect.runPromise(repository.ensureTables());
+    const closedAt = new Date();
+    const trade: GridPaperTrade = {
+      id: "grid-unprovenanced",
+      exchange: "bitget-futures",
+      symbol: "BTC/USDT:USDT",
+      timeframe: "15m",
+      side: "long",
+      entryPrice: money("70000"),
+      exitPrice: money("70100"),
+      capitalBefore: money("1000"),
+      capitalAfter: money("1002"),
+      pnlPct: money("0.2"),
+      exitReason: "target",
+      openedAt: new Date(closedAt.getTime() - 3_600_000),
+      closedAt,
+      fillSource: "live",
+    };
+    const flatState = {
+      exchange: trade.exchange,
+      symbol: trade.symbol,
+      timeframe: trade.timeframe,
+      initialCapital: 1000,
+      capital: money("1002"),
+      peakCapital: money("1002"),
+      paused: 0,
+      side: null,
+      entryPrice: money(0),
+      gridStepPct: 1,
+      gridMaxGrids: 2,
+      gridPauseAfterLossBars: 0,
+      feePct: 0.2,
+      slippageBps: 5,
+      trendFilterPeriod: 10,
+      maxPositionPct: 100,
+      maxDrawdownPct: 100,
+      leverage: 1,
+      killed: false,
+      lastTimestamp: closedAt,
+      updatedAt: closedAt,
+    } satisfies GridPaperState;
+    const plain = await Effect.runPromise(
+      repository.recordGridTrade(trade).pipe(Effect.result),
+    );
+    expect(plain._tag).toBe("Failure");
+    const atomic = await Effect.runPromise(
+      repository.recordGridExit(trade, flatState).pipe(Effect.result),
+    );
+    expect(atomic._tag).toBe("Failure");
+    const trades = await Effect.runPromise(
+      repository.listRecentGridTrades(
+        trade.exchange,
+        trade.symbol,
+        trade.timeframe,
+        10,
+      ),
+    );
+    expect(trades).toHaveLength(0);
+    expect(
+      await Effect.runPromise(
+        repository.getGridState(trade.exchange, trade.symbol, trade.timeframe),
+      ),
+    ).toBeNull();
+    db.close();
+  });
+
+  // Review 6312368739 A2: only duplicate-ID inserts skip idempotently.
+  // A NaN PnL (NOT NULL REAL violation) must FAIL the atomic ladder
+  // close — no state write, no recovery deletion, no notification.
+  it("recordLadderClose fails closed on a non-duplicate insert violation", async () => {
+    const db = new Database(":memory:");
+    const repository = new PaperTradingRepositorySQLite(db);
+    await Effect.runPromise(repository.ensureTables());
+    const closedAt = new Date("2026-08-21T00:15:00.000Z");
+    await Effect.runPromise(
+      repository.saveConfirmedCloseRecovery({
+        id: "rec-nan",
+        engine: "ladder",
+        exchange: "bybit-futures",
+        symbol: "BTC/USDT:USDT",
+        payload: "{}",
+        createdAt: closedAt.toISOString(),
+      }),
+    );
+    const opts = {
+      exchange: "bybit-futures",
+      symbol: "BTC/USDT:USDT",
+      timeframe: "15m",
+      rungs: 2,
+      gridStepPct: 1,
+      gridMaxGrids: 5,
+      gridPauseAfterLossBars: 0,
+      feePct: 0.05,
+      slippageBps: 0,
+      initialCapital: 1000,
+      trendFilterPeriod: 0,
+      leverage: 1,
+    };
+    const result = await Effect.runPromise(
+      repository
+        .recordLadderClose(
+          {
+            ...freshLadderState(opts),
+            capital: money("990"),
+            lastTimestamp: closedAt,
+            updatedAt: closedAt,
+          },
+          [
+            {
+              id: "nan-trade",
+              exchange: "bybit-futures",
+              symbol: "BTC/USDT:USDT",
+              timeframe: "15m",
+              side: "long",
+              rungIndex: 1,
+              entryPrice: money("100"),
+              exitPrice: money("99"),
+              capitalBefore: money("1000"),
+              capitalAfter: money("990"),
+              pnl: money(Number.NaN),
+              pnlPct: money("-1"),
+              exitReason: "stop",
+              openedAt: new Date(closedAt.getTime() - 900_000),
+              closedAt,
+            },
+          ],
+          money("-10"),
+          "ladder:nan-trade",
+          "rec-nan",
+          undefined,
+          "ladder",
+        )
+        .pipe(Effect.result),
+    );
+    expect(result._tag).toBe("Failure");
+    const trades = db
+      .query("SELECT COUNT(*) AS n FROM ladder_paper_trades")
+      .get() as { n: number };
+    expect(trades.n).toBe(0);
+    const recoveries = await Effect.runPromise(
+      repository.listConfirmedCloseRecoveries(
+        "ladder",
+        "bybit-futures",
+        "BTC/USDT:USDT",
+      ),
+    );
+    expect(recoveries.map((r) => r.id)).toEqual(["rec-nan"]);
+    db.close();
+  });
+
+  // Review 6312368739 A9 (nitpick): rollback AFTER writes — a valid
+  // close whose OUTBOX insert fails late (after trade, checkpoint and
+  // state writes inside the transaction) rolls ALL of them back and
+  // retains the recovery row.
+  it("recordLadderClose rolls back trade, checkpoint and state when the outbox insert fails", async () => {
+    const db = new Database(":memory:");
+    const repository = new PaperTradingRepositorySQLite(db);
+    await Effect.runPromise(repository.ensureTables());
+    const closedAt = new Date("2026-08-21T00:15:00.000Z");
+    await Effect.runPromise(
+      repository.saveConfirmedCloseRecovery({
+        id: "rec-outbox",
+        engine: "ladder",
+        exchange: "bybit-futures",
+        symbol: "BTC/USDT:USDT",
+        payload: "{}",
+        createdAt: closedAt.toISOString(),
+      }),
+    );
+    db.exec(
+      "CREATE TRIGGER fail_outbox BEFORE INSERT ON breaker_notifications_pending BEGIN SELECT RAISE(ABORT, 'outbox boom (test)'); END",
+    );
+    const opts = {
+      exchange: "bybit-futures",
+      symbol: "BTC/USDT:USDT",
+      timeframe: "15m",
+      rungs: 2,
+      gridStepPct: 1,
+      gridMaxGrids: 5,
+      gridPauseAfterLossBars: 0,
+      feePct: 0.05,
+      slippageBps: 0,
+      initialCapital: 1000,
+      trendFilterPeriod: 0,
+      leverage: 1,
+    };
+    const result = await Effect.runPromise(
+      repository
+        .recordLadderClose(
+          {
+            ...freshLadderState(opts),
+            capital: money("990"),
+            lastTimestamp: closedAt,
+            updatedAt: closedAt,
+          },
+          [
+            {
+              id: "rollback-trade",
+              exchange: "bybit-futures",
+              symbol: "BTC/USDT:USDT",
+              timeframe: "15m",
+              side: "long",
+              rungIndex: 1,
+              entryPrice: money("100"),
+              exitPrice: money("99"),
+              capitalBefore: money("1000"),
+              capitalAfter: money("990"),
+              pnl: money("-10"),
+              pnlPct: money("-1"),
+              exitReason: "stop",
+              openedAt: new Date(closedAt.getTime() - 900_000),
+              closedAt,
+            },
+          ],
+          money("-10"),
+          "ladder:rollback-trade",
+          "rec-outbox",
+          undefined,
+          "ladder",
+        )
+        .pipe(Effect.result),
+    );
+    expect(result._tag).toBe("Failure");
+    const trades = db
+      .query("SELECT COUNT(*) AS n FROM ladder_paper_trades")
+      .get() as { n: number };
+    expect(trades.n).toBe(0);
+    const checkpoints = db
+      .query("SELECT COUNT(*) AS n FROM ladder_member_pnl_checkpoint")
+      .get() as { n: number };
+    expect(checkpoints.n).toBe(0);
+    const state = await Effect.runPromise(
+      repository.getLadderState("bybit-futures", "BTC/USDT:USDT", "15m"),
+    );
+    expect(state).toBeNull();
+    const recoveries = await Effect.runPromise(
+      repository.listConfirmedCloseRecoveries(
+        "ladder",
+        "bybit-futures",
+        "BTC/USDT:USDT",
+      ),
+    );
+    expect(recoveries.map((r) => r.id)).toEqual(["rec-outbox"]);
     db.close();
   });
 
@@ -992,8 +1244,14 @@ describe("PaperTradingRepositorySQLite", () => {
         updatedAt: closedAt.getTime() - 600_000,
       }),
     );
-    const close = (id: string, before: number, after: number) =>
-      repository.recordFlowClose(
+    const close = (id: string, before: number, after: number) => {
+      // Exact Decimal PnL (review 6312368739 A3): 1 -> 0.9 must record
+      // -0.1, not the float -0.09999999999999998.
+      const pnlDec = money(after).minus(money(before));
+      const pnlPctDec = money(before).isZero()
+        ? money(0)
+        : pnlDec.div(money(before)).times(100);
+      return repository.recordFlowClose(
         {
           id,
           exchange: "bybit-futures",
@@ -1005,8 +1263,12 @@ describe("PaperTradingRepositorySQLite", () => {
           qty: 0.01,
           capitalBefore: before,
           capitalAfter: after,
-          pnl: after - before,
-          pnlPct: ((after - before) / before) * 100,
+          pnl: pnlDec.toNumber(),
+          pnlDecimal: pnlDec.toString(),
+          pnlPct: pnlPctDec.toNumber(),
+          pnlPctDecimal: pnlPctDec.toString(),
+          capitalBeforeDecimal: money(before).toString(),
+          capitalAfterDecimal: money(after).toString(),
           exitReason: "stop",
           openedAt: new Date(closedAt.getTime() - 600_000),
           closedAt,
@@ -1014,6 +1276,7 @@ describe("PaperTradingRepositorySQLite", () => {
         "bybit-futures",
         "BTCUSDT",
       );
+    };
     await Effect.runPromise(close("flow-flat-1", 1000, 990));
     const afterFirst = await Effect.runPromise(
       repository.getFlowTradeState("bybit-futures", "BTCUSDT"),
@@ -1072,10 +1335,86 @@ describe("PaperTradingRepositorySQLite", () => {
     expect(
       (
         await Effect.runPromise(
-          repository.getStartOfDayCapital(closedAt, money("100"), "flow"),
+          repository.getStartOfDayCapital(
+            closedAt,
+            money("100"),
+            flowPoolKey("bybit-futures", "BTCUSDT"),
+          ),
         )
       ).toString(),
     ).toBe("10000");
+    // Per-account scope (#13): a second flow account (ETH, capital
+    // 1,000) must not inherit BTC's 10,000 opening, and its -20 loss
+    // must not enter BTC's realized PnL (or vice versa).
+    expect(
+      (
+        await Effect.runPromise(
+          repository.getStartOfDayCapital(
+            closedAt,
+            money("100"),
+            flowPoolKey("bybit-futures", "ETHUSDT"),
+          ),
+        )
+      ).toString(),
+    ).toBe("100");
+    await Effect.runPromise(
+      repository.recordFlowClose(
+        {
+          id: "flow-eth-1",
+          exchange: "bybit-futures",
+          symbol: "ETHUSDT",
+          timeframe: "5m",
+          side: "LONG",
+          entryPrice: 3_000,
+          exitPrice: 2_940,
+          qty: 0.1,
+          capitalBefore: 1000,
+          capitalAfter: 980,
+          pnl: -20,
+          pnlDecimal: "-20",
+          pnlPct: -2,
+          pnlPctDecimal: "-2",
+          capitalBeforeDecimal: "1000",
+          capitalAfterDecimal: "980",
+          exitReason: "stop",
+          openedAt: new Date(closedAt.getTime() - 600_000),
+          closedAt,
+        },
+        "bybit-futures",
+        "ETHUSDT",
+      ),
+    );
+    expect(
+      (
+        await Effect.runPromise(
+          repository.getTodayRealizedPnl(
+            closedAt,
+            flowPoolKey("bybit-futures", "BTCUSDT"),
+          ),
+        )
+      ).toString(),
+    ).toBe("0");
+    expect(
+      (
+        await Effect.runPromise(
+          repository.getTodayRealizedPnl(
+            closedAt,
+            flowPoolKey("bybit-futures", "ETHUSDT"),
+          ),
+        )
+      ).toString(),
+    ).toBe("-20");
+    expect(
+      (
+        await Effect.runPromise(
+          repository.getStartOfDayCapital(
+            closedAt,
+            money("100"),
+            flowPoolKey("bybit-futures", "ETHUSDT"),
+          ),
+        )
+      ).toString(),
+    ).toBe("1000");
     db.close();
   });
 
@@ -1386,8 +1725,12 @@ describe("PaperTradingRepositorySQLite", () => {
       before: number,
       after: number,
       extra: Partial<import("./types.js").FlowTradeRecord> = {},
-    ) =>
-      repository.recordFlowClose!(
+    ) => {
+      const pnlDec = money(after).minus(money(before));
+      const pnlPctDec = money(before).isZero()
+        ? money(0)
+        : pnlDec.div(money(before)).times(100);
+      return repository.recordFlowClose!(
         {
           id,
           exchange: "bybit-futures",
@@ -1399,8 +1742,12 @@ describe("PaperTradingRepositorySQLite", () => {
           qty: 1,
           capitalBefore: before,
           capitalAfter: after,
-          pnl: after - before,
-          pnlPct: 0,
+          pnl: pnlDec.toNumber(),
+          pnlDecimal: pnlDec.toString(),
+          pnlPct: pnlPctDec.toNumber(),
+          pnlPctDecimal: pnlPctDec.toString(),
+          capitalBeforeDecimal: money(before).toString(),
+          capitalAfterDecimal: money(after).toString(),
           exitReason: "time",
           openedAt: new Date(closedAt.getTime() - 600_000),
           closedAt,
@@ -1409,6 +1756,7 @@ describe("PaperTradingRepositorySQLite", () => {
         "bybit-futures",
         "BTCUSDT",
       );
+    };
     await Effect.runPromise(mkClose("flow-peak-1", 1000, 1250));
     const afterGain = await Effect.runPromise(
       repository.getFlowTradeState("bybit-futures", "BTCUSDT"),
@@ -4461,6 +4809,350 @@ describe("PaperTradingRepositorySQLite", () => {
     expect(after?.capital.toString()).toBe("1000");
     expect(after?.pnlOnOrAfter.toString()).toBe("0");
     expect(after?.openingCapital.toString()).toBe("1000");
+    db.close();
+  });
+
+  // Review 6312368739 #10: a first checkpoint created AFTER trades were
+  // booked without one (upgraded member) must seed from the retained
+  // ledger, not zero — +100 retained, then -10, checkpoints +90 and
+  // snapshot capital is 1090 (not 990).
+  it("seeds a first member checkpoint from retained ledger PnL", async () => {
+    const db = new Database(":memory:");
+    const repository = new PaperTradingRepositorySQLite(db);
+    await Effect.runPromise(repository.ensureTables());
+    const pool =
+      "ladder-wl:ladder:bybit-futures:15m:1000:bybit-futures:BTC/USDT:USDT:15m";
+    const members = [
+      {
+        exchange: "bybit-futures",
+        symbol: "BTC/USDT:USDT",
+        timeframe: "15m",
+        fallbackCapital: money("1000"),
+      },
+    ];
+    const opts = {
+      exchange: "bybit-futures",
+      symbol: "BTC/USDT:USDT",
+      timeframe: "15m",
+      rungs: 2,
+      gridStepPct: 1,
+      gridMaxGrids: 5,
+      gridPauseAfterLossBars: 0,
+      feePct: 0.05,
+      slippageBps: 0,
+      initialCapital: 1000,
+      trendFilterPeriod: 0,
+      leverage: 1,
+    };
+    const mkTrade = (
+      id: string,
+      before: string,
+      after: string,
+      pnl: string,
+      closedAt: Date,
+    ) => ({
+      id,
+      exchange: "bybit-futures",
+      symbol: "BTC/USDT:USDT",
+      timeframe: "15m",
+      side: "long" as const,
+      rungIndex: 1,
+      entryPrice: money("100"),
+      exitPrice: money("100"),
+      capitalBefore: money(before),
+      capitalAfter: money(after),
+      pnl: money(pnl),
+      pnlPct: money("0"),
+      exitReason: "target" as const,
+      openedAt: new Date(closedAt.getTime() - 900_000),
+      closedAt,
+    });
+    const gainAt = new Date("2026-08-21T00:15:00.000Z");
+    await Effect.runPromise(
+      repository.recordLadderClose(
+        {
+          ...freshLadderState(opts),
+          capital: money("1100"),
+          lastTimestamp: gainAt,
+          updatedAt: gainAt,
+        },
+        [mkTrade("retained-gain", "1000", "1100", "100", gainAt)],
+        money("100"),
+        "ladder:retained-gain",
+        undefined,
+        undefined,
+        pool,
+      ),
+    );
+    // Simulate the pre-checkpoint era: the checkpoint row vanishes.
+    db.query("DELETE FROM ladder_member_pnl_checkpoint").run();
+    const lossAt = new Date("2026-08-21T01:15:00.000Z");
+    await Effect.runPromise(
+      repository.recordLadderClose(
+        {
+          ...freshLadderState(opts),
+          capital: money("1090"),
+          lastTimestamp: lossAt,
+          updatedAt: lossAt,
+        },
+        [mkTrade("post-upgrade-loss", "1100", "1090", "-10", lossAt)],
+        money("-10"),
+        "ladder:post-upgrade-loss",
+        undefined,
+        undefined,
+        pool,
+      ),
+    );
+    const checkpoint = db
+      .query(
+        "SELECT pnl_decimal FROM ladder_member_pnl_checkpoint WHERE generation = 0",
+      )
+      .get() as { pnl_decimal: string };
+    expect(checkpoint.pnl_decimal).toBe("90");
+    const snap = await Effect.runPromise(
+      repository.getLadderPoolSnapshot!(pool, members, "2026-08-21"),
+    );
+    expect(snap?.capital.toString()).toBe("1090");
+    expect(snap?.openingCapital.toString()).toBe("1000");
+    db.close();
+  });
+
+  // Review 6312368739 #11: a day anchor must not carry across a capital
+  // reset — yesterday 1000 +100 gain, reseed today at 1000, first close
+  // today (-21) anchors at 1000, so 21 measures 2.1% (not 1.91% of 1100).
+  it("anchors the first post-reset close at the reset balance, not the carried-forward anchor", async () => {
+    const db = new Database(":memory:");
+    const repository = new PaperTradingRepositorySQLite(db);
+    await Effect.runPromise(repository.ensureTables());
+    const pool =
+      "ladder-wl:ladder:bybit-futures:15m:1000:bybit-futures:BTC/USDT:USDT:15m";
+    const opts = {
+      exchange: "bybit-futures",
+      symbol: "BTC/USDT:USDT",
+      timeframe: "15m",
+      rungs: 2,
+      gridStepPct: 1,
+      gridMaxGrids: 5,
+      gridPauseAfterLossBars: 0,
+      feePct: 0.05,
+      slippageBps: 0,
+      initialCapital: 1000,
+      trendFilterPeriod: 0,
+      leverage: 1,
+    };
+    const gainAt = new Date("2026-08-21T00:15:00.000Z");
+    await Effect.runPromise(
+      repository.recordLadderClose(
+        {
+          ...freshLadderState(opts),
+          capital: money("1100"),
+          lastTimestamp: gainAt,
+          updatedAt: gainAt,
+        },
+        [
+          {
+            id: "yesterday-gain",
+            exchange: "bybit-futures",
+            symbol: "BTC/USDT:USDT",
+            timeframe: "15m",
+            side: "long",
+            rungIndex: 1,
+            entryPrice: money("100"),
+            exitPrice: money("110"),
+            capitalBefore: money("1000"),
+            capitalAfter: money("1100"),
+            pnl: money("100"),
+            pnlPct: money("10"),
+            exitReason: "target",
+            openedAt: new Date("2026-08-21T00:00:00.000Z"),
+            closedAt: gainAt,
+          },
+        ],
+        money("100"),
+        "ladder:yesterday-gain",
+        undefined,
+        undefined,
+        pool,
+        new Map([["2026-08-21", money("1000")]]),
+      ),
+    );
+    const reseededAt = new Date("2026-08-22T00:00:00.000Z");
+    await Effect.runPromise(
+      repository.saveLadderState({
+        ...freshLadderState(opts),
+        capital: money("1000"),
+        peakCapital: money("1000"),
+        stateGeneration: 1,
+        generationStartedAt: reseededAt.toISOString(),
+        updatedAt: reseededAt,
+      }),
+    );
+    const lossAt = new Date("2026-08-22T00:15:00.000Z");
+    await Effect.runPromise(
+      repository.recordLadderClose(
+        {
+          ...freshLadderState(opts),
+          capital: money("979"),
+          peakCapital: money("1000"),
+          stateGeneration: 1,
+          generationStartedAt: reseededAt.toISOString(),
+          lastTimestamp: lossAt,
+          updatedAt: lossAt,
+        },
+        [
+          {
+            id: "post-reset-loss",
+            exchange: "bybit-futures",
+            symbol: "BTC/USDT:USDT",
+            timeframe: "15m",
+            side: "long",
+            rungIndex: 1,
+            entryPrice: money("100"),
+            exitPrice: money("79"),
+            capitalBefore: money("1000"),
+            capitalAfter: money("979"),
+            pnl: money("-21"),
+            pnlPct: money("-2.1"),
+            exitReason: "stop",
+            openedAt: new Date("2026-08-22T00:00:00.000Z"),
+            closedAt: lossAt,
+          },
+        ],
+        money("-21"),
+        "ladder:post-reset-loss",
+        undefined,
+        undefined,
+        pool,
+      ),
+    );
+    const anchored = await Effect.runPromise(
+      repository.getAnchoredStartOfDayCapital!(lossAt, pool),
+    );
+    expect(anchored?.toString()).toBe("1000");
+    const pending = await Effect.runPromise(
+      repository.listPendingBreakerNotifications(pool),
+    );
+    const postReset = pending.find((n) => n.id === "ladder:post-reset-loss");
+    expect(postReset?.startOfDayCapital.toString()).toBe("1000");
+    db.close();
+  });
+
+  // Review 6312368739 #12: state-derived cash (no allocation, no
+  // portfolio row) must agree with the explicit-allocation path when a
+  // current-generation close's closed_at PREDATES generationStartedAt
+  // (replayed candle): generation-tagged trades are the boundary both
+  // sides share, so 1000 reseed + (-10) replay reports 990, not 980.
+  it("counts a replayed pre-reseed-timestamp close once in state-derived cash", async () => {
+    const db = new Database(":memory:");
+    const repository = new PaperTradingRepositorySQLite(db);
+    await Effect.runPromise(repository.ensureTables());
+    const pool =
+      "ladder-wl:ladder:bybit-futures:15m:1000:bybit-futures:BTC/USDT:USDT:15m";
+    const members = [
+      {
+        exchange: "bybit-futures",
+        symbol: "BTC/USDT:USDT",
+        timeframe: "15m",
+      },
+    ];
+    const opts = {
+      exchange: "bybit-futures",
+      symbol: "BTC/USDT:USDT",
+      timeframe: "15m",
+      rungs: 2,
+      gridStepPct: 1,
+      gridMaxGrids: 5,
+      gridPauseAfterLossBars: 0,
+      feePct: 0.05,
+      slippageBps: 0,
+      initialCapital: 1000,
+      trendFilterPeriod: 0,
+      leverage: 1,
+    };
+    const reseededAt = new Date("2026-08-22T00:00:00.000Z");
+    const gen1State = (capital: string, at: Date) => ({
+      ...freshLadderState(opts),
+      capital: money(capital),
+      peakCapital: money("1000"),
+      stateGeneration: 1,
+      generationStartedAt: reseededAt.toISOString(),
+      lastTimestamp: at,
+      updatedAt: at,
+    });
+    await Effect.runPromise(
+      repository.saveLadderState(gen1State("1000", reseededAt)),
+    );
+    const replayedAt = new Date("2026-08-21T23:45:00.000Z");
+    await Effect.runPromise(
+      repository.recordLadderClose(
+        gen1State("990", reseededAt),
+        [
+          {
+            id: "replayed-close",
+            exchange: "bybit-futures",
+            symbol: "BTC/USDT:USDT",
+            timeframe: "15m",
+            side: "long",
+            rungIndex: 1,
+            entryPrice: money("100"),
+            exitPrice: money("90"),
+            capitalBefore: money("1000"),
+            capitalAfter: money("990"),
+            pnl: money("-10"),
+            pnlPct: money("-1"),
+            exitReason: "stop",
+            openedAt: new Date("2026-08-21T23:00:00.000Z"),
+            closedAt: replayedAt,
+          },
+        ],
+        money("-10"),
+        "ladder:replayed-close",
+        undefined,
+        undefined,
+        pool,
+      ),
+    );
+    const snap21 = await Effect.runPromise(
+      repository.getLadderPoolSnapshot!(pool, members, "2026-08-21"),
+    );
+    expect(snap21?.capital.toString()).toBe("990");
+    expect(snap21?.openingCapital.toString()).toBe("1000");
+    // Control: a normal post-reseed close behaves identically.
+    const controlAt = new Date("2026-08-22T01:00:00.000Z");
+    await Effect.runPromise(
+      repository.recordLadderClose(
+        gen1State("985", controlAt),
+        [
+          {
+            id: "control-close",
+            exchange: "bybit-futures",
+            symbol: "BTC/USDT:USDT",
+            timeframe: "15m",
+            side: "long",
+            rungIndex: 1,
+            entryPrice: money("100"),
+            exitPrice: money("95"),
+            capitalBefore: money("990"),
+            capitalAfter: money("985"),
+            pnl: money("-5"),
+            pnlPct: money("-0.5"),
+            exitReason: "stop",
+            openedAt: new Date("2026-08-22T00:30:00.000Z"),
+            closedAt: controlAt,
+          },
+        ],
+        money("-5"),
+        "ladder:control-close",
+        undefined,
+        undefined,
+        pool,
+      ),
+    );
+    const snap22 = await Effect.runPromise(
+      repository.getLadderPoolSnapshot!(pool, members, "2026-08-22"),
+    );
+    expect(snap22?.capital.toString()).toBe("985");
+    expect(snap22?.openingCapital.toString()).toBe("990");
     db.close();
   });
 

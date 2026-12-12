@@ -26,6 +26,25 @@ function normalizeCapitalPool(pool?: string): string | undefined {
   return pool === "futures" ? "paper" : pool;
 }
 
+/** Per-account Flow pool key (review 6312368739 #13): a flow run's cash
+ *  lives in `flow_trade_state` keyed by (exchange, symbol), so its day
+ *  anchor, realized PnL and trade count must scope to that SAME account
+ *  — two flow runs sharing one database must never share an opening
+ *  balance or ledger total. Bare "flow" stays the legacy aggregate. */
+export function flowPoolKey(exchange: string, symbol: string): string {
+  return `flow:${exchange}:${symbol}`;
+}
+
+function flowPoolAccount(
+  pool: string,
+): { readonly exchange: string; readonly symbol: string } | undefined {
+  if (!pool.startsWith("flow:")) return undefined;
+  const rest = pool.slice("flow:".length);
+  const sep = rest.indexOf(":");
+  if (sep <= 0 || sep === rest.length - 1) return undefined;
+  return { exchange: rest.slice(0, sep), symbol: rest.slice(sep + 1) };
+}
+
 /** Ledger table each named pool books its closes into (literal whitelist). */
 function capitalPoolTradeTable(pool: string): string {
   switch (pool) {
@@ -38,6 +57,7 @@ function capitalPoolTradeTable(pool: string): string {
     case "ladder":
       return "ladder_paper_trades";
     default:
+      if (pool.startsWith("flow:")) return "flow_trades";
       // Per-watchlist ladder pools (review 6309770193 #1): "ladder-wl:<id>"
       // and single-partition "ladder:<exchange>:<symbol>:<timeframe>" both
       // book into the ladder ledger; membership filtering happens in the
@@ -194,6 +214,12 @@ interface LadderStateJson {
   /** Reseed generation (review 6312080197 #8); absent on legacy rows. */
   readonly stateGeneration?: number;
   readonly generationStartedAt?: string;
+  /** Exit-only restriction for a recovered candle (review 6312368739
+   *  #7): epoch-ms of the candle whose confirmed closes were replayed
+   *  while its cursor stayed pre-candle. Persisted so the restriction
+   *  survives an OHLCV failure in the same iteration (the recovery row
+   *  is already consumed); cleared once that candle commits. */
+  readonly exitOnlyUntil?: number;
 }
 
 /** Decoded generation fields of a persisted ladder state row. */
@@ -295,6 +321,7 @@ function parseJsonColumn<T>(raw: string, column: string): T {
 function ladderTradeRow(
   trade: LadderPaperTrade,
   bookingPool: string = "ladder",
+  generation: number = 0,
 ): readonly SqlValue[] {
   return [
     trade.id,
@@ -336,6 +363,7 @@ function ladderTradeRow(
     optionalMoneyReal(trade.exitFee),
     nullableString(trade.exitFee?.toString()),
     bookingPool,
+    generation,
   ];
 }
 
@@ -1243,7 +1271,8 @@ CREATE TABLE IF NOT EXISTS ladder_paper_trades (
   entry_fee_decimal TEXT,
   exit_fee REAL,
   exit_fee_decimal TEXT,
-  booking_pool TEXT NOT NULL DEFAULT ''
+  booking_pool TEXT NOT NULL DEFAULT '',
+  generation INTEGER NOT NULL DEFAULT 0
 );
 
 CREATE INDEX IF NOT EXISTS idx_ladder_paper_trades_symbol
@@ -1571,6 +1600,7 @@ export class PaperTradingRepositorySQLite implements PaperTradingRepositoryServi
           "ladder_paper_trades exit_fee REAL",
           "ladder_paper_trades exit_fee_decimal TEXT",
           "ladder_paper_trades booking_pool TEXT",
+          "ladder_paper_trades generation INTEGER",
           "breaker_notifications_pending pool TEXT",
         ]) {
           const [table, column, type] = tableColumn.split(" ");
@@ -2347,6 +2377,27 @@ export class PaperTradingRepositorySQLite implements PaperTradingRepositoryServi
         const dateKey = date.toISOString().slice(0, 10);
         const dayStart = `${dateKey}T00:00:00.000Z`;
         const nextDayStart = `${new Date(Date.parse(dayStart) + 86_400_000).toISOString().slice(0, 10)}T00:00:00.000Z`;
+        // Per-account flow pools (review 6312368739 #13): count only this
+        // (exchange, symbol) account's flow trades.
+        const flowAccount =
+          scoped === undefined ? undefined : flowPoolAccount(scoped);
+        if (flowAccount !== undefined) {
+          const row = this.db
+            .query(
+              `SELECT COUNT(*) AS count
+               FROM flow_trades
+               WHERE closed_at >= ? AND closed_at < ? AND exchange = ? AND symbol = ?`,
+            )
+            .get(
+              dayStart,
+              nextDayStart,
+              flowAccount.exchange,
+              flowAccount.symbol,
+            ) as {
+            count: number;
+          } | null;
+          return row?.count ?? 0;
+        }
         // Per-watchlist ladder pools (review 6309770193 #1): count only
         // this watchlist's member partitions, never a sibling watchlist's.
         const ladderMembers =
@@ -2451,6 +2502,27 @@ export class PaperTradingRepositorySQLite implements PaperTradingRepositoryServi
         };
         if (scoped !== undefined) {
           if (scoped === "grid") return readGridPnl();
+          // Per-account flow scope (#13): only this exchange+symbol
+          // account's realized PnL, matching its own day anchor.
+          const flowAccount = flowPoolAccount(scoped);
+          if (flowAccount !== undefined) {
+            const rows = this.db
+              .query(
+                `SELECT COALESCE(pnl_decimal, CAST(pnl AS TEXT)) AS pnl_value
+                 FROM flow_trades
+                 WHERE closed_at >= ? AND closed_at < ? AND exchange = ? AND symbol = ?`,
+              )
+              .all(
+                dayStart,
+                nextDayStart,
+                flowAccount.exchange,
+                flowAccount.symbol,
+              ) as Array<{ pnl_value: string }>;
+            return rows.reduce(
+              (total, row) => total.plus(new Decimal(row.pnl_value)),
+              money(0),
+            );
+          }
           return readPnlRows(
             capitalPoolTradeTable(scoped),
             ladderPoolMembers(scoped),
@@ -2746,6 +2818,7 @@ export class PaperTradingRepositorySQLite implements PaperTradingRepositoryServi
           updatedAt: new Date(parsed.updatedAt),
           stateGeneration: parsed.stateGeneration,
           generationStartedAt: parsed.generationStartedAt,
+          exitOnlyUntil: parsed.exitOnlyUntil,
         };
       },
       catch: (err) =>
@@ -3035,10 +3108,16 @@ export class PaperTradingRepositorySQLite implements PaperTradingRepositoryServi
   private insertLadderTradeRow(
     trade: LadderPaperTrade,
     bookingPool: string = "ladder",
+    generation: number = 0,
   ): boolean {
+    // ON CONFLICT(id) only (review 6312368739 A2): INSERT OR IGNORE also
+    // swallowed non-duplicate constraint failures (e.g. NaN bound to a
+    // NOT NULL REAL returns zero changes silently), letting the atomic
+    // close commit state + notifications WITHOUT its trade row. Duplicate
+    // ids stay idempotent; every other failure aborts the transaction.
     const result = this.db
       .query(
-        `INSERT OR IGNORE INTO ladder_paper_trades
+        `INSERT INTO ladder_paper_trades
          (id, exchange, symbol, timeframe, side, rung_index,
           entry_price, exit_price, capital_before, capital_after, pnl, pnl_pct,
           entry_price_decimal, exit_price_decimal, capital_before_decimal,
@@ -3050,11 +3129,33 @@ export class PaperTradingRepositorySQLite implements PaperTradingRepositoryServi
           entry_filled_qty, entry_filled_qty_decimal,
           exit_filled_qty, exit_filled_qty_decimal,
           entry_fee, entry_fee_decimal, exit_fee, exit_fee_decimal,
-          booking_pool)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+          booking_pool, generation)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+         ON CONFLICT(id) DO NOTHING`,
       )
-      .run(...ladderTradeRow(trade, bookingPool));
+      .run(...ladderTradeRow(trade, bookingPool, generation));
     return result.changes > 0;
+  }
+
+  /** Generation-tagged ledger scope (review 6312368739 #12): trades carry
+   *  the reseed generation they were BOOKED under, so a replayed close
+   *  whose closed_at predates generationStartedAt still counts in its
+   *  own generation (and never in the pre-reseed one). Pre-tagging rows
+   *  (generation NULL) fall back to the closed_at bound. */
+  private ladderGenerationClause(
+    generation: number,
+    startedAt: string | undefined,
+  ) {
+    if (generation === 0) {
+      return { clause: "(generation IS NULL OR generation = 0)", params: [] };
+    }
+    if (startedAt !== undefined) {
+      return {
+        clause: "(generation = ? OR (generation IS NULL AND closed_at >= ?))",
+        params: [generation, startedAt],
+      };
+    }
+    return { clause: "generation = ?", params: [generation] };
   }
 
   /** Current reseed generation for one member triple (review
@@ -3104,9 +3205,17 @@ export class PaperTradingRepositorySQLite implements PaperTradingRepositoryServi
       .get(pool, trade.exchange, trade.symbol, trade.timeframe, generation) as {
       pnl_decimal: string;
     } | null;
-    const total = (
-      existing === null ? money(0) : new Decimal(existing.pnl_decimal)
-    ).plus(trade.pnl);
+    // First checkpoint for this pool+member+generation (review
+    // 6312368739 #10): seed from the matching ledger rows ALREADY in
+    // this transaction — the caller inserts the trade row before
+    // bumping, so the sum includes it exactly once and preserves any
+    // retained gain booked before checkpoints existed (an upgraded
+    // member with +100 retained must checkpoint +90 after a -10 close,
+    // not -10). Existing checkpoints keep the incremental update.
+    const total =
+      existing === null
+        ? this.ladderMemberLedgerPnl(pool, trade, generation)
+        : new Decimal(existing.pnl_decimal).plus(trade.pnl);
     this.db
       .query(
         `INSERT INTO ladder_member_pnl_checkpoint
@@ -3123,6 +3232,45 @@ export class PaperTradingRepositorySQLite implements PaperTradingRepositoryServi
         generation,
         total.toString(),
       );
+  }
+
+  /** Exact ledger PnL for one member under one pool + generation,
+   *  inside the caller's transaction (review 6312368739 #10 seed):
+   *  pool membership via ladderMemberFilter, generation via the
+   *  generation-tagged clause (#12). */
+  private ladderMemberLedgerPnl(
+    pool: string,
+    trade: LadderPaperTrade,
+    generation: number,
+  ): Decimal {
+    const member: LadderPoolSnapshotMember = {
+      exchange: trade.exchange,
+      symbol: trade.symbol,
+      timeframe: trade.timeframe,
+    };
+    const { startedAt } =
+      generation === 0
+        ? { startedAt: undefined }
+        : this.ladderMemberGeneration(member);
+    const genClause = this.ladderGenerationClause(generation, startedAt);
+    const filter = ladderMemberFilter(pool, [member]);
+    const rows = this.db
+      .query(
+        `SELECT COALESCE(pnl_decimal, CAST(pnl AS TEXT)) AS pnl_value
+         FROM ladder_paper_trades
+         WHERE exchange = ? AND symbol = ? AND timeframe = ? AND ${filter.clause} AND ${genClause.clause}`,
+      )
+      .all(
+        trade.exchange,
+        trade.symbol,
+        trade.timeframe,
+        ...filter.params,
+        ...genClause.params,
+      ) as Array<{ pnl_value: string }>;
+    return rows.reduce(
+      (total, row) => total.plus(new Decimal(row.pnl_value)),
+      money(0),
+    );
   }
 
   /**
@@ -3219,6 +3367,26 @@ export class PaperTradingRepositorySQLite implements PaperTradingRepositoryServi
    * batch) are included — a provider snapshot captured before them is
    * never consulted here.
    */
+  /** True when any pool member was reseeded (generation bump) strictly
+   *  after `fromDateKey` and on/before `toDateKey` (review 6312368739
+   *  #11): an anchor carried across a capital reset measures the first
+   *  post-reset close against the PRE-reset balance. */
+  private ladderPoolResetBetween(
+    pool: string,
+    fromDateKey: string,
+    toDateKey: string,
+  ): boolean {
+    const members = ladderPoolMembers(pool);
+    if (members === undefined) return false;
+    for (const member of members) {
+      const { generation, startedAt } = this.ladderMemberGeneration(member);
+      if (generation <= 0 || startedAt === undefined) continue;
+      const resetDay = startedAt.slice(0, 10);
+      if (resetDay > fromDateKey && resetDay <= toDateKey) return true;
+    }
+    return false;
+  }
+
   private deriveLadderAnchor(
     pool: string,
     dateKey: string,
@@ -3227,6 +3395,14 @@ export class PaperTradingRepositorySQLite implements PaperTradingRepositoryServi
     if (stored !== null) return stored;
     const prev = this.latestLadderAnchorBefore(pool, dateKey);
     if (prev === null) return undefined;
+    // No carry-forward across a capital reset (#11): the historical
+    // derivation would anchor the first post-reset close at the
+    // pre-reset balance (1100 instead of 1000). Returning undefined
+    // lets the caller fall through to the snapshot/firstCapitalBefore
+    // values, which incorporate the reset.
+    if (this.ladderPoolResetBetween(pool, prev.dateKey, dateKey)) {
+      return undefined;
+    }
     return prev.value.plus(
       this.ladderPoolPnlBetween(pool, prev.dateKey, dateKey),
     );
@@ -3278,18 +3454,27 @@ export class PaperTradingRepositorySQLite implements PaperTradingRepositoryServi
    *  TEXT decimal column. */
   private ladderMemberPnlAllPools(member: LadderPoolSnapshotMember): Decimal {
     const { generation, startedAt } = this.ladderMemberGeneration(member);
-    const bounded = generation > 0 && startedAt !== undefined;
+    // Generation-tagged bound (review 6312368739 #12): a current-
+    // generation close whose closed_at predates generationStartedAt
+    // (replayed candle in a fresh generation) MUST count here, or the
+    // state-derived base (state capital minus this PnL) keeps it and
+    // the checkpoint then adds it a second time. The generation column
+    // — not closed_at — is the boundary both sides share.
+    const bounded = generation > 0;
+    const genClause = bounded
+      ? this.ladderGenerationClause(generation, startedAt)
+      : undefined;
     const rows = this.db
       .query(
         `SELECT COALESCE(pnl_decimal, CAST(pnl AS TEXT)) AS pnl_value
          FROM ladder_paper_trades
-         WHERE exchange = ? AND symbol = ? AND timeframe = ?${bounded ? " AND closed_at >= ?" : ""}`,
+         WHERE exchange = ? AND symbol = ? AND timeframe = ?${genClause === undefined ? "" : ` AND ${genClause.clause}`}`,
       )
       .all(
         member.exchange,
         member.symbol,
         member.timeframe,
-        ...(bounded ? [startedAt] : []),
+        ...(genClause === undefined ? [] : genClause.params),
       ) as Array<{ pnl_value: string }>;
     return rows.reduce(
       (total, row) => total.plus(new Decimal(row.pnl_value)),
@@ -3350,21 +3535,28 @@ export class PaperTradingRepositorySQLite implements PaperTradingRepositoryServi
       ) as { pnl_decimal: string } | null;
     if (checkpoint !== null) return new Decimal(checkpoint.pnl_decimal);
     const filter = ladderMemberFilter(pool, [member]);
-    const bounded = generation > 0 && startedAt !== undefined;
+    // Generation-tagged bound (review 6312368739 #12): the fallback must
+    // use the SAME boundary as ladderMemberPnlAllPools and the
+    // checkpoint, or a replayed pre-reseed closed_at close is counted
+    // by the checkpoint but not here (or vice versa).
+    const genClause =
+      generation > 0
+        ? this.ladderGenerationClause(generation, startedAt)
+        : undefined;
     // Triple restriction first: the filter's booking_pool branch alone
     // would count every pool trade for every member.
     const rows = this.db
       .query(
         `SELECT COALESCE(pnl_decimal, CAST(pnl AS TEXT)) AS pnl_value
          FROM ladder_paper_trades
-         WHERE exchange = ? AND symbol = ? AND timeframe = ? AND ${filter.clause}${bounded ? " AND closed_at >= ?" : ""}`,
+         WHERE exchange = ? AND symbol = ? AND timeframe = ? AND ${filter.clause}${genClause === undefined ? "" : ` AND ${genClause.clause}`}`,
       )
       .all(
         member.exchange,
         member.symbol,
         member.timeframe,
         ...filter.params,
-        ...(bounded ? [startedAt] : []),
+        ...(genClause === undefined ? [] : genClause.params),
       ) as Array<{
       pnl_value: string;
     }>;
@@ -3616,7 +3808,11 @@ export class PaperTradingRepositorySQLite implements PaperTradingRepositoryServi
   ): Decimal | undefined {
     const stored = this.startOfDayCapitalValue(group.dateKey, pool);
     if (stored !== null) return stored;
-    if (prevAnchor !== undefined && prevDateKey !== undefined) {
+    if (
+      prevAnchor !== undefined &&
+      prevDateKey !== undefined &&
+      !this.ladderPoolResetBetween(pool, prevDateKey, group.dateKey)
+    ) {
       return prevAnchor.plus(
         this.ladderPoolPnlBetween(pool, prevDateKey, group.dateKey),
       );
@@ -3707,12 +3903,14 @@ export class PaperTradingRepositorySQLite implements PaperTradingRepositoryServi
           // per-day by re-review finding 4).
           this.anchorLadderTradeDays(trades);
           for (const trade of trades) {
-            if (!this.insertLadderTradeRow(trade)) continue;
+            // Generation is the member's current (#12 tagged trades).
+            const generation = this.ladderMemberGeneration(trade).generation;
+            if (!this.insertLadderTradeRow(trade, "ladder", generation))
+              continue;
             // Legacy booking path (pool "ladder"): keep checkpoints in
             // step for every pool that tracks this member (review
             // 6312080197 #13) — the pool filter counts these rows for
-            // watchlist pools too. Generation is the member's current.
-            const generation = this.ladderMemberGeneration(trade).generation;
+            // watchlist pools too.
             const pools = (
               this.db
                 .query(
@@ -3914,7 +4112,7 @@ export class PaperTradingRepositorySQLite implements PaperTradingRepositoryServi
             for (const trade of trades) {
               // Checkpoint inside the SAME transaction (review
               // 6312080197 #13): only rows actually inserted count.
-              if (this.insertLadderTradeRow(trade, pool)) {
+              if (this.insertLadderTradeRow(trade, pool, generation)) {
                 this.bumpLadderMemberCheckpoint(pool, trade, generation);
               }
             }
@@ -4201,22 +4399,27 @@ export class PaperTradingRepositorySQLite implements PaperTradingRepositoryServi
     });
   }
 
-  recordGridTrade(
-    trade: GridPaperTrade,
-  ): Effect.Effect<void, PaperTradingRepositoryError, never> {
-    // Fail closed: a LIVE fill must carry its provenance, or it cannot enter
-    // the readiness cohort (the provenance gate would reject it downstream
-    // anyway). Rejecting here keeps unprovenanced live fills out of the DB
-    // entirely. Simulated (paper) fills record without provenance.
+  /** Shared live-grid provenance gate (review 6312368739 A1): a LIVE
+   *  fill must carry its strategy fingerprint or it cannot enter the
+   *  readiness cohort. Both grid writers apply it — the atomic exit
+   *  path must not accept untagged live evidence the plain writer
+   *  rejects. Simulated (paper) fills record without provenance. */
+  private gridProvenanceViolation(trade: GridPaperTrade): string | undefined {
     const isLive =
       trade.fillSource === "live" ||
       trade.executionEnvironment?.endsWith("-live") === true;
     if (isLive && !trade.strategyConfigFingerprint) {
-      return Effect.fail(
-        new PaperTradingRepositoryError(
-          `Refusing to record live grid trade ${trade.id}: missing strategy_config_fingerprint (provenance)`,
-        ),
-      );
+      return `Refusing to record live grid trade ${trade.id}: missing strategy_config_fingerprint (provenance)`;
+    }
+    return undefined;
+  }
+
+  recordGridTrade(
+    trade: GridPaperTrade,
+  ): Effect.Effect<void, PaperTradingRepositoryError, never> {
+    const violation = this.gridProvenanceViolation(trade);
+    if (violation !== undefined) {
+      return Effect.fail(new PaperTradingRepositoryError(violation));
     }
     return Effect.try({
       try: () => {
@@ -4444,6 +4647,11 @@ export class PaperTradingRepositorySQLite implements PaperTradingRepositoryServi
             recoveryId !== undefined &&
             this.tradeExistsInTx("grid_paper_trades", trade.id);
           if (!alreadyBooked) {
+            // Same provenance gate as recordGridTrade (A1), before the
+            // insert; the already-booked path above skips revalidation
+            // so recovery cleanup never rewrites an existing trade.
+            const violation = this.gridProvenanceViolation(trade);
+            if (violation !== undefined) throw new Error(violation);
             this.insertGridTradeRow(trade);
             this.upsertGridStateRow(state);
           }
@@ -4927,7 +5135,7 @@ export class PaperTradingRepositorySQLite implements PaperTradingRepositoryServi
           this.ensureStartOfDayCapital(
             trade.closedAt.toISOString().slice(0, 10),
             new Decimal(capitalBeforeDec),
-            "flow",
+            flowPoolKey(exchange, symbol),
           );
           this.deleteRecoveryRowInTx(recoveryId);
         })();
@@ -5084,7 +5292,7 @@ export class PaperTradingRepositorySQLite implements PaperTradingRepositoryServi
           this.ensureStartOfDayCapital(
             trade.closedAt.toISOString().slice(0, 10),
             new Decimal(capitalBeforeDec),
-            "flow",
+            flowPoolKey(trade.exchange, trade.symbol),
           );
           this.deleteRecoveryRowInTx(recoveryId);
         })();

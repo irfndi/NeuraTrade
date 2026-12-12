@@ -33,7 +33,7 @@ import {
   CircuitBreakerError,
   type CircuitBreakerService,
 } from "../risk/circuit-breaker.js";
-import { money, toNumber } from "../utils/money.js";
+import { Decimal, money, toNumber } from "../utils/money.js";
 import { ExchangeError } from "../exchange/adapter.js";
 import {
   DEFAULT_STRATEGY_MANIFEST,
@@ -495,7 +495,9 @@ function makeCircuitBreaker(records: number[] = []): CircuitBreakerService {
     currentDailyLossPct: () => Effect.succeed(0),
     recordTradeResult: (realizedPnl) =>
       Effect.sync(() => {
-        records.push(realizedPnl);
+        records.push(
+          realizedPnl instanceof Decimal ? toNumber(realizedPnl) : realizedPnl,
+        );
       }),
     reset: () => Effect.void,
   };
@@ -1947,7 +1949,10 @@ describe("grid paper engine", () => {
         failBreaker
           ? Effect.fail(new CircuitBreakerError("disk full (test injection)"))
           : Effect.sync(() => {
-              records.push({ pnl, id });
+              records.push({
+                pnl: pnl instanceof Decimal ? toNumber(pnl) : pnl,
+                id,
+              });
             }),
       reset: () => Effect.void,
     };
@@ -2188,7 +2193,13 @@ describe("grid paper engine", () => {
       currentDailyLossPct: () => Effect.succeed(0),
       recordTradeResult: (pnl, baseline, id, date) =>
         Effect.sync(() => {
-          delivered.push({ pnl, baseline, id, date });
+          delivered.push({
+            pnl: pnl instanceof Decimal ? toNumber(pnl) : pnl,
+            baseline:
+              baseline instanceof Decimal ? toNumber(baseline) : baseline,
+            id,
+            date,
+          });
         }),
       reset: () => Effect.void,
     };

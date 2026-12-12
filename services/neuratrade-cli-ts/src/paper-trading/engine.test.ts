@@ -387,7 +387,7 @@ class InMemoryKillSwitch implements KillSwitchService {
 class InMemoryCircuitBreaker implements CircuitBreakerService {
   constructor(private openState = false) {}
 
-  recordTradeResult(_realizedPnl: number) {
+  recordTradeResult(_realizedPnl: Decimal | number) {
     return Effect.void;
   }
 

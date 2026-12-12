@@ -1934,8 +1934,8 @@ function drainPendingBreakerNotifications(
       if (notification.anchorPending === true) continue;
       const applied = yield* circuitBreaker
         .recordTradeResult(
-          toNumber(notification.realizedPnl),
-          toNumber(notification.startOfDayCapital),
+          notification.realizedPnl,
+          notification.startOfDayCapital,
           notification.id,
           notification.date,
           notification.pool,
@@ -1997,8 +1997,8 @@ function deliverGridNotificationIfQueueEmpty(
     }
     const delivered = yield* circuitBreaker
       .recordTradeResult(
-        toNumber(notification.realizedPnl),
-        toNumber(notification.startOfDayCapital),
+        notification.realizedPnl,
+        notification.startOfDayCapital,
         notification.id,
         notification.date,
         notification.pool,

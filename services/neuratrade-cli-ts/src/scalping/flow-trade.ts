@@ -39,6 +39,7 @@ import type {
   PaperTradingRepositoryError,
   PaperTradingRepositoryService,
 } from "../paper-trading/repository.js";
+import { flowPoolKey } from "../paper-trading/repository.js";
 import type {
   ContractSizeSpec,
   FlowTradeRecord,
@@ -395,13 +396,17 @@ function openFlowTrade(
     const accountCapital = toNumber(accountCapitalDec);
     // ONE captured UTC date for baseline, PnL and count (findings 8/11):
     // an iteration crossing midnight must not mix yesterday's baseline
-    // with today's PnL. All three reads are pool-scoped to "flow" so the
-    // baseline and the ledger total measure the same account.
+    // with today's PnL. All three reads are scoped to THIS account's
+    // pool (review 6312368739 #13): flow state is keyed by
+    // (exchange, symbol), so the anchor and ledger must be too — a
+    // second flow run's break-even close must never set this run's
+    // opening balance.
     const iterationDate = new Date(now);
+    const flowDailyPool = flowPoolKey(opts.exchange, opts.symbol);
     const startOfDayCapital = yield* repo.getStartOfDayCapital(
       iterationDate,
       accountCapitalDec,
-      "flow",
+      flowDailyPool,
     );
     // Fail closed (PR #490 finding 6): a failed history read must NOT
     // degrade to "0 losses / 0 trades" — that approved entries the guard
@@ -410,11 +415,11 @@ function openFlowTrade(
     // is placed; zero is reported only by a successful empty read.
     const dailyRealizedPnl = yield* repo.getTodayRealizedPnl(
       iterationDate,
-      "flow",
+      flowDailyPool,
     );
     const tradesTodayCount = yield* repo.countTradesForDate(
       iterationDate,
-      "flow",
+      flowDailyPool,
     );
 
     // True persisted high-water mark (finding 6): 1000→1250→1100 must read

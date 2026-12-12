@@ -3,6 +3,8 @@ import { Effect } from "effect";
 import { Database } from "bun:sqlite";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { money } from "../utils/money.js";
 import {
   CircuitBreakerError,
   makeCircuitBreakerService,
@@ -389,11 +391,9 @@ describe("CircuitBreakerService", () => {
     // for "today"; a midnight crossing before isOpen would correctly
     // report the new day closed and flake the carry-over assertions.
     setSystemTime(new Date("2026-08-20T12:00:00.000Z"));
+    const dir = mkdtempSync(join(tmpdir(), "cb-migration-race-"));
     try {
-      const path = join(
-        tmpdir(),
-        `cb-migration-race-${process.pid}-${Date.now()}.db`,
-      );
+      const path = join(dir, "test.db");
       const conn1 = new Database(path);
       conn1.exec(`
       CREATE TABLE risk_circuit_breaker (
@@ -430,6 +430,7 @@ describe("CircuitBreakerService", () => {
       conn1.close();
     } finally {
       setSystemTime();
+      rmSync(dir, { recursive: true, force: true });
     }
   });
 
@@ -488,11 +489,9 @@ describe("CircuitBreakerService", () => {
   // the reset is the row audited — not a stale earlier read.
   it("resets atomically against the authorized row, retaining PnL", async () => {
     setSystemTime(new Date("2026-08-20T12:00:00.000Z"));
+    const dir = mkdtempSync(join(tmpdir(), "cb-atomic-reset-"));
     try {
-      const path = join(
-        tmpdir(),
-        `cb-atomic-reset-${process.pid}-${Date.now()}.db`,
-      );
+      const path = join(dir, "test.db");
       const conn1 = new Database(path);
       const cb1 = makeCircuitBreakerService(conn1, 2);
       await Effect.runPromise(
@@ -531,6 +530,7 @@ describe("CircuitBreakerService", () => {
       conn1.close();
     } finally {
       setSystemTime();
+      rmSync(dir, { recursive: true, force: true });
     }
   });
 
@@ -755,6 +755,121 @@ describe("CircuitBreakerService", () => {
       db.close();
     } finally {
       setSystemTime();
+    }
+  });
+
+  // Review 6312368739 #15: split losses accumulate in MONEY units and
+  // cross-multiply against baseline*limit — -1/-4/-1 on a 300 baseline
+  // at 2% trip (per-close percentages summed to -1.999...9% and missed).
+  it("trips on split losses whose money total reaches the limit", async () => {
+    const db = freshDb();
+    const cb = makeCircuitBreakerService(db, 2);
+    await Effect.runPromise(cb.recordTradeResult(-1, 300));
+    await Effect.runPromise(cb.recordTradeResult(-4, 300));
+    expect(await Effect.runPromise(cb.isOpen())).toBe(false);
+    await Effect.runPromise(cb.recordTradeResult(-1, 300));
+    expect(await Effect.runPromise(cb.isOpen())).toBe(true);
+    expect(await Effect.runPromise(cb.currentDailyLossPct())).toBe(2);
+    db.close();
+  });
+
+  // Review 6312368739 A4: exact Decimal inputs survive delivery —
+  // -20.00000000012 on 1000.000000006 is exactly 2% and must trip (the
+  // old toNumber drain rounded both sides below the threshold).
+  it("trips on an exact-boundary Decimal loss passed through the drain API", async () => {
+    const db = freshDb();
+    const cb = makeCircuitBreakerService(db, 2);
+    await Effect.runPromise(
+      cb.recordTradeResult(
+        money("-20.00000000012"),
+        money("1000.000000006"),
+        "exact-boundary-loss",
+      ),
+    );
+    expect(await Effect.runPromise(cb.isOpen())).toBe(true);
+    db.close();
+  });
+
+  // Review 6312368739 #14: a vanished previously-observed open row must
+  // NOT be recreated closed by the next break-even close — the apply
+  // fails closed and the notification claim rolls back with it.
+  it("refuses to recreate a vanished open row from a break-even close", async () => {
+    setSystemTime(new Date("2026-08-20T12:00:00.000Z"));
+    try {
+      const db = freshDb();
+      const cb = makeCircuitBreakerService(db, 2);
+      const pool = "ladder-wl:ladder:anything";
+      await Effect.runPromise(
+        cb.recordTradeResult(-50, 1000, "trip-loss", undefined, pool),
+      );
+      expect(await Effect.runPromise(cb.isOpen(pool))).toBe(true);
+      db.query("DELETE FROM risk_circuit_breaker WHERE pool = ?").run(pool);
+      const applied = await Effect.runPromise(
+        cb
+          .recordTradeResult(0, 1000, "breakeven-exit", undefined, pool)
+          .pipe(Effect.result),
+      );
+      expect(applied._tag).toBe("Failure");
+      // Claim rolled back: the notification id was not consumed.
+      const claim = db
+        .query(
+          "SELECT COUNT(*) AS n FROM risk_circuit_breaker_applied WHERE trade_id = 'breakeven-exit'",
+        )
+        .get() as { n: number };
+      expect(claim.n).toBe(0);
+      const row = db
+        .query("SELECT COUNT(*) AS n FROM risk_circuit_breaker WHERE pool = ?")
+        .get(pool) as { n: number };
+      expect(row.n).toBe(0);
+      db.close();
+    } finally {
+      setSystemTime();
+    }
+  });
+
+  // Review 6312368739 #16: the apply path takes BEGIN IMMEDIATE before
+  // reading the row, so a briefly-held writer lock waits on
+  // busy_timeout instead of failing SQLITE_BUSY instantly. The holder
+  // is a SEPARATE process: in-process timers cannot fire while the
+  // blocked call holds the event loop.
+  it("waits out a briefly held writer lock instead of failing busy", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "cb-immediate-"));
+    const path = join(dir, "test.db");
+    const cbDb = new Database(path);
+    let proc: ReturnType<typeof Bun.spawn> | undefined;
+    try {
+      const cb = makeCircuitBreakerService(cbDb, 2);
+      const scriptPath = join(dir, "hold.ts");
+      writeFileSync(
+        scriptPath,
+        `import { Database } from "bun:sqlite";\nconst db = new Database(${JSON.stringify(path)});\ndb.exec("BEGIN IMMEDIATE");\nconsole.log("locked");\nawait Bun.sleep(600);\ndb.exec("COMMIT");\ndb.close();\n`,
+      );
+      proc = Bun.spawn(["bun", scriptPath], {
+        stdout: "pipe",
+        stderr: "inherit",
+      });
+      const reader = (
+        proc.stdout as ReadableStream<Uint8Array> | null | undefined
+      )?.getReader();
+      let locked = "";
+      if (reader !== undefined) {
+        const dec = new TextDecoder();
+        while (!locked.includes("locked")) {
+          const chunk = await reader.read();
+          if (chunk.done) break;
+          locked += dec.decode(chunk.value);
+        }
+      }
+      expect(locked).toContain("locked");
+      const started = Date.now();
+      await Effect.runPromise(cb.recordTradeResult(-30, 1000));
+      expect(Date.now() - started).toBeGreaterThanOrEqual(200);
+      expect(await Effect.runPromise(cb.isOpen())).toBe(true);
+      await proc.exited;
+    } finally {
+      proc?.kill();
+      cbDb.close();
+      rmSync(dir, { recursive: true, force: true });
     }
   });
 });
