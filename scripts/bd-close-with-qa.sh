@@ -57,21 +57,35 @@ while [[ $# -gt 0 ]]; do
   esac
 done
 
-# Fail closed BEFORE any bd write: all fields required.
+# True iff the value holds at least one non-whitespace character.
+# tr's [:space:] covers space/tab/newline/CR/VT/FF, so a whitespace-only
+# field (e.g. "  \n ") is treated as missing, not as evidence.
+contains_non_ws() {
+  local stripped
+  stripped="$(printf '%s' "$1" | tr -d '[:space:]')"
+  [[ -n "$stripped" ]]
+}
+
+# Fail closed BEFORE any bd write: all fields required, and blank-by-
+# whitespace does not count (CR 6312601015): five space-filled fields
+# previously passed `-n` checks and recorded blank evidence.
 missing=""
-[[ -n "$ISSUE_ID" ]] || missing="$missing ISSUE_ID"
-[[ -n "$UNIT" ]] || missing="$missing UNIT_TESTS"
-[[ -n "$INTEGRATION" ]] || missing="$missing INTEGRATION_TESTS"
-[[ -n "$E2E" ]] || missing="$missing E2E_TESTS"
-[[ -n "$COVERAGE" ]] || missing="$missing COVERAGE_RESULT"
-[[ -n "$EVIDENCE" ]] || missing="$missing EVIDENCE"
+contains_non_ws "$ISSUE_ID" || missing="$missing ISSUE_ID"
+contains_non_ws "$UNIT" || missing="$missing UNIT_TESTS"
+contains_non_ws "$INTEGRATION" || missing="$missing INTEGRATION_TESTS"
+contains_non_ws "$E2E" || missing="$missing E2E_TESTS"
+contains_non_ws "$COVERAGE" || missing="$missing COVERAGE_RESULT"
+contains_non_ws "$EVIDENCE" || missing="$missing EVIDENCE"
 if [[ -n "$missing" ]]; then
   printf "bd-close-qa: refusing to close: missing required QA field(s):%s\n" "$missing" >&2
   exit 1
 fi
 
-# Trim surrounding whitespace first so " n/a " cannot slip past the bare-N/A check.
-e2e_trimmed="$(printf '%s' "$E2E" | sed -e 's/^[[:space:]]*//' -e 's/[[:space:]]*$//')"
+# Trim surrounding whitespace first so " n/a " cannot slip past the bare-N/A
+# check. Newlines are flattened to spaces before sed anchors run, so
+# $'\n N/A \n' trims to "N/A" instead of leaving a leading newline that
+# the old per-line sed trim missed (CR 6312601015).
+e2e_trimmed="$(printf '%s' "$E2E" | tr '\n\r' '  ' | sed -e 's/^[[:space:]]*//' -e 's/[[:space:]]*$//')"
 e2e_lc="$(printf '%s' "$e2e_trimmed" | tr '[:upper:]' '[:lower:]')"
 if [[ "$e2e_lc" == "n/a" || "$e2e_lc" == "na" ]]; then
   printf "bd-close-qa: refusing to close: E2E_TESTS cannot be bare N/A; provide a real command output.\n" >&2

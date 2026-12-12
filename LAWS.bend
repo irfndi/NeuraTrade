@@ -238,7 +238,8 @@ def filled_dominates_gates(ch, owt):
 # services/neuratrade-cli-ts/src/risk/guards.ts (`makeRiskGuard`), whose
 # float division/rounding can differ at boundaries. The mirror also assumes
 # non-negative money inputs (Rust `Money` is signed i64; `pct_of` clamps
-# negative percentages to 0, which U32 cannot represent).
+# negative percentages to 0, which U32 cannot represent; pct_risk also
+# saturates above U32.MAX — see its note below).
 #
 # DEFAULT DIVERGENCE (flagged, NOT fixed here): TS live defaults are
 # maxDrawdownPct=5 / maxDailyLossPct=2 (guards.ts `defaultRiskLimits(true)`)
@@ -254,10 +255,70 @@ def filled_dominates_gates(ch, owt):
 # folds it into hard violations — either way it is outside I2's six caps).
 
 # Rust `pct_of(part, whole)`: part*100/whole truncated, 0 when whole<=0.
-# Bend `U32.div(x, 0) == 0` in Base, matching the whole<=0 guard for the
-# non-negative domain.
-def pct_risk(part: U32, whole: U32) -> U32:
-  U32.div(U32.mul(part, {100 : U32}), whole)
+# Overflow (CR 6312601015): Bend `U32.mul` wraps at 32 bits, so the naive
+# `U32.div(U32.mul(part, 100), whole)` diverges from Rust's i128 product
+# (part=42949673, whole=100000000 wrapped to 0; Rust computes 42). Bend
+# Base has no U64, so the product is built as a 64-bit (hi, lo) U32 pair
+# from 16-bit limbs (each limb*100 fits U32) and divided by a 64-step
+# shift-subtract loop (Nat fuel); the remainder doubling detects its own
+# U32 overflow (rem >= 2^31) instead of wrapping silently.
+# LIMITATION (explicit): the result type is U32, so a true percentage
+# above U32.MAX (4294967295) saturates at U32.MAX instead of matching
+# Rust's i128 value. The mirror is exact whenever the true percentage
+# fits U32; above that the cap comparisons this pct feeds still see
+# "greater than any cap < U32.MAX".
+def pct_div64_go(fuel: Nat, +whole: U32, +rem: U32, +dhi: U32, +dlo: U32, +qhi: U32, +qlo: U32) -> U32:
+  match fuel:
+    case 0n:
+      Bool.pick(U32, U32.is_ne(qhi, {0 : U32}), {4294967295 : U32}, qlo)
+    case 1n+p:
+      bit_lo = U32.is_ge(dlo, {2147483648 : U32})
+      bit_hi = U32.is_ge(dhi, {2147483648 : U32})
+      bit_qlo = U32.is_ge(qlo, {2147483648 : U32})
+      rem_ovf = U32.is_ge(rem, {2147483648 : U32})
+      +rem_sh = U32.add(U32.shl(rem), Bool.to_u32(bit_hi))
+      +ge = Bool.or(rem_ovf, U32.is_ge(rem_sh, whole))
+      rem2 = Bool.pick(U32, ge, U32.sub(rem_sh, whole), rem_sh)
+      dlo2 = U32.shl(dlo)
+      dhi2 = U32.add(U32.shl(dhi), Bool.to_u32(bit_lo))
+      qlo2 = U32.add(U32.shl(qlo), Bool.to_u32(ge))
+      qhi2 = U32.add(U32.shl(qhi), Bool.to_u32(bit_qlo))
+      pct_div64_go(p, whole, rem2, dhi2, dlo2, qhi2, qlo2)
+
+def pct_risk_nz(+part: U32, whole: U32) -> U32:
+  hi16 = U32.shrn(part, 16n)
+  lo16 = U32.and(part, {65535 : U32})
+  +hi100 = U32.mul(hi16, {100 : U32})
+  +lo100 = U32.mul(lo16, {100 : U32})
+  ahi = U32.shrn(hi100, 16n)
+  alo = U32.and(hi100, {65535 : U32})
+  +dlo = U32.add(U32.mul(alo, {65536 : U32}), lo100)
+  carry = Bool.to_u32(U32.is_lt(dlo, lo100))
+  dhi = U32.add(ahi, carry)
+  pct_div64_go(64n, whole, {0 : U32}, dhi, dlo, {0 : U32}, {0 : U32})
+
+def pct_risk(+part: U32, +whole: U32) -> U32:
+  Bool.pick(U32, U32.is_eq(whole, {0 : U32}), {0 : U32}, pct_risk_nz(part, whole))
+
+# Boundary laws pinning the overflow fix at the CR counterexample and at
+# the saturation limit (concrete cases; symbolic laws cannot reduce).
+law pct_risk_overflow_boundary:
+  { pct_risk({42949673 : U32}, {100000000 : U32}) == {42 : U32} : U32 }
+
+law pct_risk_exact_full:
+  { pct_risk({100000000 : U32}, {100000000 : U32}) == {100 : U32} : U32 }
+
+law pct_risk_saturates_above_u32:
+  { pct_risk({4294967295 : U32}, {1 : U32}) == {4294967295 : U32} : U32 }
+
+def pct_risk_overflow_boundary():
+  {==}
+
+def pct_risk_exact_full():
+  {==}
+
+def pct_risk_saturates_above_u32():
+  {==}
 
 # Rust `leverage.max(1)` in `position_risk_violations`.
 def lev_floor(lev: U32) -> U32:
