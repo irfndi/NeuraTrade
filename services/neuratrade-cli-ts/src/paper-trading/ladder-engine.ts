@@ -284,6 +284,18 @@ export interface LadderFillEvent {
    * (persisted counter / drawdown) — dispatch never submits it.
    */
   readonly candidateOrigin?: "provisional" | "carried";
+  /**
+   * The candidate ALSO marked its rung filled in the modeled state
+   * (review 6315242773 #2): only when the side held no filled rung at
+   * capture, so marking cannot move a held rung's stop/liquidation.
+   * Later bars then evaluate this rung's exits in-model; a blocked
+   * candidate's modeled closes are excluded at dispatch like any
+   * unsent fill's, and the rung is restored armed. Absent/false =
+   * capture-only (side had held rungs): its exits are unevaluated in
+   * this batch, so the cursor must not advance past them (the caller
+   * rolls back to this fill's bar with exit-only markers).
+   */
+  readonly candidateModeledFilled?: boolean;
 }
 
 /** A rung close detected on one bar (target / stop / liquidation / max-hold). */
@@ -1327,6 +1339,41 @@ function createLadderBarContext(
 }
 
 /**
+ * Origin of one paused bar's candidates (reviews 6314892115 #1/#2,
+ * 6315242773 #1): the CARRIED progression (`pauseElapsed`, decremented
+ * once per processed paused bar and never reset by a provisional
+ * stamp) is checked FIRST — when a carried bar still covers this
+ * candle the candidate stays "carried" (never revived) even if a
+ * provisional pause overlaps it. Only a candidate covered solely by
+ * the provisional pause is revivable when its preceding close
+ * settles as profit/excluded.
+ */
+function ladderCandidateOrigin(w: WorkingState): "provisional" | "carried" {
+  if ((w.pauseElapsed ?? w.paused) > 0) return "carried";
+  if ((w.provisionalPaused ?? 0) > 0) return "provisional";
+  return "carried";
+}
+
+/** Virtual-seed candidates for a flat side on a paused bar (review
+ *  6314892115 #1): mirror seedLadderSide's gates on the would-be seed
+ *  geometry; undefined when a gate blocks the seed. */
+function pausedVirtualSeedCandidates(
+  ctx: LadderBarContext,
+  side: LadderSide,
+): LadderPaperRungState[] | undefined {
+  const { w, candle, opts } = ctx;
+  const trendAllows =
+    !ctx.onlyWithTrend ||
+    (ctx.trend !== null &&
+      !isNaN(ctx.trend) &&
+      (side === "long" ? candle.close > ctx.trend : candle.close < ctx.trend));
+  if (accountDrawdownBreached(w, opts) || ctx.chopGateActive || !trendAllows) {
+    return undefined;
+  }
+  return buildSideRungs(side, candle.open, ctx.step, ctx.rungCount);
+}
+
+/**
  * Paused-bar candidate capture (review 6314892115 #1): on a live paused
  * bar, record the fills the bar WOULD have taken (armed rungs touched,
  * or a fresh seed's rungs when the side is flat) WITHOUT marking any
@@ -1334,64 +1381,106 @@ function createLadderBarContext(
  * stop in the model, while dispatch can still revive the signal when
  * the preceding modeled loss settles as a profit. Progressive arming
  * mirrors fillLadderSide (rung N needs rung N-1 filled or candidate).
+ * Flat-side candidates additionally mark their rung filled in-model
+ * (6315242773 #2) so later bars evaluate the revived rung's exits.
  */
 function capturePausedCandidateFills(
   ctx: LadderBarContext,
   origin: "provisional" | "carried",
 ): void {
-  const { w, candle, opts, events } = ctx;
   for (const side of ["long", "short"] as const) {
-    let candidates = sideRungs(w, side);
-    if (candidates.length === 0) {
-      // Virtual seed (the side stopped out / reset before this bar):
-      // mirror seedLadderSide's gates on the would-be seed geometry.
-      const trendAllows =
-        !ctx.onlyWithTrend ||
-        (ctx.trend !== null &&
-          !isNaN(ctx.trend) &&
-          (side === "long"
-            ? candle.close > ctx.trend
-            : candle.close < ctx.trend));
-      if (
-        accountDrawdownBreached(w, opts) ||
-        ctx.chopGateActive ||
-        !trendAllows
-      ) {
-        continue;
-      }
-      candidates = buildSideRungs(side, candle.open, ctx.step, ctx.rungCount);
+    capturePausedSideCandidates(ctx, side, origin);
+  }
+}
+
+/** One side of capturePausedCandidateFills (extracted for complexity). */
+function capturePausedSideCandidates(
+  ctx: LadderBarContext,
+  side: LadderSide,
+  origin: "provisional" | "carried",
+): void {
+  const { w, candle, opts, events } = ctx;
+  let candidates = sideRungs(w, side);
+  if (candidates.length === 0) {
+    // Virtual seed (the side stopped out / reset before this bar).
+    const virtual = pausedVirtualSeedCandidates(ctx, side);
+    if (virtual === undefined) return;
+    candidates = virtual;
+  }
+  // Flat-side marking (review 6315242773 #2): when the side holds NO
+  // filled rung, marking a candidate filled in the model cannot move
+  // a held rung's stop/liquidation (there is none on this side), and
+  // later bars must evaluate the revived rung's exits in-model — a
+  // capture-only candidate's T3 target close was never emitted and
+  // the cursor advanced past it. With held rungs present the
+  // candidate stays capture-only (the 6314892115 #1 stop-move guard)
+  // and the live cursor guard defers its unevaluated exits instead.
+  const sideFlat = candidates.every((rung) => !rung.filled);
+  const virtualSeed = sideRungs(w, side).length === 0;
+  const modeledStamps = new Map<number, LadderPaperRungState>();
+  let previousSatisfied = true;
+  for (let index = 0; index < candidates.length; index++) {
+    const rung = candidates[index]!;
+    if (rung.filled) {
+      previousSatisfied = true;
+      continue;
     }
-    let previousSatisfied = true;
-    for (let index = 0; index < candidates.length; index++) {
-      const rung = candidates[index]!;
-      if (rung.filled) {
-        previousSatisfied = true;
-        continue;
-      }
-      if (!previousSatisfied || !sideLevelTouched(side, candle, rung.level)) {
-        previousSatisfied = false;
-        continue;
-      }
-      const fillPrice =
-        side === "long" ? rung.level * ctx.slippage : rung.level / ctx.slippage;
-      const sized = ladderRungQty(w.capital, opts, money(fillPrice));
-      if (sized.qty.lessThanOrEqualTo(0)) continue;
-      events.fills.push({
-        rungIndex: rung.rungIndex,
-        side,
-        fillPrice,
-        level: rung.level,
-        step: rung.step,
-        qty: toNumber(sized.qty),
+    if (!previousSatisfied || !sideLevelTouched(side, candle, rung.level)) {
+      previousSatisfied = false;
+      continue;
+    }
+    const fillPrice =
+      side === "long" ? rung.level * ctx.slippage : rung.level / ctx.slippage;
+    const sized = ladderRungQty(w.capital, opts, money(fillPrice));
+    // Zero-qty rung is not orderable (review 6315242773 #6): deeper
+    // rungs must not be emitted off its back — the ordinary fill
+    // path requires the previous rung filled — so this rung does
+    // not satisfy the next one.
+    if (sized.qty.lessThanOrEqualTo(0)) {
+      previousSatisfied = false;
+      continue;
+    }
+    if (sideFlat) {
+      modeledStamps.set(rung.rungIndex, {
+        ...rung,
+        filled: true,
+        entryPrice: fillPrice,
+        entryBar: ctx.barIndex,
         entryTimestamp: candle.timestamp.getTime(),
+        filledQty: toNumber(sized.qty),
         positionFraction: Math.max(
           0,
           Math.min(1, (opts.maxPositionPct ?? 100) / 100),
         ),
-        candidateOrigin: origin,
       });
-      previousSatisfied = true;
     }
+    const fillEvent: LadderFillEvent = {
+      rungIndex: rung.rungIndex,
+      side,
+      fillPrice,
+      level: rung.level,
+      step: rung.step,
+      qty: toNumber(sized.qty),
+      entryTimestamp: candle.timestamp.getTime(),
+      positionFraction: Math.max(
+        0,
+        Math.min(1, (opts.maxPositionPct ?? 100) / 100),
+      ),
+      candidateOrigin: origin,
+    };
+    if (sideFlat) {
+      Object.assign(fillEvent, { candidateModeledFilled: true });
+    }
+    events.fills.push(fillEvent);
+    previousSatisfied = true;
+  }
+  if (sideFlat && modeledStamps.size > 0) {
+    setSideRungs(
+      w,
+      side,
+      candidates.map((rung) => modeledStamps.get(rung.rungIndex) ?? rung),
+    );
+    if (virtualSeed) setSideBase(w, side, candle.open);
   }
 }
 
@@ -1427,11 +1516,10 @@ export function advanceLadderBar(
   const closes: LadderCloseEvent[] = [];
   const events: MutableBarEvents = { fills, closes };
   if (w.paused > 0) {
-    // Origin of this pause bar (review 6314892115 #1/#2): a provisional
-    // pause was started by a modeled loss earlier in this live batch;
-    // otherwise the counter was carried into the batch already settled.
-    const candidateOrigin: "provisional" | "carried" =
-      (w.provisionalPaused ?? 0) > 0 ? "provisional" : "carried";
+    // Origin of this pause bar (reviews 6314892115 #1/#2, 6315242773
+    // #1): carried progression checked before the provisional window
+    // — see ladderCandidateOrigin.
+    const candidateOrigin = ladderCandidateOrigin(w);
     if (!recoveredBar) {
       w.paused = Math.max(0, w.paused - 1);
       w.pauseElapsed = Math.max(0, (w.pauseElapsed ?? w.paused) - 1);
@@ -1579,6 +1667,13 @@ function workingToState(
     shortBase: w.shortBase,
     paused: w.paused,
     lastTimestamp,
+    // Consumed-pause markers at/behind the new cursor are obsolete
+    // (review 6315242773 #3): their recovery rows booked with the
+    // state that carried the marker.
+    pauseConsumedCandles: prunePauseConsumedCandles(
+      previous.pauseConsumedCandles,
+      lastTimestamp?.getTime(),
+    ),
     updatedAt: new Date(),
   };
 }
@@ -2029,6 +2124,19 @@ function ladderEntrySuppression(
  * the paper ledger to what actually traded instead of keeping the bar's
  * theoretical prices/fees (clever-cabin-u83).
  */
+/** Day-opening fallback for the entry guard (review 6315242773 #7):
+ *  the verified combined baseline when present, else the pre-batch
+ *  BOOKED capital snapshot — never the post-modeling balance. */
+function ladderOpeningFallback(
+  resolvedBaseline: Decimal | undefined,
+  openingCapitalFallback: Decimal | undefined,
+  capital: Decimal,
+): Decimal {
+  if (resolvedBaseline !== undefined) return resolvedBaseline;
+  if (openingCapitalFallback !== undefined) return openingCapitalFallback;
+  return capital;
+}
+
 function executeLadderFillLive(
   fill: LadderFillEvent,
   w: WorkingState,
@@ -2057,6 +2165,17 @@ function executeLadderFillLive(
     never
   >,
   pendingConfirmedCloses?: readonly LadderPendingConfirmedClose[],
+  /**
+   * Pre-batch BOOKED capital (review 6315242773 #7): the day-opening
+   * fallback for the pending-loss guard. `w.capital` here is the
+   * post-modeling balance (a modeled T1 stop already deducted its
+   * loss), so comparing the first pending loss of the day against it
+   * shrinks the threshold (1.99 vs 99.45 at 2% rejects what 100
+   * allows). The snapshot capital is booked cash before this batch;
+   * with no stored anchor the repository derives the opening from it
+   * minus the day's booked PnL.
+   */
+  openingCapitalFallback?: Decimal,
 ): Effect.Effect<
   {
     readonly fill: FuturesOrderFill;
@@ -2127,7 +2246,11 @@ function executeLadderFillLive(
     const resolvedBaseline = (yield* resolveLadderBaselines(options)).capital;
     const startOfDayCapitalDec = yield* repo.getStartOfDayCapital(
       iterationDate,
-      resolvedBaseline ?? w.capital,
+      ladderOpeningFallback(
+        resolvedBaseline,
+        openingCapitalFallback,
+        w.capital,
+      ),
       dailyPool,
     );
     yield* riskGuard.check({
@@ -3122,6 +3245,7 @@ function executeLadderBarLive(
         onConfirmedEntry,
         onBracketAttached,
         pendingConfirmedCloses,
+        snapshot.capital,
       ).pipe(Effect.result);
       if (outcomeEff._tag === "Failure") {
         // Guard denial (review 6312368739 #1) and definite pre-submission
@@ -4251,6 +4375,7 @@ const ladderRecoveryStateSchema = S.Struct({
   generationStartedAt: S.optional(S.String),
   checkpointRevision: S.optional(S.Finite),
   exitOnlyCandles: S.optional(S.Array(S.Finite)),
+  pauseConsumedCandles: S.optional(S.Array(S.Finite)),
   lastTimestamp: S.NullishOr(ladderIsoTimestamp),
   updatedAt: ladderIsoTimestamp,
 });
@@ -4443,6 +4568,9 @@ function parseLadderRecovery(payload: string): LadderRecoveryPayload | null {
         generationStartedAt: st.generationStartedAt,
         checkpointRevision: st.checkpointRevision,
         exitOnlyCandles: mergeLadderExitOnlyCandles(st.exitOnlyCandles),
+        pauseConsumedCandles: mergeLadderExitOnlyCandles(
+          st.pauseConsumedCandles,
+        ),
         lastTimestamp: st.lastTimestamp ? new Date(st.lastTimestamp) : null,
         updatedAt: new Date(st.updatedAt),
       },
@@ -4511,6 +4639,19 @@ function mergeLadderExitOnlyCandles(
     if (Number.isFinite(ts)) set.add(ts);
   }
   return set.size === 0 ? undefined : [...set].sort((a, b) => a - b);
+}
+
+/** Pause-consumed candles still ahead of `cursorTs` (review 6315242773
+ *  #3): once a commit advances the cursor past a candle, its recovery
+ *  rows are booked and consumed, so the marker is obsolete. */
+function prunePauseConsumedCandles(
+  candles: readonly number[] | undefined,
+  cursorTs: number | null | undefined,
+): readonly number[] | undefined {
+  if (candles === undefined) return undefined;
+  return mergeLadderExitOnlyCandles(
+    candles.filter((ts) => cursorTs == null || ts > cursorTs),
+  );
 }
 
 /** Two rungs are the same lifetime iff side+index match AND (order id
@@ -4640,8 +4781,24 @@ function ladderReplayPaused(
   current: LadderPaperState | null,
   preserveCurrentPause: boolean,
   pauseSettled: boolean,
+  alreadyConsumedCandles?: ReadonlySet<number>,
 ): number {
   if (pauseSettled) return snapshot.paused;
+  // Once per recovered candle, not per close (review 6315242773 #3):
+  // two recovery rows for one candle (two profitable stops on T1)
+  // must consume ONE carried bar between them — replaying each row
+  // decremented twice (2 -> 1 -> 0) and admitted T2 entries one bar
+  // early. The consumed-candle set persisted with the previous
+  // booking (same transaction) makes the second row a no-op: the
+  // current counter already reflects the single consumption.
+  const candleTss = [...new Set(trades.map((t) => t.closedAt.getTime()))];
+  if (
+    candleTss.length > 0 &&
+    current !== null &&
+    candleTss.every((ts) => alreadyConsumedCandles?.has(ts) === true)
+  ) {
+    return current.paused;
+  }
   const pauseDuration =
     options.gridPauseAfterLossBars > 0
       ? Math.floor(options.gridPauseAfterLossBars)
@@ -4735,6 +4892,41 @@ function ladderRecoveryOverlay(
   };
 }
 
+/**
+ * Consumed-pause candles for one replay merge (review 6315242773
+ * #3): the already-consumed set from the current canonical state
+ * (identity-matched only), and the merged set persisted with this
+ * booking — union of snapshot + current, plus this payload's own
+ * candle(s) for an UNSETTLED payload (recorded in the same booking
+ * as its decrement/loss-restore so a sibling row for the same
+ * candle cannot consume a second bar). Settled snapshots already
+ * account for their elapsed bars and mark nothing.
+ */
+function ladderReplayPauseConsumed(
+  snapshot: LadderPaperState,
+  current: LadderPaperState | null,
+  identityMatches: boolean,
+  recoveredBarTss: readonly number[],
+  pauseSettled: boolean,
+  mergedLastTimestamp: Date | null,
+) {
+  const alreadyConsumedCandles = new Set(
+    identityMatches && current !== null
+      ? (current.pauseConsumedCandles ?? [])
+      : [],
+  );
+  return {
+    alreadyConsumedCandles,
+    pauseConsumedCandles: prunePauseConsumedCandles(
+      mergeLadderExitOnlyCandles(snapshot.pauseConsumedCandles, [
+        ...alreadyConsumedCandles,
+        ...(pauseSettled ? [] : recoveredBarTss),
+      ]),
+      mergedLastTimestamp?.getTime(),
+    ),
+  };
+}
+
 function mergeLadderRecoveryOntoCurrent(
   current: LadderPaperState | null,
   parsed: LadderRecoveryPayload,
@@ -4756,6 +4948,21 @@ function mergeLadderRecoveryOntoCurrent(
   const recoveredBarTss = parsed.trades.map((trade) =>
     trade.closedAt.getTime(),
   );
+  const pauseSettled = ladderPauseIsSettled(
+    snapshot,
+    parsed.trades,
+    parsed.pauseSettled,
+  );
+  const mergedLastTimestamp = overlaid?.lastTimestamp ?? snapshot.lastTimestamp;
+  const { alreadyConsumedCandles, pauseConsumedCandles } =
+    ladderReplayPauseConsumed(
+      snapshot,
+      current,
+      identityMatches,
+      recoveredBarTss,
+      pauseSettled,
+      mergedLastTimestamp,
+    );
   return {
     ...snapshot,
     longRungs: overlaid?.longRungs ?? snapshot.longRungs.map((r) => ({ ...r })),
@@ -4771,13 +4978,17 @@ function mergeLadderRecoveryOntoCurrent(
       options,
       current,
       preserveCurrentPause,
-      ladderPauseIsSettled(snapshot, parsed.trades, parsed.pauseSettled),
+      pauseSettled,
+      alreadyConsumedCandles,
     ),
     exitOnlyCandles: mergeLadderExitOnlyCandles(snapshot.exitOnlyCandles, [
       ...(identityMatches ? (current.exitOnlyCandles ?? []) : []),
       ...(alreadyBookedMarkers ?? []),
       ...recoveredBarTss,
     ]),
+    // Consumed-pause candles (review 6315242773 #3): see
+    // ladderReplayPauseConsumed.
+    pauseConsumedCandles,
   };
 }
 
@@ -5087,6 +5298,7 @@ function applyConfirmedEntries(
   w: WorkingState,
   live: LadderLiveBarFills,
   options: LadderPaperTradingOptions,
+  closes?: readonly LadderCloseEvent[],
 ): readonly LadderLiveEntry[] {
   for (const entry of live.entries) {
     const rungs = entry.side === "long" ? w.longRungs : w.shortRungs;
@@ -5098,8 +5310,13 @@ function applyConfirmedEntries(
             bracketStopLoss: entry.bracketStopLoss,
           }
         : {};
-    // Modeled fill of THIS lifetime first (review 6314892115 #1/#4);
-    // legacy entries without a timestamp stamp the slot's filled rung.
+    // Modeled fill of THIS lifetime first (reviews 6314892115 #1/#4,
+    // 6315242773 #4): a timestamped entry stamps ONLY the rung whose
+    // lifetime (entryTimestamp) equals its own — the slot-only fallback
+    // copied a revived T2 order onto a T3 modeled rung (different
+    // lifetime, kept T3's timestamp), corrupting max-hold on the next
+    // iteration. Legacy entries without a timestamp keep the slot
+    // stamp (their first branch already matches any filled rung).
     let index = rungs.findIndex(
       (rung) =>
         rung.rungIndex === entry.rungIndex &&
@@ -5107,11 +5324,6 @@ function applyConfirmedEntries(
         (entry.entryTimestamp === undefined ||
           rung.entryTimestamp === entry.entryTimestamp),
     );
-    if (index === -1) {
-      index = rungs.findIndex(
-        (rung) => rung.rungIndex === entry.rungIndex && rung.filled,
-      );
-    }
     if (index >= 0) {
       const rung = rungs[index];
       rungs[index] = {
@@ -5125,80 +5337,196 @@ function applyConfirmedEntries(
       };
       continue;
     }
-    // Only a revived candidate stamps here: a modeled fill whose rung
-    // already closed this batch is correctly absent from `w`.
-    if (entry.candidateOrigin === undefined) continue;
-    // Revived paused-bar candidate (review 6314892115 #1): the model
-    // never marked this rung filled, so stamp the confirmed fill onto
-    // the armed slot — or construct the rung (and its side geometry)
-    // when the modeled side had already reset past it.
-    const slot = rungs.findIndex(
-      (rung) => rung.rungIndex === entry.rungIndex && !rung.filled,
+    stampRevivedConfirmedEntry(
+      w,
+      rungs,
+      entry,
+      live,
+      options,
+      bracketFields,
+      closes,
     );
-    const stampedFields = {
-      filled: true as const,
-      entryPrice: toNumber(entry.fill.filledPrice),
-      entryTimestamp: entry.entryTimestamp ?? 0,
-      filledQty: toNumber(entry.fill.filledQty),
-      entryFillSource: "live" as const,
-      entryOrderId: entry.fill.orderId,
-      entryFee: entry.fill.fee,
-      positionFraction:
-        entry.positionFraction ?? (options.maxPositionPct ?? 100) / 100,
-      ...bracketFields,
-    };
-    if (slot >= 0) {
-      rungs[slot] = {
-        ...rungs[slot],
-        ...stampedFields,
-        entryTimestamp:
-          rungs[slot]!.entryTimestamp > 0
-            ? rungs[slot]!.entryTimestamp
-            : stampedFields.entryTimestamp,
-      };
-      continue;
-    }
-    const step =
-      entry.step ??
-      toNumber(entry.fill.filledPrice) * (options.gridStepPct / 100);
-    const level = entry.level ?? toNumber(entry.fill.filledPrice);
-    if (sideBase(w, entry.side) === 0) {
-      setSideBase(
-        w,
-        entry.side,
-        entry.side === "long"
-          ? level + entry.rungIndex * step
-          : level - entry.rungIndex * step,
-      );
-    }
-    rungs.push({
-      rungIndex: entry.rungIndex,
-      side: entry.side,
-      level,
-      step,
-      entryBar: 0,
-      ...stampedFields,
-    });
-    const rungCount = Math.max(1, Math.floor(options.rungs ?? 1));
-    for (let rungIndex = 1; rungIndex <= rungCount; rungIndex++) {
-      if (rungs.some((r) => r.rungIndex === rungIndex)) continue;
-      rungs.push({
-        rungIndex,
-        side: entry.side,
-        level:
-          entry.side === "long"
-            ? sideBase(w, entry.side) - rungIndex * step
-            : sideBase(w, entry.side) + rungIndex * step,
-        step,
-        filled: false,
-        entryPrice: 0,
-        entryBar: 0,
-        entryTimestamp: 0,
-      });
-    }
-    rungs.sort((a, b) => a.rungIndex - b.rungIndex);
   }
   return live.entries;
+}
+
+/**
+ * Revived-candidate stamping for applyConfirmedEntries (extracted
+ * for complexity): modeled-close skip, suppress-modeled-slot
+ * replacement, armed-slot stamp, and rung construction.
+ */
+/**
+ * Replace a suppressed later modeled rung with the revived entry's
+ * confirmed lifetime (review 6315242773 #4): no-op when the filled
+ * rung belongs to ANOTHER confirmed entry in this batch.
+ */
+function replaceSuppressedModeledRung(
+  rungs: LadderPaperRungState[],
+  entry: LadderLiveEntry,
+  live: LadderLiveBarFills,
+  options: LadderPaperTradingOptions,
+  bracketFields: {
+    readonly bracketPending?: true;
+    readonly bracketTakeProfit?: number;
+    readonly bracketStopLoss?: number;
+  },
+  filledOther: number,
+): void {
+  const otherLifetime = rungs[filledOther]!.entryTimestamp;
+  const belongsToConfirmedEntry = live.entries.some(
+    (other) =>
+      other !== entry &&
+      other.side === entry.side &&
+      other.rungIndex === entry.rungIndex &&
+      other.entryTimestamp !== undefined &&
+      other.entryTimestamp === otherLifetime,
+  );
+  if (belongsToConfirmedEntry) return;
+  const stepOther =
+    entry.step ??
+    rungs[filledOther]!.step ??
+    toNumber(entry.fill.filledPrice) * (options.gridStepPct / 100);
+  rungs[filledOther] = {
+    rungIndex: entry.rungIndex,
+    side: entry.side,
+    level: entry.level ?? rungs[filledOther]!.level,
+    step: stepOther,
+    entryBar: 0,
+    filled: true,
+    entryPrice: toNumber(entry.fill.filledPrice),
+    entryTimestamp: entry.entryTimestamp ?? otherLifetime,
+    filledQty: toNumber(entry.fill.filledQty),
+    entryFillSource: "live",
+    entryOrderId: entry.fill.orderId,
+    entryFee: entry.fill.fee,
+    positionFraction:
+      entry.positionFraction ?? (options.maxPositionPct ?? 100) / 100,
+    ...bracketFields,
+  };
+}
+
+function stampRevivedConfirmedEntry(
+  w: WorkingState,
+  rungs: LadderPaperRungState[],
+  entry: LadderLiveEntry,
+  live: LadderLiveBarFills,
+  options: LadderPaperTradingOptions,
+  bracketFields: {
+    readonly bracketPending?: true;
+    readonly bracketTakeProfit?: number;
+    readonly bracketStopLoss?: number;
+  },
+  closes?: readonly LadderCloseEvent[],
+): void {
+  // This entry's lifetime already closed in the model (review
+  // 6315242773 #4): its rung was modeled filled and removed by its
+  // modeled close, so neither stamp another lifetime's rung nor
+  // resurrect this one via the revived-construct path below — the
+  // confirmed entry list still matches the close for booking.
+  if (
+    entry.entryTimestamp !== undefined &&
+    (closes ?? []).some(
+      (close) =>
+        close.side === entry.side &&
+        close.rungIndex === entry.rungIndex &&
+        close.entryTimestamp === entry.entryTimestamp,
+    )
+  ) {
+    return;
+  }
+  // Only a revived candidate stamps here: a modeled fill whose rung
+  // already closed this batch is correctly absent from `w`.
+  if (entry.candidateOrigin === undefined) return;
+  // Revived candidate whose slot a LATER modeled fill occupies
+  // (review 6315242773 #4): that modeled fill was suppressed at
+  // dispatch (the revived order holds the slot), so the surviving
+  // rung is THIS entry's lifetime — replace the modeled rung with
+  // the confirmed geometry/timestamp instead of stamping the order
+  // onto it under the wrong lifetime. A filled rung belonging to
+  // ANOTHER confirmed entry in this batch is left untouched.
+  const filledOther = rungs.findIndex(
+    (rung) => rung.rungIndex === entry.rungIndex && rung.filled,
+  );
+  if (filledOther >= 0) {
+    replaceSuppressedModeledRung(
+      rungs,
+      entry,
+      live,
+      options,
+      bracketFields,
+      filledOther,
+    );
+    return;
+  }
+  // Revived paused-bar candidate (review 6314892115 #1): the model
+  // never marked this rung filled, so stamp the confirmed fill onto
+  // the armed slot — or construct the rung (and its side geometry)
+  // when the modeled side had already reset past it.
+  const slot = rungs.findIndex(
+    (rung) => rung.rungIndex === entry.rungIndex && !rung.filled,
+  );
+  const stampedFields = {
+    filled: true as const,
+    entryPrice: toNumber(entry.fill.filledPrice),
+    entryTimestamp: entry.entryTimestamp ?? 0,
+    filledQty: toNumber(entry.fill.filledQty),
+    entryFillSource: "live" as const,
+    entryOrderId: entry.fill.orderId,
+    entryFee: entry.fill.fee,
+    positionFraction:
+      entry.positionFraction ?? (options.maxPositionPct ?? 100) / 100,
+    ...bracketFields,
+  };
+  if (slot >= 0) {
+    rungs[slot] = {
+      ...rungs[slot],
+      ...stampedFields,
+      // The confirmed entry's own lifetime wins (review 6315242773
+      // #4): an armed slot's stale timestamp must never survive
+      // onto the surviving rung.
+      entryTimestamp: entry.entryTimestamp ?? rungs[slot]!.entryTimestamp,
+    };
+    return;
+  }
+  const step =
+    entry.step ??
+    toNumber(entry.fill.filledPrice) * (options.gridStepPct / 100);
+  const level = entry.level ?? toNumber(entry.fill.filledPrice);
+  if (sideBase(w, entry.side) === 0) {
+    setSideBase(
+      w,
+      entry.side,
+      entry.side === "long"
+        ? level + entry.rungIndex * step
+        : level - entry.rungIndex * step,
+    );
+  }
+  rungs.push({
+    rungIndex: entry.rungIndex,
+    side: entry.side,
+    level,
+    step,
+    entryBar: 0,
+    ...stampedFields,
+  });
+  const rungCount = Math.max(1, Math.floor(options.rungs ?? 1));
+  for (let rungIndex = 1; rungIndex <= rungCount; rungIndex++) {
+    if (rungs.some((r) => r.rungIndex === rungIndex)) return;
+    rungs.push({
+      rungIndex,
+      side: entry.side,
+      level:
+        entry.side === "long"
+          ? sideBase(w, entry.side) - rungIndex * step
+          : sideBase(w, entry.side) + rungIndex * step,
+      step,
+      filled: false,
+      entryPrice: 0,
+      entryBar: 0,
+      entryTimestamp: 0,
+    });
+  }
+  rungs.sort((a, b) => a.rungIndex - b.rungIndex);
 }
 
 /**
@@ -5401,7 +5729,7 @@ function reconcileLiveLadderAccounting(
   pausedBefore: number,
   processedBarTimestamps?: readonly number[],
 ): void {
-  const confirmedEntries = applyConfirmedEntries(w, live, options);
+  const confirmedEntries = applyConfirmedEntries(w, live, options, closes);
   const confirmedCloses: Decimal[] = [];
   // Closes that keep the paper model (no venue fill to reconcile against)
   // still contribute their model capital to the peak floor below.
@@ -5517,9 +5845,80 @@ function reconcileLiveLadderAccounting(
  * booking transaction consumes them — they are never deleted before
  * that commit. On failure `holdResult` is the unbooked hold to return.
  */
+/**
+ * Earliest fill bar of a confirmed candidate whose exits this batch
+ * never evaluated (review 6315242773 #2): capture-only candidates
+ * (not modeled filled, no modeled close for their lifetime) with at
+ * least one later processed bar. Marked flat-side candidates and
+ * candidates with a modeled close are fully evaluated in-batch.
+ */
+function ladderRevivedUnevaluatedFromTs(
+  entries: readonly LadderLiveEntry[],
+  fills: readonly LadderFillEvent[],
+  closes: readonly LadderCloseEvent[],
+  processedBarTimestamps?: readonly number[],
+): number | undefined {
+  let earliest: number | undefined;
+  for (const entry of entries) {
+    if (entry.candidateOrigin === undefined) continue;
+    if (entry.entryTimestamp === undefined) continue;
+    const fill = fills.find(
+      (f) =>
+        f.side === entry.side &&
+        f.rungIndex === entry.rungIndex &&
+        f.entryTimestamp === entry.entryTimestamp,
+    );
+    if (fill?.candidateModeledFilled === true) continue;
+    if (
+      closes.some(
+        (close) =>
+          close.side === entry.side &&
+          close.rungIndex === entry.rungIndex &&
+          close.entryTimestamp === entry.entryTimestamp,
+      )
+    ) {
+      continue;
+    }
+    if (
+      (processedBarTimestamps ?? []).some((ts) => ts > entry.entryTimestamp!)
+    ) {
+      earliest =
+        earliest === undefined
+          ? entry.entryTimestamp
+          : Math.min(earliest, entry.entryTimestamp);
+    }
+  }
+  return earliest;
+}
+
+/** Success outcome for the live executor, with the optional
+ *  revived-unevaluated cursor bar attached only when present. */
+function ladderLiveSuccessOutcome(
+  recoveryIds: readonly string[],
+  revivedUnevaluatedFromTs: number | undefined,
+): LadderLiveOutcome {
+  const outcome: LadderLiveOutcome = { recoveryIds: [...recoveryIds] };
+  if (revivedUnevaluatedFromTs !== undefined) {
+    Object.assign(outcome, { revivedUnevaluatedFromTs });
+  }
+  return outcome;
+}
+
 interface LadderLiveOutcome {
   readonly holdResult?: LadderPaperIterationResult;
   readonly recoveryIds: readonly string[];
+  /**
+   * Earliest bar whose revived-candidate exit was NOT evaluated in
+   * this batch (review 6315242773 #2): a capture-only candidate
+   * (same-side held rungs kept it unfilled in the model) confirmed at
+   * dispatch opens a position later modeled bars never saw, so a
+   * later target/stop for it produced no modeled close. The caller
+   * rolls the cursor back to this bar and marks the later processed
+   * bars exit-only, so the next iteration evaluates the revived
+   * rung's exits instead of advancing past them. Marked (flat-side)
+   * candidates evaluated in-model and never appear here.
+   */
+  readonly revivedUnevaluatedFromTs?: number;
 }
 
 /** A venue-confirmed exit that neither booking nor recovery retained. */
@@ -6403,6 +6802,15 @@ function executeLadderLiveEvents(
         snapshot.paused,
         processedBarTimestamps,
       );
+      // Unevaluated revived-candidate exits (review 6315242773 #2):
+      // surface the earliest such fill bar so the caller holds the
+      // cursor there (see ladderRevivedUnevaluatedFromTs).
+      const revivedUnevaluatedFromTs = ladderRevivedUnevaluatedFromTs(
+        outcome.success.entries,
+        fills,
+        closes,
+        processedBarTimestamps,
+      );
       // Drop excluded modeled closes from the caller's booking list
       // (review 6311806578 #2): unsent rungs book no trade.
       dropExcludedLadderCloses(closes, outcome.success.excludedCloseIndexes);
@@ -6411,7 +6819,10 @@ function executeLadderLiveEvents(
       // along in the outcome and recordLadderClose deletes them inside
       // that transaction. A crash before the booking therefore always
       // leaves replayable evidence of every confirmed exit.
-      return { recoveryIds: [...partialRecoveryIds] };
+      return ladderLiveSuccessOutcome(
+        partialRecoveryIds,
+        revivedUnevaluatedFromTs,
+      );
     }
     const failureReason = ladderLiveFailureReason(outcome.failure);
     if (/11012[356]/.test(failureReason)) {
@@ -7098,6 +7509,39 @@ function ladderRecoveredBarSet(
   ]);
 }
 
+/**
+ * Commit cursor + exit-only markers for this iteration (review
+ * 6315242773 #2): when a revived candidate's exits went unevaluated
+ * (`revivedFromTs` set), hold the cursor at its fill bar and mark
+ * every later evaluated bar exit-only; otherwise commit through the
+ * last processed candle with the usual remaining markers.
+ */
+function ladderCommitCursor(
+  candles: readonly CandleLike[],
+  processedThrough: CandleLike | undefined,
+  liveResult: LadderLiveOutcome | null,
+  remainingMarkers: readonly number[] | undefined,
+  processedBarTimestamps: ReadonlySet<number>,
+) {
+  const revivedFromTs = liveResult?.revivedUnevaluatedFromTs;
+  if (revivedFromTs === undefined) {
+    return {
+      commitThrough: processedThrough,
+      exitOnlyCandles: remainingMarkers,
+    };
+  }
+  const guardCandle = candles.find(
+    (c) => c.timestamp.getTime() === revivedFromTs,
+  );
+  return {
+    commitThrough: guardCandle ?? processedThrough,
+    exitOnlyCandles: mergeLadderExitOnlyCandles([
+      ...(remainingMarkers ?? []),
+      ...[...processedBarTimestamps].filter((ts) => ts > revivedFromTs),
+    ]),
+  };
+}
+
 /** Restrictions still unresolved after this iteration's commit (#5/#6):
  *  a timestamp survives unless its candle was in the processed slice
  *  (or was already behind the pre-iteration cursor). A newer candle
@@ -7535,17 +7979,33 @@ export function runLadderPaperTradingIteration(
     // the processed slice (or was already behind the cursor) is never
     // cleared by a newer candle merely arriving.
     const processedBarTimestamps = evaluatedBarTimestamps;
+    // Revived-candidate cursor guard (review 6315242773 #2): a
+    // capture-only candidate confirmed at dispatch opened a position
+    // later bars in this batch modeled without it, so its exits were
+    // never evaluated. Hold the cursor at its fill bar and mark every
+    // later evaluated bar exit-only — the next iteration re-evaluates
+    // those candles' held exits (now including the revived rung)
+    // without re-admitting entries or re-consuming pause bars, while
+    // this iteration's confirmed closes still book below.
+    const remainingMarkers = remainingExitOnlyAfterCommit(
+      state,
+      processedBarTimestamps,
+    );
+    const commit = ladderCommitCursor(
+      candles,
+      processedThrough,
+      liveResult,
+      remainingMarkers,
+      processedBarTimestamps,
+    );
     const nextState: LadderPaperState = {
       ...workingToState(
         options,
         w,
-        processedThrough?.timestamp ?? state.lastTimestamp,
+        commit.commitThrough?.timestamp ?? state.lastTimestamp,
         state,
       ),
-      exitOnlyCandles: remainingExitOnlyAfterCommit(
-        state,
-        processedBarTimestamps,
-      ),
+      exitOnlyCandles: commit.exitOnlyCandles,
     };
     const bookingHold = yield* bookLadderIterationCloses(
       repo,

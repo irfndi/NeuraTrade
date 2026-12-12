@@ -255,6 +255,9 @@ interface LadderStateJson {
    *  recovery rows are already consumed); each is cleared only once its
    *  candle actually commits. */
   readonly exitOnlyCandles?: readonly number[];
+  /** Candle timestamps whose carried pause bar a recovery replay
+   *  already consumed (review 6315242773 #3); absent on legacy rows. */
+  readonly pauseConsumedCandles?: readonly number[];
 }
 
 /** Normalize the persisted exit-only candle set: finite timestamps,
@@ -2522,96 +2525,7 @@ export class PaperTradingRepositorySQLite implements PaperTradingRepositoryServi
         // JS today (UTC ISO) matches SQLite date('now') without consulting
         // two clocks; callers may pin a day for tests/replays.
         const dateKey = (date ?? new Date()).toISOString().slice(0, 10);
-        // Half-open UTC day range bounds (#13 above): indexed predicate,
-        // writers store ISO UTC closed_at. Bind both reads identically.
-        const dayStart = `${dateKey}T00:00:00.000Z`;
-        const nextDayStart = `${new Date(Date.parse(dayStart) + 86_400_000).toISOString().slice(0, 10)}T00:00:00.000Z`;
-        // Pool scope (finding 8): baseline and PnL must measure the SAME
-        // account. A pool key reads only its own ledger — Flow's guard
-        // must not see a Grid gain offset its flow loss, and the ladder
-        // guard must see its own ladder ledger (previously excluded).
-        // Omitted pool keeps the legacy aggregate for reporting callers.
-        const scoped = normalizeCapitalPool(pool);
-        const readPnlRows = (
-          table: string,
-          members?: readonly LadderPoolMember[],
-          pool?: string,
-        ): Decimal => {
-          // Per-watchlist ladder pools sum only trades BOOKED under
-          // that exact pool (review 6310298142 #5; member partitions
-          // review 6309770193 #1) via the bounded json_each scope (#9).
-          const filter =
-            members === undefined || pool === undefined
-              ? undefined
-              : ladderMemberFilter(pool, members);
-          const rows = this.db
-            .query(
-              `SELECT COALESCE(pnl_decimal, CAST(pnl AS TEXT)) AS pnl_value
-               FROM ${table} WHERE closed_at >= ? AND closed_at < ?${filter === undefined ? "" : ` AND (${filter.clause})`}`,
-            )
-            .all(
-              dayStart,
-              nextDayStart,
-              ...(filter === undefined ? [] : filter.params),
-            ) as Array<{ pnl_value: string }>;
-          return rows.reduce(
-            (total, row) => total.plus(new Decimal(row.pnl_value)),
-            money(0),
-          );
-        };
-        const readGridPnl = (): Decimal => {
-          const rows = this.db
-            .query(
-              `SELECT
-                 COALESCE(capital_after_decimal, CAST(capital_after AS TEXT)) AS capital_after_value,
-                 COALESCE(capital_before_decimal, CAST(capital_before AS TEXT)) AS capital_before_value
-               FROM grid_paper_trades
-               WHERE closed_at >= ? AND closed_at < ?`,
-            )
-            .all(dayStart, nextDayStart) as Array<{
-            capital_after_value: string;
-            capital_before_value: string;
-          }>;
-          return rows.reduce(
-            (total, row) =>
-              total
-                .plus(new Decimal(row.capital_after_value))
-                .minus(new Decimal(row.capital_before_value)),
-            money(0),
-          );
-        };
-        if (scoped !== undefined) {
-          if (scoped === "grid") return readGridPnl();
-          // Per-account flow scope (#13): only this exchange+symbol
-          // account's realized PnL, matching its own day anchor.
-          const flowAccount = flowPoolAccount(scoped);
-          if (flowAccount !== undefined) {
-            const rows = this.db
-              .query(
-                `SELECT COALESCE(pnl_decimal, CAST(pnl AS TEXT)) AS pnl_value
-                 FROM flow_trades
-                 WHERE closed_at >= ? AND closed_at < ? AND exchange = ? AND symbol = ?`,
-              )
-              .all(
-                dayStart,
-                nextDayStart,
-                flowAccount.exchange,
-                flowAccount.symbol,
-              ) as Array<{ pnl_value: string }>;
-            return rows.reduce(
-              (total, row) => total.plus(new Decimal(row.pnl_value)),
-              money(0),
-            );
-          }
-          return readPnlRows(
-            capitalPoolTradeTable(scoped),
-            ladderPoolMembers(scoped),
-            scoped,
-          );
-        }
-        return readGridPnl()
-          .plus(readPnlRows("paper_trades"))
-          .plus(readPnlRows("flow_trades"));
+        return this.todayRealizedPnlSync(dateKey, pool);
       },
       catch: (err) =>
         new PaperTradingRepositoryError(
@@ -2619,6 +2533,101 @@ export class PaperTradingRepositorySQLite implements PaperTradingRepositoryServi
           err,
         ),
     });
+  }
+
+  /** Synchronous scoped booked-PnL read for one UTC day (the body of
+   *  getTodayRealizedPnl, shared with the start-of-day derivation). */
+  private todayRealizedPnlSync(dateKey: string, pool?: string): Decimal {
+    // Half-open UTC day range bounds (#13 above): indexed predicate,
+    // writers store ISO UTC closed_at. Bind both reads identically.
+    const dayStart = `${dateKey}T00:00:00.000Z`;
+    const nextDayStart = `${new Date(Date.parse(dayStart) + 86_400_000).toISOString().slice(0, 10)}T00:00:00.000Z`;
+    // Pool scope (finding 8): baseline and PnL must measure the SAME
+    // account. A pool key reads only its own ledger — Flow's guard
+    // must not see a Grid gain offset its flow loss, and the ladder
+    // guard must see its own ladder ledger (previously excluded).
+    // Omitted pool keeps the legacy aggregate for reporting callers.
+    const scoped = normalizeCapitalPool(pool);
+    const readPnlRows = (
+      table: string,
+      members?: readonly LadderPoolMember[],
+      pool?: string,
+    ): Decimal => {
+      // Per-watchlist ladder pools sum only trades BOOKED under
+      // that exact pool (review 6310298142 #5; member partitions
+      // review 6309770193 #1) via the bounded json_each scope (#9).
+      const filter =
+        members === undefined || pool === undefined
+          ? undefined
+          : ladderMemberFilter(pool, members);
+      const rows = this.db
+        .query(
+          `SELECT COALESCE(pnl_decimal, CAST(pnl AS TEXT)) AS pnl_value
+               FROM ${table} WHERE closed_at >= ? AND closed_at < ?${filter === undefined ? "" : ` AND (${filter.clause})`}`,
+        )
+        .all(
+          dayStart,
+          nextDayStart,
+          ...(filter === undefined ? [] : filter.params),
+        ) as Array<{ pnl_value: string }>;
+      return rows.reduce(
+        (total, row) => total.plus(new Decimal(row.pnl_value)),
+        money(0),
+      );
+    };
+    const readGridPnl = (): Decimal => {
+      const rows = this.db
+        .query(
+          `SELECT
+                 COALESCE(capital_after_decimal, CAST(capital_after AS TEXT)) AS capital_after_value,
+                 COALESCE(capital_before_decimal, CAST(capital_before AS TEXT)) AS capital_before_value
+               FROM grid_paper_trades
+               WHERE closed_at >= ? AND closed_at < ?`,
+        )
+        .all(dayStart, nextDayStart) as Array<{
+        capital_after_value: string;
+        capital_before_value: string;
+      }>;
+      return rows.reduce(
+        (total, row) =>
+          total
+            .plus(new Decimal(row.capital_after_value))
+            .minus(new Decimal(row.capital_before_value)),
+        money(0),
+      );
+    };
+    if (scoped !== undefined) {
+      if (scoped === "grid") return readGridPnl();
+      // Per-account flow scope (#13): only this exchange+symbol
+      // account's realized PnL, matching its own day anchor.
+      const flowAccount = flowPoolAccount(scoped);
+      if (flowAccount !== undefined) {
+        const rows = this.db
+          .query(
+            `SELECT COALESCE(pnl_decimal, CAST(pnl AS TEXT)) AS pnl_value
+                 FROM flow_trades
+                 WHERE closed_at >= ? AND closed_at < ? AND exchange = ? AND symbol = ?`,
+          )
+          .all(
+            dayStart,
+            nextDayStart,
+            flowAccount.exchange,
+            flowAccount.symbol,
+          ) as Array<{ pnl_value: string }>;
+        return rows.reduce(
+          (total, row) => total.plus(new Decimal(row.pnl_value)),
+          money(0),
+        );
+      }
+      return readPnlRows(
+        capitalPoolTradeTable(scoped),
+        ladderPoolMembers(scoped),
+        scoped,
+      );
+    }
+    return readGridPnl()
+      .plus(readPnlRows("paper_trades"))
+      .plus(readPnlRows("flow_trades"));
   }
 
   getStartOfDayCapital(
@@ -2642,13 +2651,22 @@ export class PaperTradingRepositorySQLite implements PaperTradingRepositoryServi
           start_capital_value: string;
         } | null;
         if (row) return new Decimal(row.start_capital_value);
-        // No trade yet today, so no row: the capital in hand IS the day's
-        // opening capital. The row is written by the first trade's recording
-        // path (ensureStartOfDayCapital) with the capital BEFORE that trade --
-        // writing it here instead made the baseline depend on which engine
-        // happened to ask first, so a loss before that moment vanished from
-        // the daily-loss limit (state-machines.md RISK-03c).
-        return currentCapital;
+        // No stored anchor: derive the day opening from the booked
+        // capital in hand minus today's BOOKED PnL for this pool
+        // (review 6315242773 #7). Returning the capital unchanged
+        // compared the first pending loss of the day against a
+        // post-model balance that already deducted a modeled close
+        // (99.45), shrinking a 2% threshold below the confirmed loss
+        // (1.99) that the true opening (100) allows. Callers pass
+        // BOOKED capital (the ladder executor passes its pre-batch
+        // snapshot, never the post-modeling balance; pending closes
+        // are not booked and never enter this subtraction). When no
+        // trade booked today the subtraction is zero and the capital
+        // in hand IS the opening, as before. The anchor row itself is
+        // still written only by the first trade's recording path
+        // (ensureStartOfDayCapital) — writing it here made the
+        // baseline depend on which engine asked first (RISK-03c).
+        return currentCapital.minus(this.todayRealizedPnlSync(dateKey, pool));
       },
       catch: (err) =>
         new PaperTradingRepositoryError(
@@ -2900,6 +2918,9 @@ export class PaperTradingRepositorySQLite implements PaperTradingRepositoryServi
           generationStartedAt: parsed.generationStartedAt,
           checkpointRevision: parsed.checkpointRevision,
           exitOnlyCandles: mergeExitOnlyCandles(parsed.exitOnlyCandles),
+          pauseConsumedCandles: mergeExitOnlyCandles(
+            parsed.pauseConsumedCandles,
+          ),
         };
       },
       catch: (err) =>
@@ -3050,6 +3071,10 @@ export class PaperTradingRepositorySQLite implements PaperTradingRepositoryServi
         ...(state.exitOnlyCandles ?? []),
         ...(stored.exitOnlyCandles ?? []),
       ]),
+      pauseConsumedCandles: mergeExitOnlyCandles([
+        ...(state.pauseConsumedCandles ?? []),
+        ...(stored.pauseConsumedCandles ?? []),
+      ]),
     };
   }
 
@@ -3060,47 +3085,45 @@ export class PaperTradingRepositorySQLite implements PaperTradingRepositoryServi
    *  and a replay-merging write preserves the checkpoint revision it
    *  carried. `updated_at` still mirrors the state's own timestamp. */
   private upsertLadderStateRow(state: LadderPaperState): void {
-    const existing = this.db
-      .query(
-        `SELECT state_json FROM ladder_paper_state
-         WHERE exchange = ? AND symbol = ? AND timeframe = ?`,
-      )
-      .get(state.exchange, state.symbol, state.timeframe) as {
-      state_json: string;
-    } | null;
-    let storedRevision = 0;
-    if (existing !== null) {
-      try {
-        const parsed = parseJsonColumn<LadderStateJson>(
-          existing.state_json,
-          "ladder_paper_state.state_json",
-        );
-        if (
-          parsed.checkpointRevision !== undefined &&
-          Number.isFinite(parsed.checkpointRevision)
-        ) {
-          storedRevision = parsed.checkpointRevision;
-        }
-      } catch {
-        storedRevision = 0;
-      }
-    }
-    const nextRevision =
-      Math.max(storedRevision, state.checkpointRevision ?? 0) + 1;
+    // Atomic revision assignment (review 6315242773 #8): the next
+    // revision is computed INSIDE the single upsert statement —
+    // max(stored, incoming) + 1 via json_extract on the stored row —
+    // never from a separate SELECT. Two smoke runs sharing one
+    // NEURATRADE_HOME (separate connections/processes) that both read
+    // revision 4 can no longer both write revision 5: the second
+    // statement observes the first's stored 5 and advances to 6. The
+    // INSERT arm carries incoming + 1 (no stored row); a corrupt
+    // stored JSON (`json_valid` guard) falls back to incoming + 1,
+    // matching the previous read-failure tolerance.
+    const incomingRevision = state.checkpointRevision ?? 0;
     this.db
       .query(
         `INSERT INTO ladder_paper_state (exchange, symbol, timeframe, state_json, updated_at)
          VALUES (?, ?, ?, ?, ?)
          ON CONFLICT(exchange, symbol, timeframe) DO UPDATE SET
-           state_json = excluded.state_json,
+           state_json = json_set(
+             excluded.state_json,
+             '$.checkpointRevision',
+             CASE
+               WHEN NOT json_valid(ladder_paper_state.state_json) THEN ? + 1
+               WHEN COALESCE(json_extract(ladder_paper_state.state_json, '$.checkpointRevision'), 0) > ?
+                 THEN CAST(json_extract(ladder_paper_state.state_json, '$.checkpointRevision') AS INTEGER) + 1
+               ELSE ? + 1
+             END),
            updated_at = excluded.updated_at`,
       )
       .run(
         state.exchange,
         state.symbol,
         state.timeframe,
-        JSON.stringify({ ...state, checkpointRevision: nextRevision }),
+        JSON.stringify({
+          ...state,
+          checkpointRevision: incomingRevision + 1,
+        }),
         state.updatedAt.toISOString(),
+        incomingRevision,
+        incomingRevision,
+        incomingRevision,
       );
   }
 

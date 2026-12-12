@@ -377,6 +377,16 @@ export interface LadderPaperState {
    *  candle's commit; each timestamp is removed only when a commit
    *  actually processes that candle. */
   readonly exitOnlyCandles?: readonly number[];
+  /**
+   * Candle timestamps whose carried pause bar was already consumed by a
+   * recovery replay booking (review 6315242773 #3): two recovery rows
+   * for the same candle must consume ONE bar between them (a normal
+   * commit decrements once per processed paused bar), so replay checks
+   * this set before decrementing again. Written in the same booking
+   * transaction as the replayed state; pruned once the cursor passes
+   * the candle.
+   */
+  readonly pauseConsumedCandles?: readonly number[];
 }
 
 /**

@@ -1,5 +1,8 @@
 import { describe, expect, it, setSystemTime } from "bun:test";
 import { Database } from "bun:sqlite";
+import { mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { Effect } from "effect";
 import { money } from "../utils/money.js";
 import { makeCircuitBreakerService } from "../risk/circuit-breaker.js";
@@ -1071,6 +1074,190 @@ describe("PaperTradingRepositorySQLite", () => {
       await Effect.runPromise(repository.listPendingBreakerNotifications()),
     ).toHaveLength(1);
     db.close();
+  });
+
+  // Review 6315242773 #7 (repository layer): with no stored anchor,
+  // getStartOfDayCapital derives the opening from the booked capital
+  // in hand minus today's BOOKED PnL for the pool — returning the
+  // capital unchanged compared a pending loss against a post-close
+  // balance (98.01) instead of the day opening (100).
+  it("derives day opening from booked cash minus booked PnL when no anchor exists", async () => {
+    const db = new Database(":memory:");
+    const repository = new PaperTradingRepositorySQLite(db);
+    await Effect.runPromise(repository.ensureTables());
+    const options: LadderPaperTradingOptions = {
+      exchange: "bybit-futures",
+      symbol: "ENA/USDT:USDT",
+      timeframe: "15m",
+      rungs: 2,
+      gridStepPct: 1,
+      gridMaxGrids: 5,
+      gridPauseAfterLossBars: 0,
+      feePct: 0.05,
+      slippageBps: 0,
+      initialCapital: 100,
+      trendFilterPeriod: 0,
+      leverage: 1,
+    };
+    const pool = "ladder:bybit-futures:ENA/USDT:USDT:15m";
+    const closedAt = new Date("2026-08-20T00:15:00.000Z");
+    const trade: LadderPaperTrade = {
+      id: "ladder-opening-1",
+      exchange: options.exchange,
+      symbol: options.symbol,
+      timeframe: options.timeframe,
+      side: "long",
+      rungIndex: 1,
+      entryPrice: money("100"),
+      exitPrice: money("99"),
+      capitalBefore: money("100"),
+      capitalAfter: money("98.01"),
+      pnl: money("-1.99"),
+      pnlPct: money("-1.99"),
+      exitReason: "stop",
+      openedAt: new Date("2026-08-20T00:00:00.000Z"),
+      closedAt,
+    };
+    await Effect.runPromise(
+      repository.recordLadderClose(
+        {
+          ...freshLadderState(options),
+          capital: money("98.01"),
+          lastTimestamp: closedAt,
+          updatedAt: closedAt,
+        },
+        [trade],
+        money("-1.99"),
+        "ladder:ladder-opening-1",
+        undefined,
+        money("100"),
+        pool,
+      ),
+    );
+    // Stored anchor is authoritative.
+    expect(
+      (
+        await Effect.runPromise(
+          repository.getStartOfDayCapital(closedAt, money("98.01"), pool),
+        )
+      ).toString(),
+    ).toBe("100");
+    // Legacy/missing anchor: derivation from booked cash minus the
+    // day's booked PnL restores the same opening.
+    db.run("DELETE FROM paper_start_of_day_capital");
+    expect(
+      (
+        await Effect.runPromise(
+          repository.getStartOfDayCapital(closedAt, money("98.01"), pool),
+        )
+      ).toString(),
+    ).toBe("100");
+    // A day with no booked trades derives unchanged.
+    const nextDay = new Date("2026-08-21T00:15:00.000Z");
+    expect(
+      (
+        await Effect.runPromise(
+          repository.getStartOfDayCapital(nextDay, money("98.01"), pool),
+        )
+      ).toString(),
+    ).toBe("98.01");
+    db.close();
+  });
+
+  // Review 6315242773 #8: the checkpoint revision is assigned
+  // ATOMICALLY inside the upsert. Two connections on one home both
+  // carry incoming revision 4 against stored revision 4; connection
+  // B's save lands between connection A's read and write (injected
+  // at the SELECT). A read-then-write upsert lets both writes land
+  // revision 5; the atomic form advances the second to 6.
+  it("assigns checkpoint revisions atomically across two connections", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "neuratrade-ladder-atomic-"));
+    const dbPath = join(dir, "ladder-atomic.db");
+    const dbA = new Database(dbPath);
+    const dbB = new Database(dbPath);
+    dbA.run("PRAGMA busy_timeout = 5000");
+    dbB.run("PRAGMA busy_timeout = 5000");
+    const repoA = new PaperTradingRepositorySQLite(dbA);
+    const repoB = new PaperTradingRepositorySQLite(dbB);
+    await Effect.runPromise(repoA.ensureTables());
+    await Effect.runPromise(repoB.ensureTables());
+    const options: LadderPaperTradingOptions = {
+      exchange: "bybit-futures",
+      symbol: "ENA/USDT:USDT",
+      timeframe: "15m",
+      rungs: 2,
+      gridStepPct: 1,
+      gridMaxGrids: 5,
+      gridPauseAfterLossBars: 0,
+      feePct: 0.05,
+      slippageBps: 0,
+      initialCapital: 100,
+      trendFilterPeriod: 0,
+      leverage: 1,
+    };
+    const updatedAt = new Date("2026-08-20T00:15:00.000Z");
+    const base = freshLadderState(options);
+    // Four saves establish stored revision 4.
+    for (let i = 1; i <= 4; i++) {
+      await Effect.runPromise(repoA.saveLadderState({ ...base, updatedAt }));
+    }
+    const stateA: LadderPaperState = {
+      ...base,
+      capital: money("200"),
+      checkpointRevision: 4,
+      updatedAt,
+    };
+    const stateB: LadderPaperState = {
+      ...base,
+      capital: money("300"),
+      checkpointRevision: 4,
+      updatedAt,
+    };
+    // Inject B's whole save between A's upsert read and write when
+    // the implementation reads first (pre-fix shape). The captured
+    // SELECT exhausts its cursor (.all) so no lock is held while B
+    // writes. The atomic implementation never SELECTs: B then runs
+    // after A below, and still must advance past A's revision.
+    let interleaved = false;
+    const origQuery = dbA.query.bind(dbA);
+    const wrappedQuery = ((sql: string) => {
+      const stmt = origQuery(sql);
+      if (
+        sql.includes("ladder_paper_state") &&
+        sql.trimStart().startsWith("SELECT")
+      ) {
+        return {
+          get: (...args: unknown[]) => {
+            const rows = stmt.all(...(args as never[])) as unknown[];
+            const row = rows[0] ?? null;
+            if (!interleaved) {
+              interleaved = true;
+              Effect.runSync(repoB.saveLadderState(stateB));
+            }
+            return row;
+          },
+          run: (...args: unknown[]) => stmt.run(...(args as never[])),
+          all: (...args: unknown[]) => stmt.all(...(args as never[])),
+        };
+      }
+      return stmt;
+    }) as typeof dbA.query;
+    Object.defineProperty(dbA, "query", {
+      value: wrappedQuery,
+      configurable: true,
+    });
+    await Effect.runPromise(repoA.saveLadderState(stateA));
+    if (!interleaved) {
+      Effect.runSync(repoB.saveLadderState(stateB));
+    }
+    const loaded = await Effect.runPromise(
+      repoB.getLadderState(options.exchange, options.symbol, options.timeframe),
+    );
+    // Stored 4 -> first writer 5 -> second writer 6 (never 5 twice).
+    expect(loaded?.checkpointRevision).toBe(6);
+    dbA.close();
+    dbB.close();
+    rmSync(dir, { recursive: true, force: true });
   });
 
   // PR #490 re-review finding 4: a catch-up batch spanning UTC midnight
