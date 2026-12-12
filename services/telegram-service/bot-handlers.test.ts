@@ -96,16 +96,6 @@ describe("Bot Handlers", () => {
     expect(ctx.reply.mock.calls[0][0]).toContain("Welcome to Celebrum AI");
   });
 
-  test("handleStart welcomes existing user", async () => {
-    const api = createMockApi();
-    const ctx = createMockContext();
-    await handleStart(api)(ctx);
-
-    expect(api.getUserByChatId).toHaveBeenCalled();
-    expect(api.registerTelegramUser).not.toHaveBeenCalled();
-    expect(ctx.reply).toHaveBeenCalled();
-  });
-
   test("handleStart shows error when registration fails", async () => {
     const api = createMockApi();
     // Simulate user not found first

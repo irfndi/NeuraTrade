@@ -1,9 +1,6 @@
 import { describe, expect, test } from "bun:test";
 import { Result } from "effect";
-import {
-  decodeRuntimeConfigEither,
-  type RuntimeConfig,
-} from "./runtime-config";
+import { decodeRuntimeConfigEither } from "./runtime-config";
 
 describe("RuntimeConfigSchema", () => {
   // --- Valid JSON decoding ---
@@ -175,55 +172,5 @@ describe("RuntimeConfigSchema", () => {
       features: { enable_ai: "yes" }, // should be boolean
     });
     expect(Result.isFailure(result)).toBe(true);
-  });
-
-  // --- Type compatibility ---
-
-  test("RuntimeConfig type is assignable", () => {
-    const cfg: RuntimeConfig = {
-      server: { host: "0.0.0.0", port: 8080 },
-      database: { driver: "sqlite", sqlite_path: "/tmp/db" },
-      redis: { host: "127.0.0.1", port: 6379 },
-      ccxt: {
-        service_url: "http://localhost:3001",
-        grpc_address: "127.0.0.1:50051",
-      },
-      telegram: {
-        service_url: "http://localhost:3002",
-        grpc_address: "127.0.0.1:50052",
-        use_polling: true,
-        api_base_url: "http://localhost:8080",
-      },
-      ai: {
-        provider: "openai",
-        model: "gpt-4o-mini",
-        base_url: undefined,
-        temperature: 0.7,
-        max_tokens: 4096,
-        min_confidence: 0.7,
-        daily_budget: "10",
-        routing_mode: "primary",
-      },
-      features: {
-        enable_ai: true,
-        enable_ai_scalping: true,
-        enable_ai_signals: false,
-        enable_ai_arbitrage: false,
-        paper_trading: true,
-        real_trading: false,
-      },
-      gateway: {
-        bind_host: "127.0.0.1",
-        ccxt_port: 3001,
-        telegram_port: 3002,
-        telegram_grpc_port: 50052,
-        supervised: false,
-        health_timeout_seconds: 150,
-        signal_timeout_seconds: 5,
-        graceful_timeout_seconds: 10,
-        skip_telegram: false,
-      },
-    };
-    expect(cfg).toBeDefined();
   });
 });

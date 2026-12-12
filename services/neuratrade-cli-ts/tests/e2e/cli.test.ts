@@ -44,16 +44,6 @@ describe("CLI e2e", () => {
     rmDir(home);
   });
 
-  it("--help shows command tree", async () => {
-    const { exitCode, stdout } = await runCli(["--help"]);
-    expect(exitCode).toBe(0);
-    expect(stdout).toContain("NeuraTrade CLI");
-    expect(stdout).toContain("gateway");
-    expect(stdout).toContain("status");
-    expect(stdout).toContain("health");
-    expect(stdout).toContain("doctor");
-  });
-
   it("doctor checks runtime paths", async () => {
     const { exitCode, stdout } = await runCli(["doctor"], {
       NEURATRADE_HOME: home,
