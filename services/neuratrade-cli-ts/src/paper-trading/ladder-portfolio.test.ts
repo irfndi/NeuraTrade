@@ -2,6 +2,9 @@ import { describe, expect, it } from "bun:test";
 import { money } from "../utils/money.js";
 import {
   allocateLadderPortfolioCapital,
+  effectiveLadderRebalanceCap,
+  ladderRebalanceEntriesBlocked,
+  missingLadderBookedMembers,
   planLadderPortfolioRebalance,
   summarizeLadderPortfolio,
 } from "./ladder-portfolio.js";
@@ -102,6 +105,38 @@ describe("ladder shared portfolio", () => {
     expect(plans.size).toBe(0);
   });
 
+  // Review 6309770193 #2/H: a member with no booked result this sweep
+  // must be reported missing so the account summary defers instead of
+  // publishing a partial member total.
+  it("reports members missing a booked sweep result", () => {
+    expect(missingLadderBookedMembers(["A", "B"], new Set(["A"]))).toEqual([
+      "B",
+    ]);
+    expect(missingLadderBookedMembers(["A", "B"], new Set(["A", "B"]))).toEqual(
+      [],
+    );
+    expect(missingLadderBookedMembers([], new Set())).toEqual([]);
+  });
+
+  // Review 6310298142 #4: an explicit watchlist repeating one ladder row
+  // must be rejected before allocation/dispatch — summing the same booked
+  // balance twice would double the daily-loss baseline, and dispatching
+  // both rows would trade the same partition twice.
+  it("rejects duplicate partition keys at allocation", () => {
+    expect(() =>
+      allocateLadderPortfolioCapital(
+        [{ key: "A" }, { key: "B" }, { key: "A" }],
+        "1000",
+      ),
+    ).toThrow(/duplicate/i);
+    expect(() =>
+      planLadderPortfolioRebalance(
+        [{ key: "A" }, { key: "A" }],
+        new Map([["A", money("500")]]),
+      ),
+    ).toThrow(/duplicate/i);
+  });
+
   it("rebalance respects explicit weights", () => {
     const plans = planLadderPortfolioRebalance(
       [
@@ -119,5 +154,50 @@ describe("ladder shared portfolio", () => {
     expect(plans.get("ENA")?.positionPct).toBe(100);
     // Above-target member sizes down to 12.5/26 ≈ 48%.
     expect(plans.get("GPS")?.positionPct).toBeCloseTo(48.0769, 3);
+  });
+
+  // Review 6311806578 #12, corrected by review 6312080197 #1: a DUE
+  // refresh deferred by incomplete coverage expires the existing
+  // plan — its stale caps must NOT size NEW entries (they can exceed
+  // the verified target once a missing member's balance moved).
+  // Entries block via the SEPARATE entriesBlocked flag until coverage
+  // returns and a fresh plan rebuilds; the cap itself keeps the
+  // plan's REAL stored percentage so held-rung close/unrealized PnL
+  // never zeroes. A never-built plan keeps base sizing.
+  it("blocks entries via flag (not cap 0) while a due rebalance plan is stale", () => {
+    const entries = [{ key: "A" }, { key: "B" }];
+    const plan = planLadderPortfolioRebalance(
+      entries,
+      new Map([
+        ["A", money("800")],
+        ["B", money("800")],
+      ]),
+    );
+    // Usable plan: verified caps apply (100% each at equal balances).
+    expect(effectiveLadderRebalanceCap(plan, false, "B")).toBe(100);
+    expect(ladderRebalanceEntriesBlocked(plan, false, "B")).toBe(false);
+    // Stale (due refresh deferred, e.g. A evicted at $400): the REAL
+    // stored cap still sizes held positions (100, never 0), while new
+    // entries are blocked by the flag.
+    expect(effectiveLadderRebalanceCap(plan, true, "B")).toBe(100);
+    expect(effectiveLadderRebalanceCap(plan, true, "A")).toBe(100);
+    expect(ladderRebalanceEntriesBlocked(plan, true, "B")).toBe(true);
+    expect(ladderRebalanceEntriesBlocked(plan, true, "A")).toBe(true);
+    // Coverage returns with A's new balance: rebuilt plan caps B at
+    // target 600/800 = 75% (the CR scenario's correct value) and the
+    // entry block clears.
+    const rebuilt = planLadderPortfolioRebalance(
+      entries,
+      new Map([
+        ["A", money("400")],
+        ["B", money("800")],
+      ]),
+    );
+    expect(effectiveLadderRebalanceCap(rebuilt, false, "B")).toBe(75);
+    expect(ladderRebalanceEntriesBlocked(rebuilt, false, "B")).toBe(false);
+    // Never-built plan: base sizing (no cap), no entry block.
+    expect(effectiveLadderRebalanceCap(new Map(), true, "B")).toBeUndefined();
+    expect(effectiveLadderRebalanceCap(new Map(), false, "B")).toBeUndefined();
+    expect(ladderRebalanceEntriesBlocked(new Map(), true, "B")).toBe(false);
   });
 });

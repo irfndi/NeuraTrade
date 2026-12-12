@@ -284,6 +284,31 @@ export interface LadderPaperRungState {
   readonly entryFillSource?: "live";
   readonly entryOrderId?: string;
   readonly entryFee?: Money;
+  /**
+   * Venue bracket (TP/SL via setTradingStop) not yet confirmed for this
+   * retained fill (review 6311103299): set when the confirmed entry is
+   * persisted BEFORE bracket attachment, cleared only after the venue
+   * accepts setTradingStop. A restart retries attachment for the
+   * still-held rung instead of skipping it as already-filled.
+   */
+  readonly bracketPending?: boolean;
+  /**
+   * Exact TP/SL prices first submitted with the venue bracket
+   * (review 6311517190 #2). Persisted with the entry checkpoint at the
+   * first attempt so a retry resends the same prices instead of
+   * recomputing them from the confirmed fill price.
+   */
+  readonly bracketTakeProfit?: number;
+  readonly bracketStopLoss?: number;
+  /**
+   * Position fraction (0..1 of capital for the whole ladder) in force when
+   * this rung FILLED. Held-rung realized/unrealized PnL sizes from this
+   * persisted value, never from the CURRENT maxPositionPct cap — a later
+   * cap of 0 (stale rebalance plan) must not zero a held rung's PnL.
+   * Absent on legacy rungs filled before this field existed (callers fall
+   * back to the current options fraction).
+   */
+  readonly positionFraction?: number;
 }
 
 /**
@@ -323,4 +348,63 @@ export interface LadderPaperState {
   /** Timestamp of the last processed candle (replay bookkeeping). */
   readonly lastTimestamp: Date | null;
   readonly updatedAt: Date;
+  /**
+   * Reseed generation (0 = original seeding). Incremented when a flat
+   * config-mismatch reseed replaces this state with fresh capital while
+   * historical trades are retained: pool-snapshot derivation must only
+   * count PnL booked under the CURRENT generation, or pre-reseed gains
+   * would be added to the reset balance. Absent on legacy rows (= 0).
+   */
+  readonly stateGeneration?: number;
+  /** ISO timestamp when the current generation was seeded. */
+  readonly generationStartedAt?: string;
+  /** Exit-only restriction for a recovered candle (review 6312368739
+   *  #7): epoch-ms of the candle partially consumed by a confirmed-close
+   *  replay whose cursor stayed pre-candle. Persisted with the replayed
+   *  state so the restriction survives failures between replay and the
+   *  candle's commit; cleared when that candle commits. */
+  readonly exitOnlyUntil?: number;
+}
+
+/**
+ * Durable close record for the Flow Ignition engine.
+ *
+ * The flow engine used to keep no trade history at all: `flow_trade_state`
+ * held the open position and its `capital` was never updated, so every risk
+ * check evaluated the untouched opening configuration and the daily-loss
+ * limit could not see flow PnL (state-machines.md RISK-03). One row per
+ * closed flow trade makes realized PnL and the trade count observable.
+ */
+export interface FlowTradeRecord {
+  readonly id: string;
+  readonly exchange: string;
+  readonly symbol: string;
+  readonly timeframe: string;
+  readonly side: "LONG" | "SHORT";
+  readonly entryPrice: number;
+  readonly exitPrice: number;
+  readonly qty: number;
+  readonly capitalBefore: number;
+  readonly capitalAfter: number;
+  readonly pnl: number;
+  readonly pnlPct: number;
+  readonly exitReason: "stop" | "emergency" | "time";
+  readonly openedAt: Date;
+  readonly closedAt: Date;
+  /**
+   * Exact Decimal strings for the monetary fields (PR #490 re-review
+   * finding 14): the REAL columns above are display/compat mirrors; every
+   * risk read prefers these TEXT columns so sub-cent PnL (e.g. -0.000000004)
+   * is not rounded to zero before the ledger sees it. Absent on legacy
+   * records — the repository falls back to the number's string form.
+   */
+  readonly entryPriceDecimal?: string;
+  readonly exitPriceDecimal?: string;
+  readonly qtyDecimal?: string;
+  readonly capitalBeforeDecimal?: string;
+  readonly capitalAfterDecimal?: string;
+  readonly pnlDecimal?: string;
+  readonly pnlPctDecimal?: string;
+  /** Confirmed venue close order identity (recovery/reconciliation). */
+  readonly exitOrderId?: string;
 }

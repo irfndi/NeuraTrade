@@ -271,6 +271,7 @@ function handlePaperScaleOut(
       exitPrice,
       options.scaleOutPct,
       currentCandle.timestamp,
+      state.capital,
     );
     const exitFee = exitPrice
       .times(scaleOut.trade.size)
@@ -333,6 +334,7 @@ function handlePaperClose(
       exitPrice,
       exitReason,
       currentCandle.timestamp,
+      state.capital,
     );
     const capital = state.capital.plus(trade.pnl).minus(exitFee);
     const peakCapital = Decimal.max(state.peakCapital, capital);
@@ -411,6 +413,7 @@ function openPaperEntry(
     }
     const tradesTodayCount = yield* services.repo.countTradesForDate(
       new Date(),
+      "paper",
     );
     const riskCheck = yield* services.riskGuard
       .check({
@@ -470,7 +473,9 @@ function openPaperEntry(
       fill,
       exitLevels,
     );
-    yield* services.repo.saveOpenPosition(newPosition);
+    // OD3: anchor today at the pre-fee capital in the same write that
+    // first changes shared capital (the fee deduction below).
+    yield* services.repo.saveOpenPosition(newPosition, state.capital, "paper");
     yield* services.repo.setPortfolio(capital, state.peakCapital);
     return {
       action: "opened" as const,
@@ -502,10 +507,17 @@ function processPaperMarket(
       toOrderBookMetrics(orderBook),
       options.composerConfig,
     );
-    const todayPnl = yield* services.repo.getTodayRealizedPnl();
+    // One date + the shared signal pool ("paper": spot and futures both
+    // transform portfolio id=1) for baseline and PnL alike (findings 1/8).
+    const iterationDate = new Date();
+    const todayPnl = yield* services.repo.getTodayRealizedPnl(
+      iterationDate,
+      "paper",
+    );
     const startOfDayCapital = yield* services.repo.getStartOfDayCapital(
-      new Date(),
+      iterationDate,
       capital,
+      "paper",
     );
     const state = { capital, peakCapital, todayPnl, startOfDayCapital };
     if (position) {

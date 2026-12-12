@@ -271,9 +271,42 @@ class InMemoryPaperRepository implements PaperTradingRepositoryService {
     return Effect.succeed(undefined);
   }
 
+  recordFlowClose() {
+    return Effect.void;
+  }
+
+  recordLadderTrades() {
+    return Effect.void;
+  }
+
+  recordLadderClose() {
+    return Effect.succeed([]);
+  }
+
+  listPendingBreakerNotifications() {
+    return Effect.succeed([]);
+  }
+
+  deleteBreakerNotification() {
+    return Effect.void;
+  }
+
   recordGridTrade(trade: GridPaperTrade) {
     return Effect.sync(() => {
       this.gridTrades.push(trade);
+    });
+  }
+
+  recordGridExit(trade: GridPaperTrade, state: GridPaperState) {
+    return Effect.sync(() => {
+      this.gridTrades.push(trade);
+      this.gridState = state;
+      return {
+        id: trade.id,
+        realizedPnl: trade.capitalAfter.minus(trade.capitalBefore),
+        startOfDayCapital: trade.capitalBefore,
+        date: trade.closedAt.toISOString().slice(0, 10),
+      };
     });
   }
 
@@ -354,7 +387,7 @@ class InMemoryKillSwitch implements KillSwitchService {
 class InMemoryCircuitBreaker implements CircuitBreakerService {
   constructor(private openState = false) {}
 
-  recordTradeResult(_realizedPnl: number) {
+  recordTradeResult(_realizedPnl: Decimal | number) {
     return Effect.void;
   }
 

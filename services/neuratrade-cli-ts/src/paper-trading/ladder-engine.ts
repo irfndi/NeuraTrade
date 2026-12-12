@@ -18,6 +18,7 @@
  */
 
 import { Effect, Option, Result } from "effect";
+import * as S from "effect/Schema";
 import {
   FuturesExchangeAdapter,
   type FuturesExchangeAdapterService,
@@ -50,6 +51,7 @@ import { Decimal, money, toNumber, type Money } from "../utils/money.js";
 import {
   PaperTradingRepository,
   PaperTradingRepositoryError,
+  type BreakerNotificationPending,
   type PaperTradingRepositoryService,
 } from "./repository.js";
 import {
@@ -116,6 +118,14 @@ export interface LadderPaperTradingOptions {
   readonly marginMode?: FuturesMarginMode;
   /** Position size fraction for live sizing (mirrors the grid cap). */
   readonly maxPositionPct?: number;
+  /**
+   * Block NEW entries (seeding + unfilled-rung fills) while held-rung
+   * exits still evaluate (review 6312080197 #1): the stale-rebalance-plan
+   * signal, kept SEPARATE from maxPositionPct so a stale plan never
+   * zeroes held-position sizing. ORed into the bar machine's
+   * entriesBlocked alongside the breaker/drain guards.
+   */
+  readonly entriesBlocked?: boolean;
   /** Risk limit cap on dynamic leverage (default 10x). */
   readonly maxLeverage?: number;
   /**
@@ -175,6 +185,51 @@ export interface LadderPaperTradingOptions {
   readonly maintenanceMarginRate?: number;
   /** Exchange contract constraints for orderable live sizing. */
   readonly contractSpecs?: ContractSizeSpec;
+  /**
+   * Combined watchlist account capital (sum of the per-symbol cash
+   * partitions, review 6309269704 #5). The scoped ladder PnL reads sum
+   * EVERY partition's trades, so the daily-loss denominator and the
+   * day anchor must be this combined capital — not one partition's
+   * capitalBefore, which would double-count the loss percent. Unset
+   * (single-symbol runs) = the partition IS the account.
+   */
+  readonly combinedDailyBaselineCapital?: Decimal | string | number;
+  /**
+   * Per-UTC-day combined opening cash, keyed by YYYY-MM-DD (review
+   * 6310298142 #6): a catch-up batch spanning midnight must anchor each
+   * day with ITS opening balance, not one scalar for every day. Days
+   * absent here fall back to the scalar (first day) or a
+   * repository-derived opening (previous anchor + booked PnL).
+   * Decimal/string values stay exact — never round-tripped via Number.
+   */
+  readonly combinedDailyBaselineByDate?: ReadonlyMap<
+    string,
+    Decimal | string | number
+  >;
+  /**
+   * Live combined-baseline resolver (review 6310696230): invoked at
+   * close-commit time so the anchor reflects pool state AFTER any
+   * sibling recovery replayed during this iteration — a value captured
+   * when the options were built goes stale while members run
+   * concurrently. Returns undefined when any member balance cannot be
+   * verified (fail closed: no substituted allocation). Takes
+   * precedence over the static fields above when set.
+   */
+  readonly combinedDailyBaselineProvider?: () => Effect.Effect<
+    LadderCombinedBaseline | undefined,
+    never,
+    never
+  >;
+  /**
+   * Daily-loss pool identity (review 6309770193 #1): the baseline anchor,
+   * daily PnL and trade count are scoped HERE, not the shared "ladder"
+   * pool, so two watchlists in one DB on the same UTC day never share an
+   * anchor or PnL total. The CLI passes "ladder-wl:<portfolioId>" for
+   * watchlists (member set encoded in the id — see repository
+   * ladderPoolMembers). Unset (single-symbol runs) derives the
+   * per-partition pool "ladder:<exchange>:<symbol>:<timeframe>".
+   */
+  readonly dailyLossPool?: string;
 }
 
 /** Milliseconds per candle for the given timeframe (default 15m). */
@@ -199,12 +254,25 @@ export interface LadderFillEvent {
   readonly fillPrice: number;
   /** Raw grid level (pre-slippage). */
   readonly level: number;
+  /** Grid step of the rung at fill time (review 6312080197 #5):
+   *  unsent-fill restoration geometry when neither snapshot nor
+   *  post-bar state still holds the rung. */
+  readonly step?: number;
   /**
    * Orderable quantity in base units resolved at fill time (contract-step
    * rounded when specs are available). The live executor places THIS size
    * and the rung persists it so the close sends the entry size.
    */
   readonly qty: number;
+  /** Bar timestamp at which this fill occurred (review 6312368739 #2):
+   *  rung-lifetime identity — a close belongs to THIS fill lifetime iff
+   *  its entryTimestamp equals this value, so an old rung and a newly
+   *  seeded rung sharing side+index never collide in one catch-up batch. */
+  readonly entryTimestamp?: number;
+  /** Entry-time position fraction (review 6312368739 #4): persisted in
+   *  the confirmed-entry checkpoint even when the model already closed
+   *  the rung on the same candle. */
+  readonly positionFraction?: number;
 }
 
 /** A rung close detected on one bar (target / stop / liquidation / max-hold). */
@@ -234,6 +302,10 @@ export interface LadderCloseEvent {
   readonly exitFee?: Money;
   readonly exitFilledQty?: number;
   readonly fillSource?: "live";
+  /** Entry-time position fraction carried from the rung (review
+   *  6312080197 #1): model-close reconciliation sizes from this, not
+   *  from the current options cap. */
+  readonly positionFraction?: number;
 }
 
 export interface LadderBarEvents {
@@ -261,7 +333,80 @@ export interface LadderPaperIterationResult {
   readonly unrealizedPnl?: number;
   /** Price used for the mark-to-market estimate. */
   readonly markPrice?: number;
+  /**
+   * Explicit booking discriminator (review 6309269704 #10): "unbooked"
+   * on every hold whose confirmed close is retained only in a recovery
+   * payload — the CLI must skip portfolio writes for these results
+   * instead of string-matching the note.
+   */
+  readonly bookingStatus?: "booked" | "unbooked";
   readonly note: string;
+}
+
+/** Resolved combined watchlist opening cash: scalar for the first day
+ *  of a batch plus optional per-UTC-day values (review 6310696230). */
+export interface LadderCombinedBaseline {
+  readonly capital?: Decimal | string | number;
+  readonly byDate?: ReadonlyMap<string, Decimal | string | number>;
+}
+
+interface ResolvedLadderBaselines {
+  readonly capital?: Decimal;
+  readonly byDate?: ReadonlyMap<string, Decimal>;
+}
+
+/**
+ * Resolve the combined baseline AT COMMIT TIME (review 6310696230): the
+ * provider (when configured) re-reads live member state now — after any
+ * sibling recovery replayed during this concurrent iteration — instead
+ * of a snapshot captured when the options were built. A provider
+ * failure resolves to "unverified" (both fields undefined), never a
+ * substituted allocation.
+ */
+function resolveLadderBaselines(
+  options: LadderPaperTradingOptions,
+): Effect.Effect<ResolvedLadderBaselines, never, never> {
+  return Effect.gen(function* () {
+    if (options.combinedDailyBaselineProvider !== undefined) {
+      const provided = yield* options
+        .combinedDailyBaselineProvider()
+        .pipe(Effect.result);
+      if (provided._tag === "Failure" || provided.success === undefined) {
+        return {};
+      }
+      return {
+        capital:
+          provided.success.capital === undefined
+            ? undefined
+            : money(provided.success.capital),
+        byDate: decimalBaselineMap(provided.success.byDate),
+      };
+    }
+    return {
+      capital:
+        options.combinedDailyBaselineCapital === undefined
+          ? undefined
+          : money(options.combinedDailyBaselineCapital),
+      byDate: decimalBaselineMap(options.combinedDailyBaselineByDate),
+    };
+  });
+}
+
+function decimalBaselineMap(
+  map: ReadonlyMap<string, Decimal | string | number> | undefined,
+): ReadonlyMap<string, Decimal> | undefined {
+  if (map === undefined) return undefined;
+  const byDate = new Map<string, Decimal>();
+  for (const [dateKey, value] of map) byDate.set(dateKey, money(value));
+  return byDate.size > 0 ? byDate : undefined;
+}
+
+/** Daily-loss pool for this partition (review 6309770193 #1). */
+function ladderDailyLossPool(options: LadderPaperTradingOptions): string {
+  return (
+    options.dailyLossPool ??
+    `ladder:${options.exchange}:${options.symbol}:${options.timeframe}`
+  );
 }
 
 /** Internal mutable working state mirroring the backtest's loop variables. */
@@ -311,6 +456,21 @@ function ladderFeeRates(opts: LadderPaperTradingOptions): LadderFeeRates {
   };
 }
 
+/** Position fraction for a HELD rung's accounting (review 6312080197
+ *  #1): the fraction persisted at FILL time wins over the current
+ *  options cap, so a later cap change (stale-plan 0, rebalance) can
+ *  never re-size — or zero — PnL for a position already open. Legacy
+ *  rungs without the persisted fraction fall back to the options cap. */
+function rungPositionFraction(
+  r: LadderPaperRungState,
+  opts: LadderPaperTradingOptions,
+): number {
+  if (r.positionFraction !== undefined && Number.isFinite(r.positionFraction)) {
+    return Math.max(0, Math.min(1, r.positionFraction));
+  }
+  return Math.max(0, Math.min(1, (opts.maxPositionPct ?? 100) / 100));
+}
+
 /** Close one rung at `exitPrice`, updating working capital (mirrors the
  *  backtest's closeRung, with Decimal money accounting) and recording the
  *  close event for the live executor. */
@@ -324,10 +484,7 @@ function closeRung(
   closedAt: Date,
 ): void {
   const leverage = Math.max(1, opts.leverage ?? 1);
-  const positionFraction = Math.max(
-    0,
-    Math.min(1, (opts.maxPositionPct ?? 100) / 100),
-  );
+  const positionFraction = rungPositionFraction(r, opts);
   const N = Math.max(1, Math.floor(opts.rungs ?? 1));
   const sizePerRung = positionFraction / N;
   const { makerFee, takerFee, crossFee } = ladderFeeRates(opts);
@@ -377,6 +534,7 @@ function closeRung(
     qty: r.filledQty,
     entryFee: r.entryFee,
     entryOrderId: r.entryOrderId,
+    positionFraction,
   });
 }
 
@@ -482,18 +640,16 @@ function estimateUnrealizedPnl(
 ): Decimal {
   if (!Number.isFinite(markPrice) || markPrice <= 0) return money(0);
   const leverage = Math.max(1, opts.leverage ?? 1);
-  const positionFraction = Math.max(
-    0,
-    Math.min(1, (opts.maxPositionPct ?? 100) / 100),
-  );
   const rungCount = Math.max(1, Math.floor(opts.rungs ?? 1));
-  const sizePerRung = positionFraction / rungCount;
   const estimatedExitFee = (opts.takerExitFeePct ?? opts.feePct ?? 0) / 100;
   const openRungs = [...w.longRungs, ...w.shortRungs].filter(
     (r) => r.filled && r.entryPrice > 0,
   );
   let pnl = money(0);
   for (const rung of openRungs) {
+    // Held-rung sizing is entry-time persisted (review 6312080197 #1):
+    // a current cap of 0 must not zero unrealized PnL.
+    const sizePerRung = rungPositionFraction(rung, opts) / rungCount;
     const priceReturn =
       rung.side === "long"
         ? (markPrice - rung.entryPrice) / rung.entryPrice
@@ -536,10 +692,7 @@ function fundingCostForRung(
     (closedAtMs - r.entryTimestamp) / FUNDING_INTERVAL_MS,
   );
   if (intervals <= 0) return money(0);
-  const positionFraction = Math.max(
-    0,
-    Math.min(1, (opts.maxPositionPct ?? 100) / 100),
-  );
+  const positionFraction = rungPositionFraction(r, opts);
   const notional = capitalBefore
     .times(positionFraction)
     .times(Math.max(1, opts.leverage ?? 1))
@@ -581,6 +734,14 @@ interface LadderBarContext {
   readonly trend: number;
   readonly chopGateActive: boolean;
   readonly onlyWithTrend: boolean;
+  /**
+   * Circuit breaker open: block ALL new risk (seeding and fills of unfilled
+   * rungs) while still evaluating exits for already-filled rungs
+   * (PR #490 finding 2). Threaded through advanceLadderBar, not read from
+   * the breaker service inside the pure bar machine, so backtests keep
+   * their own entry policy.
+   */
+  readonly entriesBlocked: boolean;
 }
 
 type LadderSide = "long" | "short";
@@ -639,6 +800,9 @@ function buildSideRungs(
 }
 
 function seedLadderSide(ctx: LadderBarContext, side: LadderSide): void {
+  // Breaker open: no new ladders are armed. Existing armed rungs stay as
+  // they are; fillLadderSide applies the same block to their fills.
+  if (ctx.entriesBlocked) return;
   const { w, candle, opts } = ctx;
   const rungs = sideRungs(w, side);
   if (rungs.some((rung) => rung.filled)) return;
@@ -695,13 +859,25 @@ function fillLadderSide(ctx: LadderBarContext, side: LadderSide): void {
       entryBar: ctx.barIndex,
       entryTimestamp: candle.timestamp.getTime(),
       filledQty: sized.qty.greaterThan(0) ? toNumber(sized.qty) : undefined,
+      // Entry-time sizing fraction (review 6312080197 #1): held-rung
+      // PnL sizes from this forever, independent of later cap changes.
+      positionFraction: Math.max(
+        0,
+        Math.min(1, (opts.maxPositionPct ?? 100) / 100),
+      ),
     };
     events.fills.push({
       rungIndex: rung.rungIndex,
       side,
       fillPrice,
       level: rung.level,
+      step: rung.step,
       qty: toNumber(sized.qty),
+      entryTimestamp: candle.timestamp.getTime(),
+      positionFraction: Math.max(
+        0,
+        Math.min(1, (opts.maxPositionPct ?? 100) / 100),
+      ),
     });
   }
 }
@@ -973,7 +1149,9 @@ function closeLadderTargets(ctx: LadderBarContext, side: LadderSide): void {
 
 function manageLadderSide(ctx: LadderBarContext, side: LadderSide): void {
   if (sideRungs(ctx.w, side).length === 0) return;
-  fillLadderSide(ctx, side);
+  // Breaker open: unfilled rungs must not fill (new risk), but filled rungs
+  // still take their stop/target/max-hold exits below (finding 2).
+  if (!ctx.entriesBlocked) fillLadderSide(ctx, side);
   const filled = sideRungs(ctx.w, side).filter((rung) => rung.filled);
   if (filled.length === 0) return;
   const riskExit = resolveLadderRiskExit(ctx, side, filled);
@@ -991,6 +1169,7 @@ function createLadderBarContext(
   opts: LadderPaperTradingOptions,
   events: MutableBarEvents,
   trendSeries: readonly number[] | null,
+  entriesBlocked: boolean = false,
 ): LadderBarContext | undefined {
   const candle = candles[i];
   const trendFilterPeriod = Math.max(0, opts.trendFilterPeriod ?? 0);
@@ -1019,6 +1198,7 @@ function createLadderBarContext(
       makeCausalSymbolStats(candles, opts.timeframe)(i).adx14 >=
         chopGateThreshold,
     onlyWithTrend: opts.onlyWithTrend ?? false,
+    entriesBlocked,
   };
 }
 
@@ -1034,6 +1214,12 @@ export function advanceLadderBar(
   i: number,
   opts: LadderPaperTradingOptions,
   trendSeries: readonly number[] | null = null,
+  /**
+   * Circuit breaker open: seeding and unfilled-rung fills are blocked for
+   * this bar; exits of already-filled rungs still evaluate. Defaults false
+   * so pure backtests (which have no breaker) are unchanged.
+   */
+  entriesBlocked: boolean = false,
 ): LadderBarEvents {
   const fills: LadderFillEvent[] = [];
   const closes: LadderCloseEvent[] = [];
@@ -1049,6 +1235,7 @@ export function advanceLadderBar(
     opts,
     events,
     trendSeries,
+    entriesBlocked,
   );
   if (!context) return { fills, closes };
   // Drawdown-peak re-anchor: a flat account blocked by realized drawdown
@@ -1115,6 +1302,8 @@ export function freshLadderState(
     conservativeIntrabar: options.conservativeIntrabar ?? true,
     lastTimestamp: null,
     updatedAt: new Date(),
+    stateGeneration: 0,
+    generationStartedAt: new Date().toISOString(),
   };
 }
 
@@ -1419,6 +1608,25 @@ interface LadderLiveEntry {
   readonly side: LadderSide;
   readonly rungIndex: number;
   readonly fill: FuturesOrderFill;
+  /** Fill lifetime identity (review 6312368739 #2): the bar timestamp
+   *  the confirmed entry filled at, matched against a close's
+   *  entryTimestamp so lifetimes sharing side+index never collide. */
+  readonly entryTimestamp?: number;
+  /** Entry-time position fraction from the fill event (#4). */
+  readonly positionFraction?: number;
+  /** Venue bracket attachment failed (review 6311517190 #4): the fill is
+   *  retained with bracketPending set; software exits still evaluate. */
+  readonly bracketPending?: boolean;
+  readonly bracketTakeProfit?: number;
+  readonly bracketStopLoss?: number;
+}
+
+/** Exact bracket prices submitted with a live entry (review 6311517190
+ *  #2): computed from the theoretical fill price ONCE, persisted in the
+ *  entry checkpoint, and resent verbatim on every retry. */
+interface LadderLiveBracket {
+  readonly takeProfit?: number;
+  readonly stopLoss?: number;
 }
 
 /** Confirmed venue fills for one bar: entries plus index-aligned exits. */
@@ -1430,6 +1638,28 @@ interface LadderLiveBarFills {
    * the paper model stands for that rung.
    */
   readonly exits: readonly (FuturesOrderFill | null)[];
+  /**
+   * Close indexes whose rung was never sent to the venue because an
+   * earlier entry's bracket attachment failed (review 6311806578 #2):
+   * their modeled closes are EXCLUDED from live accounting — no booked
+   * trade, no capital/win-loss effect — and the rung is restored
+   * unfilled.
+   */
+  readonly excludedCloseIndexes?: readonly number[];
+  /** Unfilled rung geometry to restore for excluded closes. */
+  readonly excludedRungs?: readonly LadderPaperRungState[];
+  /** Pre-bar side bases to restore alongside excluded rungs (review
+   *  6312080197 #5): the bar's modeled stop may have cleared the side
+   *  base to 0; a restored armed rung must keep its original base. */
+  readonly excludedSideBases?: LadderExcludedSideBases;
+}
+
+/** Side bases carried for excluded-rung restoration (review
+ *  6312080197 #5). Mutable during assembly inside the live executor;
+ *  exposed read-only through LadderLiveBarFills. */
+interface LadderExcludedSideBases {
+  long?: number;
+  short?: number;
 }
 
 /**
@@ -1452,9 +1682,30 @@ function executeLadderFillLive(
   productType: FuturesProductType,
   marginMode: FuturesMarginMode,
   gateway?: MarketDataGatewayService,
+  onConfirmedEntry?: (
+    fill: LadderFillEvent,
+    confirmed: FuturesOrderFill,
+    bracket?: LadderLiveBracket,
+  ) => Effect.Effect<
+    void,
+    ExchangeError | RiskError | PaperTradingRepositoryError | KillSwitchError,
+    never
+  >,
+  onBracketAttached?: (
+    fill: LadderFillEvent,
+    confirmed: FuturesOrderFill,
+  ) => Effect.Effect<
+    void,
+    ExchangeError | RiskError | PaperTradingRepositoryError | KillSwitchError,
+    never
+  >,
 ): Effect.Effect<
-  FuturesOrderFill,
-  ExchangeError | RiskError | PaperTradingRepositoryError,
+  {
+    readonly fill: FuturesOrderFill;
+    readonly bracketPending: boolean;
+    readonly bracket?: LadderLiveBracket;
+  },
+  ExchangeError | RiskError | PaperTradingRepositoryError | KillSwitchError,
   never
 > {
   return Effect.gen(function* () {
@@ -1478,16 +1729,36 @@ function executeLadderFillLive(
       1,
       ladderRungQty(w.capital, options, fillPrice).leverage,
     );
-    const tradesTodayCount = yield* repo.countTradesForDate(new Date());
-    const todayPnl = yield* repo
-      .getTodayRealizedPnl()
-      .pipe(Effect.orElseSucceed(() => money(0)));
+    // One date + this watchlist's pool for count, PnL and baseline alike
+    // (findings 8/11, review 6309770193 #1): the ladder guard previously
+    // read the aggregate (paper+grid+flow) against the ladder baseline
+    // while its own ladder ledger was excluded from the total; the pool
+    // is now per-watchlist so sibling watchlists never share the anchor
+    // or the PnL either.
+    const iterationDate = new Date();
+    const dailyPool = ladderDailyLossPool(options);
+    const tradesTodayCount = yield* repo.countTradesForDate(
+      iterationDate,
+      dailyPool,
+    );
+    // Fail closed (#4): a failed scoped PnL/count/baseline read aborts
+    // the entry (the bar rolls back in the caller) — zero is only for a
+    // successful read that reports no realized PnL. The iteration-level
+    // pre-check (guardLadderIteration) normally catches this BEFORE the
+    // bar loop so held-rung stops still execute this iteration (#3/C);
+    // this remains the backstop for a read that breaks between the two.
+    const todayPnl = yield* repo.getTodayRealizedPnl(iterationDate, dailyPool);
+    const resolvedBaseline = (yield* resolveLadderBaselines(options)).capital;
     yield* riskGuard.check({
       isLive: true,
       capital: toNumber(w.capital),
       peakCapital: toNumber(w.peak),
       startOfDayCapital: toNumber(
-        yield* repo.getStartOfDayCapital(new Date(), w.capital),
+        yield* repo.getStartOfDayCapital(
+          iterationDate,
+          resolvedBaseline ?? w.capital,
+          dailyPool,
+        ),
       ),
       dailyRealizedPnl: toNumber(todayPnl),
       tradesTodayCount,
@@ -1556,24 +1827,55 @@ function executeLadderFillLive(
         ),
       );
     }
-    if (adapter.setTradingStop !== undefined) {
-      const { takeProfit, stopLoss } = liveBracketPrices(
-        fill,
-        fillPrice,
-        options,
-      );
-      yield* adapter
+    // Persist the confirmed entry BEFORE attaching venue stops (review
+    // 6310696230): a crash during the setTradingStop wait must leave the
+    // retained fill durable, so the retry reconciles the bracket and
+    // never re-sends the entry order. The persisted rung carries
+    // bracketPending (6311103299): cleared ONLY after the venue accepts
+    // the bracket below — a crash or attachment failure leaves it set
+    // for the restart retry instead of an unprotected open position.
+    // Bracket prices are computed from the THEORETICAL fill price once,
+    // BEFORE the checkpoint, and persisted with it (review 6311517190
+    // #2): a retry resends these exact prices instead of recomputing
+    // them from the confirmed venue price after a restart.
+    const bracket =
+      adapter.setTradingStop !== undefined
+        ? liveBracketPrices(fill, fillPrice, options)
+        : undefined;
+    if (onConfirmedEntry !== undefined) {
+      yield* onConfirmedEntry(fill, confirmed, bracket);
+    }
+    let bracketPending = false;
+    const bracketLegs = bracketHasLeg(bracket) ? bracket : undefined;
+    if (adapter.setTradingStop !== undefined && bracketLegs !== undefined) {
+      const attached = yield* adapter
         .setTradingStop({
           symbol: options.symbol,
           productType,
           marginMode,
           side: fill.side,
-          takeProfit: money(takeProfit),
-          stopLoss: stopLoss === undefined ? undefined : money(stopLoss),
+          takeProfit: bracketLegMoney(bracketLegs.takeProfit),
+          stopLoss: bracketLegMoney(bracketLegs.stopLoss),
         })
         .pipe(Effect.result);
+      if (attached._tag === "Failure") {
+        // Software exits stay available (review 6311517190 #4): the
+        // retained entry stays durable with bracketPending set and its
+        // persisted prices; the caller continues to stop evaluation
+        // for this and every confirmed rung, blocks further entries,
+        // and retries attachment next iteration — never re-sending
+        // the entry order.
+        bracketPending = true;
+        yield* Effect.logWarning(
+          `[ladder] venue bracket attachment failed for confirmed rung ${fill.side} ${fill.rungIndex} (entry order ${confirmed.orderId}); fill retained protected by software exits, bracket retry next iteration: ${ladderLiveFailureReason(attached.failure)}`,
+        );
+        return { fill: confirmed, bracketPending, bracket };
+      }
     }
-    return confirmed;
+    if (onBracketAttached !== undefined) {
+      yield* onBracketAttached(fill, confirmed);
+    }
+    return { fill: confirmed, bracketPending, bracket };
   });
 }
 
@@ -1638,18 +1940,240 @@ function executeLadderCloseLive(
     return fill;
   });
 }
+/** Stamp the pending bracket marker (+ exact prices) onto the post-bar
+ *  working rung so the booked next state carries it (review 6311517190
+ *  #4). No-op unless the attachment failed; a rung the bar already
+ *  closed theoretically is gone from `w` — its booked close removes
+ *  the marker. */
+function stampPendingBracketOnLiveRung(
+  w: WorkingState,
+  fill: LadderFillEvent,
+  outcome: {
+    readonly bracketPending: boolean;
+    readonly bracket?: LadderLiveBracket;
+  },
+): void {
+  if (!outcome.bracketPending) return;
+  const list = fill.side === "long" ? w.longRungs : w.shortRungs;
+  const at = list.findIndex((r) => r.rungIndex === fill.rungIndex);
+  // Filled rungs only (review 6312368739 A8 fallout): after a same-bar
+  // modeled close the side may have RESEEDED an armed rung at this
+  // index — stamping the pending bracket onto that new lifetime
+  // produces a recovery payload validation rejects (marker on an
+  // unfilled rung) and would retry a bracket for a position that
+  // never filled.
+  if (at >= 0 && list[at]!.filled) {
+    list[at] = {
+      ...list[at],
+      bracketPending: true,
+      bracketTakeProfit: outcome.bracket?.takeProfit,
+      bracketStopLoss: outcome.bracket?.stopLoss,
+    };
+  }
+}
+
+/** Armed-unfilled clone of a never-sent fill's ORIGINAL rung geometry
+ *  (review 6312080197 #2/#5): prefer the PRE-BAR snapshot rung (armed
+ *  original step/level), then the post-bar theoretical rung (seeded
+ *  this bar), then the level-derived fallback. */
+function ladderRestoredArmedRung(
+  fill: LadderFillEvent,
+  snapshot: WorkingState,
+  w: WorkingState,
+  options: LadderPaperTradingOptions,
+): LadderPaperRungState {
+  const fromSnapshot = sideRungs(snapshot, fill.side).find(
+    (r) => r.rungIndex === fill.rungIndex,
+  );
+  const fromPostBar = sideRungs(w, fill.side).find(
+    (r) => r.rungIndex === fill.rungIndex,
+  );
+  const source = fromSnapshot ?? fromPostBar;
+  if (source === undefined) return ladderRestoredUnfilledRung(fill, options);
+  return {
+    ...source,
+    filled: false,
+    entryPrice: 0,
+    entryBar: 0,
+    entryTimestamp: 0,
+    filledQty: undefined,
+    entryFillSource: undefined,
+    entryOrderId: undefined,
+    entryFee: undefined,
+    bracketPending: undefined,
+    bracketTakeProfit: undefined,
+    bracketStopLoss: undefined,
+    positionFraction: undefined,
+  };
+}
+
+/** Unfilled rung geometry restored for a never-sent fill (review
+ *  6311806578 #2): seeded shape (entryPrice 0), step approximated from
+ *  the level like the other geometry fallbacks. */
+function ladderRestoredUnfilledRung(
+  fill: LadderFillEvent,
+  options: LadderPaperTradingOptions,
+): LadderPaperRungState {
+  return {
+    rungIndex: fill.rungIndex,
+    side: fill.side,
+    level: fill.level,
+    step: fill.step ?? fill.level * (options.gridStepPct / 100),
+    filled: false,
+    entryPrice: 0,
+    entryBar: 0,
+    entryTimestamp: 0,
+  };
+}
+
+/** Restoration geometry for EVERY unsent fill (review 6312080197
+ *  #2/#5): armed clones from the pre-bar snapshot (original
+ *  step/level) plus each affected side's original base — snapshot
+ *  base, else post-bar base, else derived from the restored rung. */
+interface UnsentRestoreGeometry {
+  readonly excludedRungs: LadderPaperRungState[];
+  readonly excludedSideBases: LadderExcludedSideBases;
+}
+
+function unsentRestoreGeometry(
+  unsentFills: readonly LadderFillEvent[],
+  snapshot: WorkingState,
+  w: WorkingState,
+  options: LadderPaperTradingOptions,
+): UnsentRestoreGeometry {
+  const excludedRungs = unsentFills.map((fill) =>
+    ladderRestoredArmedRung(fill, snapshot, w, options),
+  );
+  const excludedSideBases: LadderExcludedSideBases = {};
+  for (const side of ["long", "short"] as const) {
+    if (!unsentFills.some((fill) => fill.side === side)) continue;
+    const restored = excludedRungs.find((r) => r.side === side);
+    const derived =
+      restored !== undefined
+        ? side === "long"
+          ? restored.level + restored.rungIndex * restored.step
+          : restored.level - restored.rungIndex * restored.step
+        : 0;
+    const base =
+      sideBase(snapshot, side) > 0
+        ? sideBase(snapshot, side)
+        : sideBase(w, side) > 0
+          ? sideBase(w, side)
+          : derived;
+    if (base > 0) excludedSideBases[side] = base;
+  }
+  return { excludedRungs, excludedSideBases };
+}
+
+/** Rung-lifetime identity (review 6312368739 #2): side+index alone
+ *  collides when a catch-up batch closes an OLD long:1 on bar 1 and
+ *  seeds/fills a NEW long:1 on bar 2 — the new fill's unsent key must
+ *  never suppress the old position's venue exit. A fill and a close
+ *  share a lifetime iff side+index match AND (the fill carries its
+ *  bar timestamp) its entryTimestamp equals the close's. Fills
+ *  without a timestamp (legacy/test fixtures) fall back to the old
+ *  side+index match. */
+function fillMatchesCloseLifetime(
+  fill: LadderFillEvent,
+  close: LadderCloseEvent,
+): boolean {
+  if (fill.side !== close.side || fill.rungIndex !== close.rungIndex) {
+    return false;
+  }
+  if (fill.entryTimestamp === undefined) return true;
+  return fill.entryTimestamp === close.entryTimestamp;
+}
+
+function entryMatchesCloseLifetime(
+  entry: LadderLiveEntry,
+  close: LadderCloseEvent,
+): boolean {
+  if (entry.side !== close.side || entry.rungIndex !== close.rungIndex) {
+    return false;
+  }
+  if (close.entryOrderId !== undefined) {
+    return entry.fill.orderId === close.entryOrderId;
+  }
+  if (entry.entryTimestamp === undefined) return true;
+  return entry.entryTimestamp === close.entryTimestamp;
+}
+
+/** Close indexes whose rung was never sent (review 6312080197 #3):
+ *  knowable before the close loop so incremental recovery can skip
+ *  them exactly like final booking does. Matched by rung LIFETIME
+ *  (#2), never by side+index alone. */
+function upfrontExcludedCloseIndexes(
+  closes: readonly LadderCloseEvent[],
+  unsentFills: readonly LadderFillEvent[],
+): number[] {
+  const indexes: number[] = [];
+  for (let i = 0; i < closes.length; i++) {
+    if (
+      unsentFills.some((fill) => fillMatchesCloseLifetime(fill, closes[i]!))
+    ) {
+      indexes.push(i);
+    }
+  }
+  return indexes;
+}
+
+/** Money for a bracket leg, undefined when the leg is omitted. */
+function bracketLegMoney(
+  value: number | undefined,
+): ReturnType<typeof money> | undefined {
+  return value === undefined ? undefined : money(value);
+}
+
+/** True when a generated/persisted bracket carries at least one leg
+ *  worth sending to the venue (review 6312080197 #4). */
+function bracketHasLeg(bracket: LadderLiveBracket | undefined): boolean {
+  return (
+    bracket !== undefined &&
+    (bracket.takeProfit !== undefined || bracket.stopLoss !== undefined)
+  );
+}
+
 function executeLadderBarLive(
   fills: readonly LadderFillEvent[],
   closes: readonly LadderCloseEvent[],
   w: WorkingState,
+  snapshot: WorkingState,
   options: LadderPaperTradingOptions,
   adapter: FuturesExchangeAdapterService,
   riskGuard: RiskGuardService,
   repo: PaperTradingRepositoryService,
   gateway?: MarketDataGatewayService,
+  onConfirmedExit?: (
+    close: LadderCloseEvent,
+    fill: FuturesOrderFill,
+    index: number,
+    entries: readonly LadderLiveEntry[],
+    excludedCloseIndexes: readonly number[],
+  ) => Effect.Effect<
+    void,
+    ExchangeError | RiskError | PaperTradingRepositoryError,
+    never
+  >,
+  onConfirmedEntry?: (
+    fill: LadderFillEvent,
+    confirmed: FuturesOrderFill,
+    bracket?: LadderLiveBracket,
+  ) => Effect.Effect<
+    void,
+    ExchangeError | RiskError | PaperTradingRepositoryError | KillSwitchError,
+    never
+  >,
+  onBracketAttached?: (
+    fill: LadderFillEvent,
+    confirmed: FuturesOrderFill,
+  ) => Effect.Effect<
+    void,
+    ExchangeError | RiskError | PaperTradingRepositoryError | KillSwitchError,
+    never
+  >,
 ): Effect.Effect<
   LadderLiveBarFills,
-  ExchangeError | RiskError | PaperTradingRepositoryError,
+  ExchangeError | RiskError | PaperTradingRepositoryError | KillSwitchError,
   never
 > {
   return Effect.gen(function* () {
@@ -1661,7 +2185,11 @@ function executeLadderBarLive(
     const orderableFills = fills.filter((fill) => fill.qty > 0);
     const entries: LadderLiveEntry[] = [];
     for (const fill of orderableFills) {
-      const confirmed = yield* executeLadderFillLive(
+      // The persistence callback runs INSIDE executeLadderFillLive,
+      // right after the fill confirms and before venue stops attach
+      // (review 6310696230): a later rung's failure — or a crash during
+      // setTradingStop — must never discard an earlier venue fill.
+      const outcomeEff = yield* executeLadderFillLive(
         fill,
         w,
         options,
@@ -1671,15 +2199,103 @@ function executeLadderBarLive(
         productType,
         marginMode,
         gateway,
-      );
+        onConfirmedEntry,
+        onBracketAttached,
+      ).pipe(Effect.result);
+      if (
+        outcomeEff._tag === "Failure" &&
+        outcomeEff.failure instanceof RiskError
+      ) {
+        // Daily-trade-limit (or any pre-trade guard) rejection of THIS
+        // entry (review 6312368739 #1): suppress this entry and its
+        // dependent close, but do NOT abort the bar — a held rung's
+        // stop in the same candle must still execute below. Remaining
+        // fills stay unsent (the guard would reject them too) and are
+        // restored armed by the unsent-fill path.
+        yield* Effect.logWarning(
+          `[ladder] entry ${fill.side} rung ${fill.rungIndex} denied by risk guard (${ladderLiveFailureReason(outcomeEff.failure)}); entry suppressed, held-rung exits still execute`,
+        );
+        break;
+      }
+      if (outcomeEff._tag === "Failure")
+        return yield* Effect.fail(outcomeEff.failure);
+      const outcome = outcomeEff.success;
+      const confirmed = outcome.fill;
       entries.push({
         side: fill.side,
         rungIndex: fill.rungIndex,
         fill: confirmed,
+        entryTimestamp: fill.entryTimestamp,
+        positionFraction: fill.positionFraction,
+        bracketPending: outcome.bracketPending ? true : undefined,
+        bracketTakeProfit: outcome.bracketPending
+          ? outcome.bracket?.takeProfit
+          : undefined,
+        bracketStopLoss: outcome.bracketPending
+          ? outcome.bracket?.stopLoss
+          : undefined,
       });
+      stampPendingBracketOnLiveRung(w, fill, outcome);
+      if (outcome.bracketPending) {
+        // STOP submitting entries after the first bracket failure
+        // (review 6311806578 #2): the confirmed rung above still flows
+        // through software exits below, but later rungs this bar are
+        // never sent — sending another entry (whose own failure would
+        // abort the bar) must not delay those exits. Unsent rungs stay
+        // unfilled; their modeled closes are excluded in reconcile.
+        break;
+      }
     }
+    // Unsent fills are the SUFFIX never attempted (bracket-failure break
+    // or guard-denial break above): entries were pushed in fill order,
+    // so identity is positional — never reconstructed from side+index
+    // keys, which collide across rung lifetimes (#2).
+    const unsentFills = orderableFills.slice(entries.length);
+    // EVERY unsent fill is restored armed (review 6312080197 #2), not
+    // just fills with a modeled close: with no modeled close the
+    // theoretical fill would otherwise commit as filled and the next
+    // candle would skip its real entry (or later send a reduce-only
+    // order for a position never opened). Geometry comes from the
+    // pre-bar snapshot (#5); side bases likewise.
+    const { excludedRungs, excludedSideBases } = unsentRestoreGeometry(
+      unsentFills,
+      snapshot,
+      w,
+      options,
+    );
+    // Excluded close indexes are knowable BEFORE the close loop
+    // (#3): the incremental-recovery callback must skip them too.
+    const upfrontExcluded = upfrontExcludedCloseIndexes(closes, unsentFills);
     const exits: (FuturesOrderFill | null)[] = [];
-    for (const close of closes) {
+    // A close is only a real reduce-only order when the rung it reduces was
+    // actually filled. Rungs whose entry this bar skipped (qty 0, floor-
+    // unorderable) still produce a paper close event, and sending that close
+    // asks the venue to reduce a position that does not exist (Bitget 40020).
+    // The ordering below (all entries, then all closes) is what makes this
+    // safe today; the guard makes the dependency explicit so reordering or
+    // parallelising the loops cannot silently reintroduce it
+    // (state-machines.md RISK-05).
+    const excludedCloseIndexes: number[] = [];
+    for (let closeIndex = 0; closeIndex < closes.length; closeIndex++) {
+      const close = closes[closeIndex];
+      if (unsentFills.some((fill) => fillMatchesCloseLifetime(fill, close))) {
+        // Never sent to the venue (bracket-failure break above): exclude
+        // the modeled close from live accounting entirely (review
+        // 6311806578 #2) and restore the rung unfilled in reconcile.
+        // Restoration for ALL unsent fills (closes or not) was built
+        // above from the pre-bar snapshot (review 6312080197 #2/#5).
+        excludedCloseIndexes.push(closeIndex);
+        exits.push(null);
+        continue;
+      }
+      if (
+        fills.some((fill) => fillMatchesCloseLifetime(fill, close)) &&
+        !entries.some((entry) => entryMatchesCloseLifetime(entry, close))
+      ) {
+        // Ledger keeps the (zero-size) close; the venue gets no order.
+        exits.push(null);
+        continue;
+      }
       const confirmed = yield* executeLadderCloseLive(
         close,
         w,
@@ -1690,8 +2306,28 @@ function executeLadderBarLive(
         leverage,
       );
       exits.push(confirmed);
+      // Persist EACH confirmed rung exit incrementally, BEFORE the next
+      // rung's exit is attempted (finding 4): a later rung returning no
+      // fill must never discard an earlier confirmed fill — the callback
+      // recovery-persists it rung by rung, so even a crash mid-batch
+      // leaves every confirmed exit bookable on the next iteration.
+      if (confirmed !== null && onConfirmedExit !== undefined) {
+        yield* onConfirmedExit(
+          close,
+          confirmed,
+          closeIndex,
+          entries,
+          upfrontExcluded,
+        );
+      }
     }
-    return { entries, exits };
+    return {
+      entries,
+      exits,
+      excludedCloseIndexes,
+      excludedRungs,
+      excludedSideBases,
+    };
   });
 }
 
@@ -1719,6 +2355,7 @@ function ladderHoldResult(
   w?: WorkingState,
   markPrice?: number,
   options?: LadderPaperTradingOptions,
+  bookingStatus?: "booked" | "unbooked",
 ): LadderPaperIterationResult {
   const marked = w ?? stateToWorking(state);
   const result: LadderPaperIterationResult = {
@@ -1727,6 +2364,7 @@ function ladderHoldResult(
     peakCapital: toNumber(state.peakCapital),
     openRungs: openRungCount(marked),
     closedThisIteration: 0,
+    bookingStatus: bookingStatus ?? "booked",
     note,
   };
   if (markPrice === undefined || options === undefined) return result;
@@ -1757,8 +2395,15 @@ function forceReseedLadderState(
       candles._tag === "Success" && candles.success.length > 0
         ? candles.success[candles.success.length - 1].timestamp
         : new Date();
+    // Force-reseed KEEPS the generation (review 6312080197 #8): its
+    // force-close PnL is booked into the carried capital under the
+    // same generation, unlike the flat fresh-capital reseed below.
+    const keepGeneration = {
+      stateGeneration: previous.stateGeneration ?? 0,
+      generationStartedAt: previous.generationStartedAt,
+    };
     if (closePrice === null || closePrice <= 0) {
-      const state = freshLadderState(options);
+      const state = { ...freshLadderState(options), ...keepGeneration };
       yield* repo.saveLadderState(state);
       return { state };
     }
@@ -1785,23 +2430,44 @@ function forceReseedLadderState(
     w.shortBase = 0;
     const state: LadderPaperState = {
       ...freshLadderState(options),
+      ...keepGeneration,
       capital: w.capital,
       peakCapital: Decimal.max(w.peak, money(options.initialCapital)),
       totalWins: w.totalWins,
       totalLosses: w.totalLosses,
       lastTimestamp: previous.lastTimestamp,
     };
-    if (events.closes.length > 0 && repo.recordLadderTrades !== undefined) {
-      yield* repo.recordLadderTrades(
-        events.closes.map((close) => ladderTradeFromClose(options, close)),
-      );
-    }
     if (events.closes.length === 0) {
-      const freshState = freshLadderState(options);
+      const freshState = { ...freshLadderState(options), ...keepGeneration };
       yield* repo.saveLadderState(freshState);
       return { state: freshState };
     }
-    yield* repo.saveLadderState(state);
+    // One transaction (finding 3): the force-close rows, the re-seeded
+    // state, the day anchor, and the pending breaker notification commit
+    // together — a failure here leaves the stale ladder persisted so the
+    // next load retries the mismatch instead of losing the closes. The
+    // main loop's drain applies the pending notification to the breaker
+    // later this same iteration (services load after loadLadderState).
+    const trades = events.closes.map((close) =>
+      ladderTradeFromClose(options, close),
+    );
+    // Same combined baseline + pool as the ordinary close path (review
+    // 6309770193 #2/#6): a force-reseed close that is the day's first
+    // close anchors the day with the combined opening cash, not this
+    // partition's capitalBefore. The dated map rides along too
+    // (review 6310696230) — scalar-only here anchored the force-close
+    // day at the scalar before a normal close could use its dated value.
+    const resolvedBaselines = yield* resolveLadderBaselines(options);
+    yield* repo.recordLadderClose(
+      state,
+      trades,
+      w.capital.minus(previous.capital),
+      `ladder:${trades.map((t) => t.id).join("|")}`,
+      undefined,
+      resolvedBaselines.capital,
+      ladderDailyLossPool(options),
+      resolvedBaselines.byDate,
+    );
     return {
       state,
       earlyResult: {
@@ -1834,7 +2500,15 @@ function loadLadderState(
     }
     if (configMatchesLadderState(stored, options)) return { state: stored };
     if (isFlat(stored)) {
-      const state = freshLadderState(options);
+      // Flat reseed to FRESH capital (review 6312080197 #8): bump the
+      // generation and stamp its start so pool-snapshot derivation
+      // stops counting retained pre-reseed trades against the reset
+      // balance. Historical rows stay for reporting only.
+      const state: LadderPaperState = {
+        ...freshLadderState(options),
+        stateGeneration: (stored.stateGeneration ?? 0) + 1,
+        generationStartedAt: new Date().toISOString(),
+      };
       yield* repo.saveLadderState(state);
       return { state };
     }
@@ -1956,40 +2630,185 @@ function describeCloseFailure(
   return undefined;
 }
 
+/**
+ * entriesBlocked for the bar machine (#3/C): breaker/drain OR a failed
+ * entry-read probe suppresses seeding/fills while held-rung exits
+ * still evaluate and execute.
+ */
+function ladderEntriesBlocked(
+  guard: LadderGuardResult,
+  drainBlocked: boolean,
+  bracketBlocked?: boolean,
+): boolean {
+  return (
+    guard.breakerOpen ||
+    drainBlocked ||
+    bracketBlocked === true ||
+    guard.entryReadFailure !== undefined
+  );
+}
+
+interface LadderGuardResult {
+  readonly early: LadderPaperIterationResult | null;
+  readonly breakerOpen: boolean;
+  /** Scoped daily PnL/count/baseline read failure (review 6309770193
+   *  #3/C): new entries are blocked this iteration, but filled-rung
+   *  exits still evaluate — the bar machine receives entriesBlocked
+   *  instead of the executor aborting before any close is sent. */
+  readonly entryReadFailure?: string;
+}
+
+/** Entry block reason when a watchlist pool's combined opening balance
+ *  is unverified and no day anchor is stored (review 6310696230). */
+function watchlistBaselineBlock(
+  options: LadderPaperTradingOptions,
+  repo: PaperTradingRepositoryService,
+): Effect.Effect<string | undefined, never, never> {
+  return Effect.gen(function* () {
+    const pool = ladderDailyLossPool(options);
+    if (!pool.startsWith("ladder-wl:")) return undefined;
+    const resolved = yield* resolveLadderBaselines(options);
+    const todayKey = new Date().toISOString().slice(0, 10);
+    const hasTodayBaseline = resolved.byDate?.has(todayKey) ?? false;
+    if (resolved.capital !== undefined || hasTodayBaseline) return undefined;
+    const storedResult =
+      repo.getAnchoredStartOfDayCapital === undefined
+        ? null
+        : yield* repo
+            .getAnchoredStartOfDayCapital(new Date(), pool)
+            .pipe(Effect.result);
+    if (
+      storedResult === null ||
+      storedResult._tag === "Failure" ||
+      storedResult.success === null
+    ) {
+      return "combined watchlist baseline unverified (a member booked balance is unreadable) — new entries blocked until verified";
+    }
+    return undefined;
+  });
+}
+
 function guardLadderIteration(
   options: LadderPaperTradingOptions,
   state: LadderPaperState,
   w: WorkingState,
-  _repo: PaperTradingRepositoryService,
+  repo: PaperTradingRepositoryService,
   services: LadderOptionalServices,
-): Effect.Effect<
-  LadderPaperIterationResult | null,
-  CircuitBreakerError | KillSwitchError
-> {
+): Effect.Effect<LadderGuardResult, CircuitBreakerError | KillSwitchError> {
   return Effect.gen(function* () {
     if (
       Option.isSome(services.killSwitch) &&
       (yield* services.killSwitch.value.isEngaged())
     ) {
-      return ladderHoldResult(state, "ladder held: kill switch engaged", w);
+      return {
+        early: ladderHoldResult(state, "ladder held: kill switch engaged", w),
+        breakerOpen: false,
+      };
     }
-    if (
-      Option.isSome(services.circuitBreaker) &&
-      (yield* services.circuitBreaker.value.isOpen())
-    ) {
-      return ladderHoldResult(state, "ladder held: circuit breaker open", w);
+    // Entry-read pre-check (#3/C): probe the same scoped count/PnL/
+    // baseline reads the live fill guard performs, BEFORE the bar loop.
+    // A failure blocks seeding/fills via entriesBlocked while held-rung
+    // stops/targets still evaluate and execute this iteration — the
+    // executor used to discover the failure mid-bar and abort before
+    // any close, and the rollback then advanced the candle cursor past
+    // the unprocessed stop.
+    let entryReadFailure: string | undefined;
+    if (options.isLive === true) {
+      const probeDate = new Date();
+      const dailyPool = ladderDailyLossPool(options);
+      const countProbe = yield* repo
+        .countTradesForDate(probeDate, dailyPool)
+        .pipe(Effect.result);
+      const pnlProbe = yield* repo
+        .getTodayRealizedPnl(probeDate, dailyPool)
+        .pipe(Effect.result);
+      const resolvedBaseline = (yield* resolveLadderBaselines(options)).capital;
+      const baselineProbe = yield* repo
+        .getStartOfDayCapital(
+          probeDate,
+          resolvedBaseline ?? w.capital,
+          dailyPool,
+        )
+        .pipe(Effect.result);
+      for (const probe of [countProbe, pnlProbe, baselineProbe]) {
+        if (probe._tag === "Failure") {
+          entryReadFailure = probe.failure.reason;
+          break;
+        }
+      }
+    }
+    // Watchlist baseline verification (review 6310696230): a
+    // "ladder-wl:" pool with neither a verified combined opening
+    // balance nor a stored day anchor must not admit new entries —
+    // a close booked now would anchor the whole watchlist. Filled-rung
+    // exits still evaluate via entriesBlocked (entryReadFailure).
+    if (entryReadFailure === undefined) {
+      entryReadFailure = yield* watchlistBaselineBlock(options, repo);
+    }
+    // Pool-scoped latch (review 6310298142 #7): only a trip booked
+    // under THIS watchlist's pool blocks its entries; the kill switch
+    // above stays global.
+    // A failed isOpen read (e.g. the migration-stamp query, review
+    // 6312080197 #9) fails closed for ENTRIES without aborting the
+    // iteration: convert it to an entry block (breakerOpen +
+    // entryReadFailure) so candle fetching and held-rung stop
+    // evaluation still run this iteration, exactly like the
+    // post-fetch re-read below. The stamp error stays visible in
+    // entryReadFailure.
+    let breakerOpen = false;
+    if (Option.isSome(services.circuitBreaker)) {
+      const latch = yield* services.circuitBreaker.value
+        .isOpen(ladderDailyLossPool(options))
+        .pipe(Effect.result);
+      if (latch._tag === "Success") {
+        breakerOpen = latch.success;
+      } else {
+        breakerOpen = true;
+        entryReadFailure ??= latch.failure.reason;
+      }
+    }
+    if (entryReadFailure !== undefined && openRungCount(w) === 0) {
+      // Flat: nothing to manage, hold outright (entry fail-closed).
+      return {
+        early: ladderHoldResult(
+          state,
+          `ladder held: entry daily-risk read failed (${entryReadFailure}) — new entries blocked`,
+          w,
+        ),
+        breakerOpen,
+        entryReadFailure,
+      };
+    }
+    if (breakerOpen && openRungCount(w) === 0) {
+      // Flat: nothing to manage, so hold outright. With rungs open the
+      // breakerOpen flag rides into advanceLadderBar instead (finding 2):
+      // seeding/fills are blocked there, but filled-rung exits still run —
+      // the same posture as the grid engine (state-machines.md RISK-02: a
+      // daily loss limit must never keep a losing position open). The old
+      // flat-only check let the whole bar through, fills included, whenever
+      // any rung was open.
+      return {
+        early: ladderHoldResult(state, "ladder held: circuit breaker open", w),
+        breakerOpen,
+        entryReadFailure,
+      };
     }
     if (options.isLive === true) {
       const blockedUntil = agreementBlockedUntil.get(options.symbol) ?? 0;
       if (blockedUntil > Date.now()) {
-        return ladderHoldResult(
-          state,
-          "symbol blocked: trading terms not accepted (110126) — sign the agreement in the exchange UI",
-          w,
-        );
+        return {
+          early: ladderHoldResult(
+            state,
+            "symbol blocked: trading terms not accepted (110126) — sign the agreement in the exchange UI",
+            w,
+          ),
+          breakerOpen,
+          entryReadFailure,
+        };
       }
     }
-    return yield* guardOrphanPosition(options, state, w, services);
+    const orphan = yield* guardOrphanPosition(options, state, w, services);
+    return { early: orphan, breakerOpen, entryReadFailure };
   });
 }
 
@@ -2008,40 +2827,728 @@ function rollbackWorkingState(
   target.paused = snapshot.paused;
 }
 
+/**
+ * Persist ladder state with retries, then engage the kill switch.
+ *
+ * A confirmed venue fill whose state write never lands leaves a real position
+ * the ledger does not know about; the next bar cannot reconcile it and the
+ * orphan guard only recovers the "no rungs" case (state-machines.md L8).
+ * Mirrors the grid engine's saveGridStateWithRetry.
+ */
+function saveLadderStateWithRetry(
+  repo: PaperTradingRepositoryService,
+  killSwitch: Option.Option<KillSwitchService>,
+  state: LadderPaperState,
+  failReason: string,
+): Effect.Effect<boolean, KillSwitchError> {
+  return Effect.gen(function* () {
+    for (let attempt = 0; attempt < 3; attempt++) {
+      const saved = yield* repo.saveLadderState(state).pipe(Effect.result);
+      if (saved._tag === "Success") return true;
+      // Observable retries (review 6312368739 A7): never succeed silently
+      // after failed checkpoint saves.
+      yield* Effect.logWarning(
+        `[ladder] state save attempt ${attempt + 1} failed (${failReason}): ${saved.failure instanceof Error ? saved.failure.message : String(saved.failure)}`,
+      );
+      if (attempt < 2) yield* Effect.sleep(200 * (attempt + 1));
+    }
+    if (Option.isSome(killSwitch)) {
+      yield* killSwitch.value.engage(failReason);
+    }
+    return false;
+  });
+}
+
+/**
+ * Replay committed closes whose breaker notification never landed (crash or
+ * write failure after recordLadderClose's transaction). Runs before the
+ * guard reads isOpen, so a replayed loss is visible to this iteration's
+ * entry block. Idempotent by notification id (PR #490 findings 1 and 3).
+ */
+function drainPendingLadderBreakerNotifications(
+  repo: PaperTradingRepositoryService,
+  services: LadderOptionalServices,
+  pool?: string,
+): Effect.Effect<boolean, PaperTradingRepositoryError | CircuitBreakerError> {
+  return Effect.gen(function* () {
+    // FIFO, stop at first failure: returns entriesBlocked (true when a
+    // notification remains pending or delivery/cleanup failed). The caller
+    // must NOT abort on this: filled-rung exits still evaluate below.
+    if (Option.isNone(services.circuitBreaker)) return false;
+    // Pool-scoped drain (review 6311517190 #7): an unresolved loss in
+    // ANOTHER pool must never block this pool's entries or strand its
+    // ready rows. Finalize anchor-pending rows whose pool day has now
+    // settled (6311103299 #3) BEFORE reading the queue, so retained
+    // losses are stamped with their ledger-derived opening and
+    // delivered in order. The drain also reconstructs a first deferred
+    // day's opening from the cash+ledger snapshot when no earlier
+    // anchor exists (review 6311517190 #5/#8) — provider recovery
+    // alone delivers the retained row with no new close required.
+    if (repo.resolveDeferredBreakerNotifications !== undefined) {
+      yield* repo.resolveDeferredBreakerNotifications(pool).pipe(Effect.result);
+    }
+    const pending = yield* repo.listPendingBreakerNotifications(pool);
+    for (const notification of pending) {
+      if (notification.anchorPending === true) {
+        // Unresolved opening balance: never deliver with a placeholder
+        // capital, and never let a LATER row jump ahead of this retained
+        // loss. Block entries; filled-rung exits still evaluate.
+        yield* Effect.logWarning(
+          `[ladder] breaker drain stopped at anchor-pending ${notification.id}; retained for anchor resolution, entries blocked, exits still evaluated`,
+        );
+        return true;
+      }
+      // Original UTC day, not today (finding 5).
+      const applied = yield* services.circuitBreaker.value
+        .recordTradeResult(
+          notification.realizedPnl,
+          notification.startOfDayCapital,
+          notification.id,
+          notification.date,
+          notification.pool,
+        )
+        .pipe(Effect.result);
+      if (applied._tag === "Failure") {
+        yield* Effect.logWarning(
+          `[ladder] breaker drain stopped at ${notification.id}; notification retained, entries blocked, exits still evaluated`,
+        );
+        return true;
+      }
+      const deleted = yield* repo
+        .deleteBreakerNotification(notification.id)
+        .pipe(Effect.result);
+      if (deleted._tag === "Failure") {
+        yield* Effect.logWarning(
+          `[ladder] breaker notification ${notification.id} applied but cleanup failed; retained for next drain`,
+        );
+        return true;
+      }
+    }
+    return false;
+  });
+}
+
+/**
+ * Persist the atomic ladder close (state + trade rows + day anchor + pending
+ * breaker notification) with the same retry-then-kill posture as
+ * saveLadderStateWithRetry. Safe to retry: the transaction either commits
+ * whole or not at all, and the trade rows are INSERT OR IGNORE.
+ */
+function recordLadderCloseWithRetry(
+  repo: PaperTradingRepositoryService,
+  _killSwitch: Option.Option<KillSwitchService>,
+  state: LadderPaperState,
+  trades: readonly LadderPaperTrade[],
+  breakerPnl: Decimal,
+  notificationId: string,
+  _failReason: string,
+  recoveryId?: string | readonly string[],
+  baselineCapital?: Decimal,
+  pool?: string,
+  baselineByDate?: ReadonlyMap<string, Decimal>,
+): Effect.Effect<
+  readonly BreakerNotificationPending[] | null,
+  KillSwitchError
+> {
+  // Does NOT engage the kill switch: the caller first persists a recovery
+  // payload for a venue-confirmed close, then engages. Engaging here would
+  // latch the halt before the evidence was durable.
+  return Effect.gen(function* () {
+    for (let attempt = 0; attempt < 3; attempt++) {
+      const saved = yield* repo
+        .recordLadderClose(
+          state,
+          trades,
+          breakerPnl,
+          notificationId,
+          recoveryId,
+          baselineCapital,
+          pool,
+          baselineByDate,
+        )
+        .pipe(Effect.result);
+      if (saved._tag === "Success") return saved.success;
+      yield* Effect.logWarning(
+        `[ladder] recordLadderClose ${notificationId} attempt ${attempt + 1} failed: ${
+          saved.failure instanceof Error
+            ? saved.failure.message
+            : String(saved.failure)
+        }`,
+      );
+      if (attempt < 2) yield* Effect.sleep(200 * (attempt + 1));
+    }
+    return null;
+  });
+}
+
+interface LadderRecoveryPayload {
+  readonly state: LadderPaperState;
+  readonly trades: readonly LadderPaperTrade[];
+  readonly breakerPnl: Decimal;
+  readonly notificationId: string;
+  /** Dated combined opening-cash baseline captured at retain time
+   *  (review 6309770193 #2/#8): replay must anchor the close's UTC day
+   *  with THIS value, not a later day's recomputed sum. */
+  readonly baselineCapital?: Decimal;
+  /** Per-UTC-day opening balances captured at retain time (#6). */
+  readonly baselineByDate?: ReadonlyMap<string, Decimal>;
+  /** Per-watchlist daily-loss pool captured at retain time (#1). */
+  readonly dailyLossPool?: string;
+  /** Persisted exit-only marker carried on the retained state (#7). */
+  readonly exitOnlyUntil?: number;
+}
+
+function serializeLadderRecovery(
+  state: LadderPaperState,
+  trades: readonly LadderPaperTrade[],
+  breakerPnl: Decimal,
+  notificationId: string,
+  extras?: {
+    readonly baselineCapital?: Decimal;
+    readonly baselineByDate?: ReadonlyMap<string, Decimal>;
+    readonly dailyLossPool?: string;
+  },
+): string {
+  return JSON.stringify({
+    kind: "ladder-close",
+    state: JSON.parse(JSON.stringify(state)) as unknown,
+    trades: trades.map((t) => ({
+      ...t,
+      entryPrice: t.entryPrice.toString(),
+      exitPrice: t.exitPrice.toString(),
+      capitalBefore: t.capitalBefore.toString(),
+      capitalAfter: t.capitalAfter.toString(),
+      pnl: t.pnl.toString(),
+      pnlPct: t.pnlPct.toString(),
+      entryFilledQty: t.entryFilledQty?.toString(),
+      exitFilledQty: t.exitFilledQty?.toString(),
+      entryFee: t.entryFee?.toString(),
+      exitFee: t.exitFee?.toString(),
+      openedAt: t.openedAt.toISOString(),
+      closedAt: t.closedAt.toISOString(),
+      candidateLockAt: t.candidateLockAt?.toISOString(),
+      datasetCutoffAt: t.datasetCutoffAt?.toISOString(),
+      entryOpenedAt: t.entryOpenedAt?.toISOString(),
+    })),
+    breakerPnl: breakerPnl.toString(),
+    notificationId,
+    baselineCapital: extras?.baselineCapital?.toString(),
+    baselineByDate:
+      extras?.baselineByDate === undefined
+        ? undefined
+        : Object.fromEntries(
+            [...extras.baselineByDate].map(([d, v]) => [d, v.toString()]),
+          ),
+    dailyLossPool: extras?.dailyLossPool,
+  });
+}
+
+/**
+ * Strict recovery-payload validation (finding 2/4): decode at the
+ * boundary with a schema (a payload with the right `kind` but missing/
+ * mistyped fields fails decode), then check the semantic invariants a
+ * schema cannot express. Rejected payloads take the existing
+ * manual-reconciliation path with the recovery row retained — never
+ * booked and deleted, which would strand a live rung whose `filled`
+ * flag is missing outside stop/target evaluation forever.
+ */
+const ladderDecimalText = S.String.check(
+  S.makeFilter<string>(
+    (value) => {
+      try {
+        return money(value).isFinite();
+      } catch {
+        return false;
+      }
+    },
+    { message: "must be a finite decimal" },
+  ),
+);
+const ladderIsoTimestamp = S.String.check(
+  S.makeFilter<string>((value) => !Number.isNaN(Date.parse(value)), {
+    message: "must be an ISO timestamp",
+  }),
+);
+const ladderNonEmpty = S.String.check(S.isMinLength(1));
+
+const ladderRecoveryRungSchema = S.Struct({
+  rungIndex: S.Finite,
+  side: S.Union([S.Literal("long"), S.Literal("short")]),
+  level: S.Finite,
+  step: S.Finite,
+  filled: S.Boolean,
+  entryPrice: S.Finite,
+  entryBar: S.Finite,
+  entryTimestamp: S.Finite,
+  filledQty: S.optional(S.Finite),
+  entryFillSource: S.optional(S.Literal("live")),
+  entryOrderId: S.optional(S.String),
+  entryFee: S.optional(ladderDecimalText),
+  // Pending venue bracket marker + first-submitted prices (review
+  // 6311806578 #3): serialized with the rung, must survive decode or a
+  // replayed close booking wipes a surviving rung's retry marker.
+  bracketPending: S.optional(S.Boolean),
+  bracketTakeProfit: S.optional(S.Finite),
+  bracketStopLoss: S.optional(S.Finite),
+  positionFraction: S.optional(S.Finite),
+});
+
+const ladderRecoveryStateSchema = S.Struct({
+  exchange: ladderNonEmpty,
+  symbol: ladderNonEmpty,
+  timeframe: ladderNonEmpty,
+  initialCapital: S.Finite,
+  capital: ladderDecimalText,
+  peakCapital: ladderDecimalText,
+  totalWins: S.Finite,
+  totalLosses: S.Finite,
+  longRungs: S.Array(ladderRecoveryRungSchema),
+  shortRungs: S.Array(ladderRecoveryRungSchema),
+  longBase: S.Finite,
+  shortBase: S.Finite,
+  paused: S.Finite,
+  gridStepPct: S.Finite,
+  gridMaxGrids: S.Finite,
+  gridPauseAfterLossBars: S.Finite,
+  rungs: S.Finite,
+  targetRatio: S.Finite,
+  onlyWithTrend: S.Boolean,
+  chopGateAdxThreshold: S.Finite,
+  maxHoldBars: S.Finite,
+  stopRatio: S.optional(S.Finite),
+  conservativeIntrabar: S.optional(S.Boolean),
+  stateGeneration: S.optional(S.Finite),
+  generationStartedAt: S.optional(S.String),
+  exitOnlyUntil: S.optional(S.Finite),
+  lastTimestamp: S.NullishOr(ladderIsoTimestamp),
+  updatedAt: ladderIsoTimestamp,
+});
+
+const ladderRecoveryTradeSchema = S.Struct({
+  id: ladderNonEmpty,
+  exchange: S.String,
+  symbol: S.String,
+  timeframe: S.String,
+  side: S.Union([S.Literal("long"), S.Literal("short")]),
+  rungIndex: S.Finite,
+  entryPrice: ladderDecimalText,
+  exitPrice: ladderDecimalText,
+  capitalBefore: ladderDecimalText,
+  capitalAfter: ladderDecimalText,
+  pnl: ladderDecimalText,
+  pnlPct: ladderDecimalText,
+  exitReason: S.Union([
+    S.Literal("target"),
+    S.Literal("stop"),
+    S.Literal("liquidation"),
+    S.Literal("max_hold"),
+  ]),
+  openedAt: ladderIsoTimestamp,
+  closedAt: ladderIsoTimestamp,
+  fillSource: S.optional(S.Union([S.Literal("simulated"), S.Literal("live")])),
+  entryOrderId: S.optional(S.String),
+  exitOrderId: S.optional(S.String),
+  entryFilledQty: S.optional(ladderDecimalText),
+  exitFilledQty: S.optional(ladderDecimalText),
+  entryFee: S.optional(ladderDecimalText),
+  exitFee: S.optional(ladderDecimalText),
+  strategyConfigFingerprint: S.optional(S.String),
+  cohortId: S.optional(S.String),
+  candidateLockAt: S.optional(ladderIsoTimestamp),
+  datasetCutoffAt: S.optional(ladderIsoTimestamp),
+  entryOpenedAt: S.optional(ladderIsoTimestamp),
+  executionEnvironment: S.optional(
+    S.Union([
+      S.Literal("bitget-demo"),
+      S.Literal("bitget-live"),
+      S.Literal("bybit-demo"),
+      S.Literal("bybit-live"),
+    ]),
+  ),
+});
+
+const ladderRecoverySchema = S.Struct({
+  kind: S.Literal("ladder-close"),
+  state: ladderRecoveryStateSchema,
+  trades: S.Array(ladderRecoveryTradeSchema),
+  breakerPnl: ladderDecimalText,
+  notificationId: ladderNonEmpty,
+  baselineCapital: S.optional(ladderDecimalText),
+  baselineByDate: S.optional(S.Record(S.String, ladderDecimalText)),
+  dailyLossPool: S.optional(ladderNonEmpty),
+});
+
+type LadderRecoveryDecoded = typeof ladderRecoverySchema.Type;
+
+function validLadderRecoveryNumbers(decoded: LadderRecoveryDecoded): boolean {
+  const st = decoded.state;
+  const nonNegativeInt = (v: number): boolean => Number.isInteger(v) && v >= 0;
+  return (
+    st.initialCapital > 0 &&
+    st.gridStepPct > 0 &&
+    st.rungs > 0 &&
+    nonNegativeInt(st.totalWins) &&
+    nonNegativeInt(st.totalLosses) &&
+    nonNegativeInt(st.paused)
+  );
+}
+
+function validLadderRecoveryRung(
+  rung: LadderRecoveryDecoded["state"]["longRungs"][number],
+  side: "long" | "short",
+): boolean {
+  if (rung.side !== side) return false;
+  if (!Number.isInteger(rung.rungIndex) || rung.rungIndex < 0) return false;
+  if (rung.entryFillSource !== undefined && rung.entryFillSource !== "live") {
+    return false;
+  }
+  // A pending-bracket marker is only meaningful on a filled rung (it is
+  // stamped at the confirmed-entry checkpoint); bracket prices, when
+  // present, must be positive finite levels. NO legacy exception
+  // (review 6312368739 A6): a bracketPending marker does not prove a
+  // nonpositive leg came from an older engine, and new checkpoints
+  // already omit nonpositive legs at generation time. A persisted
+  // negative leg is corruption and fails closed here; the retry path
+  // (ladderBracketRetryPrices) independently drops invalid legs.
+  if (rung.bracketPending === true && !rung.filled) return false;
+  if (rung.bracketTakeProfit !== undefined && !(rung.bracketTakeProfit > 0)) {
+    return false;
+  }
+  if (rung.bracketStopLoss !== undefined && !(rung.bracketStopLoss > 0)) {
+    return false;
+  }
+  if (rung.filled) {
+    // A filled rung must carry the evidence its exits are sized from.
+    return (
+      rung.entryPrice > 0 && rung.filledQty !== undefined && rung.filledQty > 0
+    );
+  }
+  return rung.filledQty === undefined || rung.filledQty >= 0;
+}
+
+function validLadderRecoveryTrades(decoded: LadderRecoveryDecoded): boolean {
+  const st = decoded.state;
+  if (decoded.trades.length === 0) return false;
+  return decoded.trades.every(
+    (t) =>
+      t.exchange === st.exchange &&
+      t.symbol === st.symbol &&
+      t.timeframe === st.timeframe &&
+      Number.isInteger(t.rungIndex) &&
+      t.rungIndex >= 0,
+  );
+}
+
+function validLadderRecoverySemantics(decoded: LadderRecoveryDecoded): boolean {
+  return (
+    validLadderRecoveryNumbers(decoded) &&
+    decoded.state.longRungs.every((r) => validLadderRecoveryRung(r, "long")) &&
+    decoded.state.shortRungs.every((r) =>
+      validLadderRecoveryRung(r, "short"),
+    ) &&
+    validLadderRecoveryTrades(decoded)
+  );
+}
+
+function parseLadderRecovery(payload: string): LadderRecoveryPayload | null {
+  try {
+    const raw = S.decodeUnknownSync(ladderRecoverySchema)(
+      JSON.parse(payload) as unknown,
+    );
+    if (!validLadderRecoverySemantics(raw)) return null;
+    const rung = (r: LadderRecoveryDecoded["state"]["longRungs"][number]) => ({
+      rungIndex: r.rungIndex,
+      side: r.side,
+      level: r.level,
+      step: r.step,
+      filled: r.filled,
+      entryPrice: r.entryPrice,
+      entryBar: r.entryBar,
+      entryTimestamp: r.entryTimestamp,
+      filledQty: r.filledQty,
+      entryFillSource: r.entryFillSource,
+      entryOrderId: r.entryOrderId,
+      entryFee: r.entryFee === undefined ? undefined : money(r.entryFee),
+      // Preserve the pending-bracket marker verbatim (review
+      // 6311806578 #3): only a literal `true` marker survives, so a
+      // recovered rung without one never triggers a retry.
+      bracketPending: r.bracketPending === true ? true : undefined,
+      bracketTakeProfit: r.bracketTakeProfit,
+      bracketStopLoss: r.bracketStopLoss,
+      positionFraction: r.positionFraction,
+    });
+    const dateOrUndef = (v: string | undefined) =>
+      v === undefined ? undefined : new Date(v);
+    const decOrUndef = (v: string | undefined) =>
+      v === undefined ? undefined : money(v);
+    const st = raw.state;
+    return {
+      state: {
+        exchange: st.exchange,
+        symbol: st.symbol,
+        timeframe: st.timeframe,
+        initialCapital: st.initialCapital,
+        capital: money(st.capital),
+        peakCapital: money(st.peakCapital),
+        totalWins: st.totalWins,
+        totalLosses: st.totalLosses,
+        longRungs: st.longRungs.map(rung),
+        shortRungs: st.shortRungs.map(rung),
+        longBase: st.longBase,
+        shortBase: st.shortBase,
+        paused: st.paused,
+        gridStepPct: st.gridStepPct,
+        gridMaxGrids: st.gridMaxGrids,
+        gridPauseAfterLossBars: st.gridPauseAfterLossBars,
+        rungs: st.rungs,
+        targetRatio: st.targetRatio,
+        onlyWithTrend: st.onlyWithTrend,
+        chopGateAdxThreshold: st.chopGateAdxThreshold,
+        maxHoldBars: st.maxHoldBars,
+        stopRatio: st.stopRatio,
+        conservativeIntrabar: st.conservativeIntrabar ?? true,
+        stateGeneration: st.stateGeneration,
+        generationStartedAt: st.generationStartedAt,
+        exitOnlyUntil: st.exitOnlyUntil,
+        lastTimestamp: st.lastTimestamp ? new Date(st.lastTimestamp) : null,
+        updatedAt: new Date(st.updatedAt),
+      },
+      trades: raw.trades.map((t) => ({
+        id: t.id,
+        exchange: t.exchange,
+        symbol: t.symbol,
+        timeframe: t.timeframe,
+        side: t.side,
+        rungIndex: t.rungIndex,
+        entryPrice: money(t.entryPrice),
+        exitPrice: money(t.exitPrice),
+        capitalBefore: money(t.capitalBefore),
+        capitalAfter: money(t.capitalAfter),
+        pnl: money(t.pnl),
+        pnlPct: money(t.pnlPct),
+        exitReason: t.exitReason,
+        openedAt: new Date(t.openedAt),
+        closedAt: new Date(t.closedAt),
+        fillSource: t.fillSource,
+        entryOrderId: t.entryOrderId,
+        exitOrderId: t.exitOrderId,
+        entryFilledQty: decOrUndef(t.entryFilledQty),
+        exitFilledQty: decOrUndef(t.exitFilledQty),
+        entryFee: decOrUndef(t.entryFee),
+        exitFee: decOrUndef(t.exitFee),
+        strategyConfigFingerprint: t.strategyConfigFingerprint,
+        cohortId: t.cohortId,
+        candidateLockAt: dateOrUndef(t.candidateLockAt),
+        datasetCutoffAt: dateOrUndef(t.datasetCutoffAt),
+        entryOpenedAt: dateOrUndef(t.entryOpenedAt),
+        executionEnvironment: t.executionEnvironment,
+      })),
+      breakerPnl: money(raw.breakerPnl),
+      notificationId: raw.notificationId,
+      baselineCapital: decOrUndef(raw.baselineCapital),
+      baselineByDate:
+        raw.baselineByDate === undefined
+          ? undefined
+          : new Map(
+              Object.entries(raw.baselineByDate).map(([d, v]) => [d, money(v)]),
+            ),
+      dailyLossPool: raw.dailyLossPool,
+    };
+  } catch {
+    return null;
+  }
+}
+
+/** Replay state with the persisted exit-only marker (#7): the marker is
+ *  the recovered candle's timestamp (max trade closedAt), kept when an
+ *  earlier payload already stamped a later one. */
+function ladderReplayStateWithMarker(
+  parsed: LadderRecoveryPayload,
+): LadderPaperState {
+  const recoveredBarTs = Math.max(
+    ...parsed.trades.map((trade) => trade.closedAt.getTime()),
+  );
+  return parsed.exitOnlyUntil !== undefined &&
+    parsed.exitOnlyUntil > recoveredBarTs
+    ? parsed.state
+    : { ...parsed.state, exitOnlyUntil: recoveredBarTs };
+}
+
+/** Replay persisted venue-confirmed ladder closes locally (no venue order).
+ *  Returns booked count, or a failure note to hold on (close unbooked).
+ *
+ *  Review 6309770193 #4/D: a COMPLETED batch recovery (multi-trade,
+ *  notificationId carries "|") replays BEFORE its per-rung snapshots —
+ *  the per-rung payloads hold pre-bar state (e.g. pause 0) while the
+ *  batch holds the authoritative post-bar state (pause 3). Replaying
+ *  per-rung rows first booked their trades, after which the batch row
+ *  was consumed as already-booked without restoring its state. The
+ *  batch transaction now also consumes every covered per-rung row;
+ *  per-rung rows replay only when no completed batch covers them. */
+function replayLadderConfirmedCloseRecoveries(
+  repo: PaperTradingRepositoryService,
+  options: LadderPaperTradingOptions,
+  services: LadderOptionalServices,
+): Effect.Effect<
+  {
+    readonly booked: number;
+    readonly failureNote?: string;
+    /** Bar timestamps whose closes this replay booked (review
+     *  6312080197 #6): those candles re-evaluate in exit-only mode —
+     *  their incomplete exits retry, but no new entries are admitted
+     *  from a candle already partially consumed. */
+    readonly recoveredBarTimestamps?: readonly number[];
+  },
+  PaperTradingRepositoryError | KillSwitchError
+> {
+  return Effect.gen(function* () {
+    if (repo.listConfirmedCloseRecoveries === undefined) return { booked: 0 };
+    const recoveries = yield* repo.listConfirmedCloseRecoveries(
+      "ladder",
+      options.exchange,
+      options.symbol,
+    );
+    // Parse everything first (fail closed before booking anything): a
+    // malformed row anywhere in the set latches the kill switch and is
+    // retained, exactly as the sequential replay behaved.
+    const entries: Array<{
+      readonly id: string;
+      readonly parsed: LadderRecoveryPayload;
+    }> = [];
+    for (const recovery of recoveries) {
+      const parsed = parseLadderRecovery(recovery.payload);
+      if (parsed === null) {
+        yield* Effect.logWarning(
+          `[ladder] confirmed-close recovery ${recovery.id} is unparseable; failing closed`,
+        );
+        if (Option.isSome(services.killSwitch)) {
+          yield* services.killSwitch.value.engage(
+            `ladder confirmed-close recovery ${recovery.id} is malformed; manual reconciliation required`,
+          );
+        }
+        return {
+          booked: 0,
+          failureNote: `confirmed-close recovery ${recovery.id} is unparseable — manual reconciliation required`,
+        };
+      }
+      entries.push({ id: recovery.id, parsed });
+    }
+    const isBatch = (e: (typeof entries)[number]): boolean =>
+      e.parsed.trades.length > 1 || e.parsed.notificationId.includes("|");
+    const ordered = [
+      ...entries.filter(isBatch),
+      ...entries.filter((e) => !isBatch(e)),
+    ];
+    const replayFallbackBaselines = yield* resolveLadderBaselines(options);
+    const consumed = new Set<string>();
+    const recoveredBarTimestamps: number[] = [];
+    let booked = 0;
+    for (const entry of ordered) {
+      if (consumed.has(entry.id)) continue;
+      const { parsed } = entry;
+      // Timeframe ownership (finding 9 analogue): never write another
+      // timeframe engine's snapshot into this engine's state row.
+      if (parsed.state.timeframe !== options.timeframe) {
+        yield* Effect.logWarning(
+          `[ladder] confirmed-close recovery ${entry.id} belongs to timeframe ${parsed.state.timeframe}, not ${options.timeframe}; leaving it for its owner`,
+        );
+        continue;
+      }
+      // A completed batch consumes its covered per-rung rows in the same
+      // transaction; compute coverage from the parsed trade-id sets.
+      const coveredIds: string[] = [];
+      if (isBatch(entry)) {
+        const batchTradeIds = new Set(parsed.trades.map((t) => t.id));
+        for (const other of entries) {
+          if (other.id === entry.id || isBatch(other)) continue;
+          if (
+            other.parsed.trades.every((t) => batchTradeIds.has(t.id)) &&
+            other.parsed.state.timeframe === options.timeframe
+          ) {
+            coveredIds.push(other.id);
+          }
+        }
+      }
+      // Persist the exit-only restriction WITH the replayed state
+      // (review 6312368739 #7): this booking deletes the recovery row
+      // while the cursor stays pre-candle, so an OHLCV failure later in
+      // this same iteration would otherwise lose the restriction and
+      // the next iteration could submit entries from the recovered
+      // candle. The marker is the recovered candle's timestamp; the
+      // main loop clears it when that candle commits.
+      const committed = yield* recordLadderCloseWithRetry(
+        repo,
+        services.killSwitch,
+        ladderReplayStateWithMarker(parsed),
+        parsed.trades,
+        parsed.breakerPnl,
+        parsed.notificationId,
+        "ladder confirmed close still cannot be booked",
+        [entry.id, ...coveredIds],
+        parsed.baselineCapital ?? replayFallbackBaselines.capital,
+        parsed.dailyLossPool ?? ladderDailyLossPool(options),
+        parsed.baselineByDate ?? replayFallbackBaselines.byDate,
+      );
+      if (committed === null) {
+        if (Option.isSome(services.killSwitch)) {
+          yield* services.killSwitch.value.engage(
+            `confirmed ladder close ${entry.id} still cannot be booked; recovery retained`,
+          );
+        }
+        return {
+          booked: 0,
+          failureNote: `confirmed ladder close ${entry.id} still cannot be booked; recovery retained, close unbooked — kill switch engaged`,
+        };
+      }
+      for (const id of coveredIds) consumed.add(id);
+      parsed.trades.forEach((trade) =>
+        recoveredBarTimestamps.push(trade.closedAt.getTime()),
+      );
+      booked++;
+    }
+    return { booked, recoveredBarTimestamps };
+  });
+}
+
 function ladderLiveFailureReason(
-  failure: ExchangeError | RiskError | PaperTradingRepositoryError,
+  failure:
+    | ExchangeError
+    | RiskError
+    | PaperTradingRepositoryError
+    | KillSwitchError,
 ): string {
   const violations = "violations" in failure ? failure.violations : [];
   return `${failure.reason}${violations.length > 0 ? `: ${violations.join("; ")}` : ""}`;
 }
 
-/** Model close component (quote currency) for one rung at theoretical prices. */
-function modelCloseComponent(
+/** Funding accrued on one close, recomputed from the CLOSE EVENT's own
+ *  entry-time fraction (review 6312368739 #3): confirmed booking is
+ *  venue priceDelta x matchedQty - entryFee - exitFee PLUS this funding
+ *  leg — never the modeled close PnL carried in the payload (whose
+ *  liquidation cap and modeled fees diverge from the venue fill: model
+ *  -50.10 vs venue -25 must book -25, not -24.90). */
+function confirmedCloseFunding(
   close: LadderCloseEvent,
   options: LadderPaperTradingOptions,
 ): Decimal {
-  const leverage = Math.max(1, options.leverage ?? 1);
-  const positionFraction = Math.max(
-    0,
-    Math.min(1, (options.maxPositionPct ?? 100) / 100),
+  const rungLike: LadderPaperRungState = {
+    rungIndex: close.rungIndex,
+    side: close.side,
+    level: close.entryPrice,
+    step: 0,
+    filled: true,
+    entryPrice: close.entryPrice,
+    entryBar: 0,
+    entryTimestamp: close.entryTimestamp,
+    filledQty: close.qty,
+    positionFraction: close.positionFraction,
+  };
+  return fundingCostForRung(
+    rungLike,
+    money(close.capitalBefore),
+    close.closedTimestamp,
+    options,
   );
-  const sizePerRung =
-    positionFraction / Math.max(1, Math.floor(options.rungs ?? 1));
-  const { makerFee, takerFee, crossFee } = ladderFeeRates(options);
-  const fee =
-    close.reason === "target"
-      ? makerFee * 2 + crossFee
-      : makerFee + takerFee + crossFee;
-  const pricePnl =
-    close.entryPrice > 0
-      ? close.side === "long"
-        ? (close.exitPrice - close.entryPrice) / close.entryPrice
-        : (close.entryPrice - close.exitPrice) / close.entryPrice
-      : 0;
-  return money(close.capitalBefore)
-    .times(sizePerRung)
-    .times(leverage)
-    .times(pricePnl - fee);
 }
 
 /**
@@ -2065,11 +3572,8 @@ function modelCloseComponent(
 function applyConfirmedEntries(
   w: WorkingState,
   live: LadderLiveBarFills,
-): Map<string, LadderLiveEntry> {
-  const confirmedEntries = new Map<string, LadderLiveEntry>();
+): readonly LadderLiveEntry[] {
   for (const entry of live.entries) {
-    const key = `${entry.side}:${entry.rungIndex}`;
-    confirmedEntries.set(key, entry);
     const rungs = entry.side === "long" ? w.longRungs : w.shortRungs;
     const index = rungs.findIndex(
       (rung) => rung.rungIndex === entry.rungIndex && rung.filled,
@@ -2085,7 +3589,7 @@ function applyConfirmedEntries(
       entryFillSource: "live",
     };
   }
-  return confirmedEntries;
+  return live.entries;
 }
 
 /**
@@ -2122,6 +3626,83 @@ function reclassifyConfirmedOutcome(
   }
 }
 
+/** Undo one excluded modeled close (review 6311806578 #2): reverses its
+ *  win/loss classification in `w` and returns its model PnL so the
+ *  caller can subtract it from the cumulative adjustment, keeping every
+ *  later confirmed close's capitalBefore chain exact. */
+function excludeModeledCloseFromLive(
+  w: WorkingState,
+  close: LadderCloseEvent,
+  options: LadderPaperTradingOptions,
+): Decimal {
+  const modelPricePnl =
+    close.entryPrice > 0
+      ? close.side === "long"
+        ? (close.exitPrice - close.entryPrice) / close.entryPrice
+        : (close.entryPrice - close.exitPrice) / close.entryPrice
+      : 0;
+  const { makerFee, takerFee, crossFee } = ladderFeeRates(options);
+  const modelFee =
+    close.reason === "target"
+      ? makerFee * 2 + crossFee
+      : makerFee + takerFee + crossFee;
+  if (close.reason === "liquidation" || modelPricePnl - modelFee < 0) {
+    w.totalLosses = Math.max(0, w.totalLosses - 1);
+  } else {
+    w.totalWins = Math.max(0, w.totalWins - 1);
+  }
+  return money(close.capitalAfter).minus(money(close.capitalBefore));
+}
+
+/** Restore never-sent rungs unfilled after exclusion (review
+ *  6311806578 #2) so the next bar can fill them for real.
+ *
+ *  Review 6312080197 #2/#5: an unsent fill with NO modeled close is
+ *  still present in `w` as a THEORETICAL fill — it must be replaced
+ *  by the armed original, not left filled. And when the bar's modeled
+ *  stop cleared the side (rungs [], base 0), restoring the rung must
+ *  also restore the side base (pre-bar snapshot base, derived from
+ *  the rung geometry as fallback) or the rung's next stop anchors on
+ *  step-from-0. A side that still holds a filled rung is untouched:
+ *  its base was never cleared. */
+function restoreExcludedLiveRungs(
+  w: WorkingState,
+  live: LadderLiveBarFills,
+): void {
+  const excluded = live.excludedRungs ?? [];
+  for (const rung of excluded) {
+    const list = rung.side === "long" ? w.longRungs : w.shortRungs;
+    const at = list.findIndex((r) => r.rungIndex === rung.rungIndex);
+    if (at >= 0) {
+      if (list[at]!.filled && !rung.filled) list[at] = { ...rung };
+    } else {
+      list.push({ ...rung });
+      list.sort((a, b) => a.rungIndex - b.rungIndex);
+    }
+  }
+  for (const side of ["long", "short"] as const) {
+    const restored = excluded.filter((r) => r.side === side);
+    if (restored.length === 0) continue;
+    const list = side === "long" ? w.longRungs : w.shortRungs;
+    if (list.some((r) => r.filled)) continue;
+    const explicit = live.excludedSideBases?.[side];
+    if (explicit !== undefined && explicit > 0) {
+      setSideBase(w, side, explicit);
+      continue;
+    }
+    if (sideBase(w, side) === 0) {
+      const first = [...restored].sort((a, b) => a.rungIndex - b.rungIndex)[0]!;
+      setSideBase(
+        w,
+        side,
+        side === "long"
+          ? first.level + first.rungIndex * first.step
+          : first.level - first.rungIndex * first.step,
+      );
+    }
+  }
+}
+
 function reconcileLiveLadderAccounting(
   options: LadderPaperTradingOptions,
   w: WorkingState,
@@ -2134,15 +3715,26 @@ function reconcileLiveLadderAccounting(
   // Closes that keep the paper model (no venue fill to reconcile against)
   // still contribute their model capital to the peak floor below.
   const modelKeptCloses: Decimal[] = [];
+  const excluded = new Set(live.excludedCloseIndexes ?? []);
   let cumulative = money(0);
   for (let index = 0; index < closes.length; index++) {
     const close = closes[index];
+    if (excluded.has(index)) {
+      // Unsent rung (review 6311806578 #2): undo its modeled close so no
+      // PnL from a never-opened position survives into booked state.
+      cumulative = cumulative.minus(
+        excludeModeledCloseFromLive(w, close, options),
+      );
+      continue;
+    }
     const exit = live.exits[index] ?? null;
     if (exit === null) {
       modelKeptCloses.push(money(close.capitalAfter));
       continue;
     }
-    const entry = confirmedEntries.get(`${close.side}:${close.rungIndex}`);
+    const entry = confirmedEntries.find((e) =>
+      entryMatchesCloseLifetime(e, close),
+    );
     const entryPrice = entry ? entry.fill.filledPrice : money(close.entryPrice);
     const entryFee = entry ? entry.fill.fee : (close.entryFee ?? money(0));
     const entryQty = entry
@@ -2170,13 +3762,14 @@ function reconcileLiveLadderAccounting(
     const capitalBeforeModel = money(close.capitalBefore);
     const capitalAfterModel = money(close.capitalAfter);
     const capitalBeforeConfirmed = capitalBeforeModel.plus(cumulative);
+    // Venue economics ONLY (review 6312368739 #3): confirmed fill PnL
+    // plus the separately-carried funding leg. The modeled close PnL
+    // (liquidation cap, modeled fees) never enters a confirmed booking.
     const capitalAfterConfirmed = Decimal.max(
       0,
-      capitalBeforeConfirmed.plus(
-        capitalAfterModel
-          .minus(capitalBeforeModel)
-          .plus(confirmedComponent.minus(modelCloseComponent(close, options))),
-      ),
+      capitalBeforeConfirmed
+        .plus(confirmedComponent)
+        .plus(confirmedCloseFunding(close, options)),
     );
     cumulative = capitalAfterConfirmed.minus(capitalAfterModel);
     confirmedCloses.push(capitalAfterConfirmed);
@@ -2201,7 +3794,8 @@ function reconcileLiveLadderAccounting(
       fillSource: "live",
     };
   }
-  if (confirmedCloses.length === 0) return;
+  restoreExcludedLiveRungs(w, live);
+  if (confirmedCloses.length === 0 && excluded.size === 0) return;
   w.capital = Decimal.max(0, w.capital.plus(cumulative));
   w.peak = Decimal.max(
     peakBefore,
@@ -2209,6 +3803,302 @@ function reconcileLiveLadderAccounting(
     ...confirmedCloses,
     ...modelKeptCloses,
   );
+}
+
+/**
+ * Live-bar outcome for the caller (review 6309269704 #7): on venue
+ * success the per-rung recovery ids ride along so the caller's batch
+ * booking transaction consumes them — they are never deleted before
+ * that commit. On failure `holdResult` is the unbooked hold to return.
+ */
+interface LadderLiveOutcome {
+  readonly holdResult?: LadderPaperIterationResult;
+  readonly recoveryIds: readonly string[];
+}
+
+/** A venue-confirmed exit that neither booking nor recovery retained. */
+interface UnretainedConfirmedExit {
+  readonly orderId: string;
+  readonly recoveryId: string;
+}
+
+/** Mutable cell for the unretained exit (assigned inside the onConfirmedExit closure). */
+interface UnretainedConfirmedExitRef {
+  current: UnretainedConfirmedExit | null;
+}
+
+/** A venue-confirmed entry that neither state nor recovery retained. */
+interface UnretainedConfirmedEntry {
+  readonly orderId: string;
+}
+
+/** Mutable cell for the unretained entry (assigned inside the onConfirmedEntry closure). */
+interface UnretainedConfirmedEntryRef {
+  current: UnretainedConfirmedEntry | null;
+}
+
+/** Overlay this bar's seeded ladder geometry (bases, armed rungs)
+ *  from the post-bar working state onto a pre-bar snapshot, for the
+ *  confirmed-entry persist (review 6310696230). Theoretical fills not
+ *  yet confirmed stay armed-but-unfilled; snapshot-filled rungs stay
+ *  filled even when the bar closed them theoretically (their venue
+ *  close has not been sent yet).
+ *
+ *  The PAUSE deliberately stays pre-bar (review 6311103299 #5): if the
+ *  same candle filled a rung AND triggered its model stop, copying the
+ *  post-bar loss pause into the entry checkpoint would make the
+ *  restart skip exit evaluation (advanceLadderBar returns early while
+ *  paused) and then advance the candle cursor past the stop. The new
+ *  pause applies only once the corresponding exit is actually booked —
+ *  the replayed bar re-evaluates the stop with the pre-bar pause. */
+function overlayEntryGeometry(
+  entryW: WorkingState,
+  w: WorkingState,
+  fills: readonly LadderFillEvent[],
+): void {
+  const fillKeys = new Set(fills.map((f) => `${f.side}:${f.rungIndex}`));
+  for (const side of ["long", "short"] as const) {
+    if (sideBase(w, side) > 0) setSideBase(entryW, side, sideBase(w, side));
+    for (const rung of sideRungs(w, side)) {
+      const unsentTheoretical =
+        rung.filled && fillKeys.has(`${side}:${rung.rungIndex}`);
+      const merged = unsentTheoretical
+        ? {
+            ...rung,
+            filled: false,
+            entryPrice: 0,
+            entryBar: 0,
+            entryTimestamp: 0,
+            filledQty: undefined,
+            entryFillSource: undefined,
+            entryOrderId: undefined,
+            entryFee: undefined,
+          }
+        : { ...rung };
+      const list = sideRungs(entryW, side);
+      const at = list.findIndex((r) => r.rungIndex === rung.rungIndex);
+      if (at >= 0) {
+        if (!list[at]!.filled) list[at] = merged;
+      } else {
+        list.push(merged);
+      }
+    }
+    sideRungs(entryW, side).sort((a, b) => a.rungIndex - b.rungIndex);
+  }
+  // entryW.paused intentionally retains the PRE-BAR value (snapshot
+  // clone) — see the doc comment above (6311103299 #5).
+}
+
+/** Restore a side's base (and armed ladder) when both the pre-bar
+ *  snapshot and post-bar state lost it — the bar seeded then reset
+ *  the side. Derives base/step from the confirmed fill (review
+ *  6310696230). */
+function ensureEntrySideGeometry(
+  entryW: WorkingState,
+  w: WorkingState,
+  fill: LadderFillEvent,
+  options: LadderPaperTradingOptions,
+): void {
+  if (sideBase(entryW, fill.side) !== 0) return;
+  const theoretical = sideRungs(w, fill.side).find(
+    (r) => r.rungIndex === fill.rungIndex && r.filled,
+  );
+  // Step fallback chain (#5): the FILL EVENT's original step first —
+  // when the model already removed the rung, theoretical is gone and
+  // any rung-derived step would move the side base/stop boundary —
+  // then theoretical rung, then any rung overlaid into entryW (the
+  // other side seeded on the same candle shares the step), then the
+  // level-derived approximation.
+  const step =
+    fill.step ??
+    theoretical?.step ??
+    sideRungs(entryW, fill.side)[0]?.step ??
+    sideRungs(entryW, fill.side === "long" ? "short" : "long")[0]?.step ??
+    fill.level * (options.gridStepPct / 100);
+  const base =
+    fill.side === "long"
+      ? fill.level + fill.rungIndex * step
+      : fill.level - fill.rungIndex * step;
+  setSideBase(entryW, fill.side, base);
+  if (sideRungs(entryW, fill.side).length === 0) {
+    setSideRungs(
+      entryW,
+      fill.side,
+      buildSideRungs(
+        fill.side,
+        base,
+        step,
+        Math.max(1, Math.floor(options.rungs ?? 1)),
+      ),
+    );
+  }
+}
+
+/** Merge the confirmed-entry checkpoint geometry (bases + armed rungs)
+ *  into the partial-close working state (review 6311103299 #6). */
+function mergeEntryGeometryIntoPartial(
+  partialW: WorkingState,
+  entryW: WorkingState,
+): void {
+  // Build from the CONFIRMED ENTRY checkpoint geometry first
+  // (review 6311103299 #6): bases + armed rungs seeded by this
+  // bar live in entryW, not in the pre-bar snapshot partialW was
+  // cloned from. Merging only the stamped fills lost a surviving
+  // side's base/armed rungs (base 0 -> wrong default stop) when
+  // replay upserted the recovery snapshot. Pre-close cash and
+  // counters stay partialW's (pre-bar); pause stays pre-bar too.
+  for (const side of ["long", "short"] as const) {
+    if (sideBase(entryW, side) > 0) {
+      setSideBase(partialW, side, sideBase(entryW, side));
+    }
+    const partialList = sideRungs(partialW, side);
+    for (const entryRung of sideRungs(entryW, side)) {
+      const at = partialList.findIndex(
+        (r) => r.rungIndex === entryRung.rungIndex,
+      );
+      if (at < 0) partialList.push({ ...entryRung });
+      else if (!partialList[at]!.filled) {
+        partialList[at] = { ...entryRung };
+      }
+    }
+    partialList.sort((a, b) => a.rungIndex - b.rungIndex);
+  }
+}
+
+/** Drop excluded modeled closes from the caller's booking list, in
+ *  place and descending so earlier indexes stay valid (review
+ *  6311806578 #2). Runs AFTER reconcile, whose index alignment refers
+ *  to the pre-drop list. */
+function dropExcludedLadderCloses(
+  closes: LadderCloseEvent[],
+  excludedIndexes: readonly number[] | undefined,
+): void {
+  const descending = [...(excludedIndexes ?? [])].sort((a, b) => b - a);
+  for (const index of descending) {
+    if (index >= 0 && index < closes.length) closes.splice(index, 1);
+  }
+}
+
+/** Bracket marker fields for a partial-recovery stamped rung: present
+ *  only when this bar's entry left the bracket pending (review
+ *  6311806578 #3), so replaying a close cannot strand the surviving
+ *  rung without its venue bracket retry. */
+interface LadderPartialBracketFields {
+  bracketPending?: boolean;
+  bracketTakeProfit?: number;
+  bracketStopLoss?: number;
+}
+
+function ladderPartialBracketFields(
+  entry: LadderLiveEntry,
+): LadderPartialBracketFields {
+  const fields: LadderPartialBracketFields = {};
+  if (entry.bracketPending === true) {
+    fields.bracketPending = true;
+    fields.bracketTakeProfit = entry.bracketTakeProfit;
+    fields.bracketStopLoss = entry.bracketStopLoss;
+  }
+  return fields;
+}
+
+/** Stamped rung for a confirmed entry merged into partial recovery
+ *  state (review 6312368739 #2/#4/#5): original fill step, entry-time
+ *  fraction, bracket fields carried verbatim. */
+function partialConfirmedEntryRung(
+  entry: LadderLiveEntry,
+  existing: LadderPaperRungState | undefined,
+  fillEvent: LadderFillEvent | undefined,
+  matchingClose: LadderCloseEvent | undefined,
+  fallbackClose: LadderCloseEvent,
+  options: LadderPaperTradingOptions,
+  fallbackTimestamp: number,
+  existingFraction: number | undefined,
+): LadderPaperRungState {
+  return {
+    ...(existing ?? {
+      rungIndex: entry.rungIndex,
+      side: entry.side,
+      level: fillEvent?.level ?? fallbackClose.entryPrice,
+      // Original fill step (#5), not a price-derived step.
+      step:
+        fillEvent?.step ??
+        (Math.abs(
+          toNumber(entry.fill.filledPrice) -
+            (fillEvent?.level ?? fallbackClose.entryPrice),
+        ) ||
+          fallbackClose.entryPrice * (options.gridStepPct / 100)),
+      entryBar: 0,
+      entryTimestamp: 0,
+    }),
+    filled: true,
+    // Entry-time fraction (#4) through partial recovery too.
+    positionFraction:
+      entry.positionFraction ??
+      fillEvent?.positionFraction ??
+      existingFraction ??
+      matchingClose?.positionFraction,
+    entryPrice: toNumber(entry.fill.filledPrice),
+    entryTimestamp: matchingClose?.entryTimestamp ?? fallbackTimestamp,
+    filledQty: toNumber(entry.fill.filledQty),
+    entryFillSource: "live",
+    entryOrderId: entry.fill.orderId,
+    entryFee: entry.fill.fee,
+    // Carry a failed bracket attachment into the partial recovery
+    // state (review 6311806578 #3): without the marker + prices,
+    // replaying this close would strand the surviving rung without
+    // its venue bracket retry.
+    ...ladderPartialBracketFields(entry),
+  };
+}
+
+/** Stamped rung for a confirmed-entry checkpoint (review 6312368739
+ *  #4/#5): original fill step and entry-time fraction survive even
+ *  when the post-bar model already closed the rung (theoretical
+ *  fallback carries the fill event's own geometry). */
+function confirmedEntryRung(
+  fill: LadderFillEvent,
+  confirmed: FuturesOrderFill,
+  bracket: LadderLiveBracket | undefined,
+  theoretical: LadderPaperRungState | undefined,
+  matchingClose: LadderCloseEvent | undefined,
+  options: LadderPaperTradingOptions,
+  fallbackTimestamp: number,
+): LadderPaperRungState {
+  return {
+    ...(theoretical ?? {
+      rungIndex: fill.rungIndex,
+      side: fill.side,
+      level: fill.level,
+      step: fill.step ?? fill.fillPrice * (options.gridStepPct / 100),
+      entryBar: 0,
+      entryTimestamp: matchingClose?.entryTimestamp ?? fallbackTimestamp,
+    }),
+    filled: true,
+    entryPrice: toNumber(confirmed.filledPrice),
+    entryTimestamp:
+      theoretical?.entryTimestamp ??
+      matchingClose?.entryTimestamp ??
+      fallbackTimestamp,
+    filledQty: toNumber(confirmed.filledQty),
+    entryFillSource: "live",
+    entryOrderId: confirmed.orderId,
+    entryFee: confirmed.fee,
+    // Entry-time fraction (#4): persisted even when the post-bar
+    // model already closed this rung — a restart must size marked
+    // PnL from the fraction in force at fill, not the current cap.
+    positionFraction:
+      fill.positionFraction ??
+      theoretical?.positionFraction ??
+      matchingClose?.positionFraction ??
+      Math.max(0, Math.min(1, (options.maxPositionPct ?? 100) / 100)),
+    // Bracket attaches AFTER this persist (6311103299 #4): the marker
+    // survives a crash/failure during setTradingStop and drives the
+    // restart retry; cleared only on venue accept. The EXACT prices
+    // submitted first are persisted here too (review 6311517190 #2).
+    bracketPending: true,
+    bracketTakeProfit: bracket?.takeProfit,
+    bracketStopLoss: bracket?.stopLoss,
+  };
 }
 
 function executeLadderLiveEvents(
@@ -2222,8 +4112,8 @@ function executeLadderLiveEvents(
   repo: PaperTradingRepositoryService,
   services: LadderOptionalServices,
 ): Effect.Effect<
-  LadderPaperIterationResult | null,
-  PaperTradingRepositoryError
+  LadderLiveOutcome | null,
+  PaperTradingRepositoryError | KillSwitchError
 > {
   return Effect.gen(function* () {
     if (
@@ -2233,20 +4123,399 @@ function executeLadderLiveEvents(
       return null;
     }
     if (Option.isNone(services.adapter) || Option.isNone(services.riskGuard)) {
-      return ladderHoldResult(
-        state,
-        "live ladder requested but FuturesExchangeAdapter/RiskGuard not provided",
-      );
+      return {
+        recoveryIds: [],
+        holdResult: ladderHoldResult(
+          state,
+          "live ladder requested but FuturesExchangeAdapter/RiskGuard not provided",
+        ),
+      };
     }
+    // Incremental per-rung exit persistence (finding 4): each confirmed
+    // exit is recovery-persisted — with a cumulative partial state in
+    // which ONLY the confirmed closes so far are removed — BEFORE the
+    // next rung's exit is attempted. A later rung failure (or a crash)
+    // therefore never discards an earlier confirmed fill, and the
+    // unconfirmed rung stays open in the partial state.
+    const partialW = cloneWorking(snapshot);
+    let partialCumulative = money(0);
+    let partialAppliedThrough = -1;
+    let partialEntriesApplied = false;
+    const partialRecoveryIds: string[] = [];
+    // Review 6309269704 #6: a venue-confirmed exit whose recovery insert
+    // FAILED is tracked separately from an unconfirmed close — neither
+    // booking nor recovery retained it, so the kill switch must latch
+    // with its order id instead of an ordinary rollback.
+    const unretainedConfirmedExitRef: UnretainedConfirmedExitRef = {
+      current: null,
+    };
+    const removePartialRung = (close: LadderCloseEvent): void => {
+      if (close.side === "long") {
+        partialW.longRungs = partialW.longRungs.filter(
+          (r) => r.rungIndex !== close.rungIndex,
+        );
+      } else {
+        partialW.shortRungs = partialW.shortRungs.filter(
+          (r) => r.rungIndex !== close.rungIndex,
+        );
+      }
+    };
+    const countPartialModelOutcome = (close: LadderCloseEvent): void => {
+      const modelPricePnl =
+        close.entryPrice > 0
+          ? close.side === "long"
+            ? (close.exitPrice - close.entryPrice) / close.entryPrice
+            : (close.entryPrice - close.exitPrice) / close.entryPrice
+          : 0;
+      const { makerFee, takerFee, crossFee } = ladderFeeRates(options);
+      const modelFee =
+        close.reason === "target"
+          ? makerFee * 2 + crossFee
+          : makerFee + takerFee + crossFee;
+      if (close.reason === "liquidation" || modelPricePnl - modelFee < 0) {
+        partialW.totalLosses += 1;
+      } else {
+        partialW.totalWins += 1;
+      }
+    };
+    const applyPartialClose = (
+      close: LadderCloseEvent,
+      fill: FuturesOrderFill,
+      entries: readonly LadderLiveEntry[],
+    ): LadderPaperTrade => {
+      const entry = entries.find((e) => entryMatchesCloseLifetime(e, close));
+      const entryPrice = entry
+        ? entry.fill.filledPrice
+        : money(close.entryPrice);
+      const entryFee = entry ? entry.fill.fee : (close.entryFee ?? money(0));
+      const entryQty = entry
+        ? entry.fill.filledQty
+        : close.qty === undefined
+          ? money(0)
+          : money(close.qty);
+      const matchedQty = Decimal.min(entryQty, fill.filledQty);
+      const priceDelta =
+        close.side === "long"
+          ? fill.filledPrice.minus(entryPrice)
+          : entryPrice.minus(fill.filledPrice);
+      const confirmedComponent = priceDelta
+        .times(matchedQty)
+        .minus(entryFee)
+        .minus(fill.fee);
+      const capitalBeforeModel = money(close.capitalBefore);
+      const capitalAfterModel = money(close.capitalAfter);
+      const capitalBeforeConfirmed = capitalBeforeModel.plus(partialCumulative);
+      // Same venue-economics rule as final booking (#3): confirmed
+      // component + funding leg, no modeled PnL carried in.
+      const capitalAfterConfirmed = Decimal.max(
+        0,
+        capitalBeforeConfirmed
+          .plus(confirmedComponent)
+          .plus(confirmedCloseFunding(close, options)),
+      );
+      partialCumulative = capitalAfterConfirmed.minus(capitalAfterModel);
+      const pnl = capitalAfterConfirmed.minus(capitalBeforeConfirmed);
+      removePartialRung(close);
+      countPartialModelOutcome(close);
+      reclassifyConfirmedOutcome(partialW, close, options, confirmedComponent);
+      partialW.capital = capitalAfterConfirmed;
+      partialW.peak = Decimal.max(partialW.peak, capitalAfterConfirmed);
+      return ladderTradeFromClose(options, {
+        ...close,
+        entryPrice: toNumber(entryPrice),
+        exitPrice: toNumber(fill.filledPrice),
+        capitalBefore: capitalBeforeConfirmed.toString(),
+        capitalAfter: capitalAfterConfirmed.toString(),
+        pnl: pnl.toString(),
+        pnlPct: capitalBeforeConfirmed.isZero()
+          ? "0"
+          : pnl.div(capitalBeforeConfirmed).times(100).toString(),
+        qty: toNumber(matchedQty),
+        entryFee,
+        entryOrderId: entry?.fill.orderId ?? close.entryOrderId,
+        exitOrderId: fill.orderId,
+        exitFee: fill.fee,
+        exitFilledQty: toNumber(fill.filledQty),
+        fillSource: "live",
+      });
+    };
+    const onConfirmedExit = (
+      close: LadderCloseEvent,
+      fill: FuturesOrderFill,
+      index: number,
+      entries: readonly LadderLiveEntry[],
+      excludedCloseIndexes: readonly number[],
+    ): Effect.Effect<
+      void,
+      ExchangeError | RiskError | PaperTradingRepositoryError,
+      never
+    > =>
+      Effect.gen(function* () {
+        if (!partialEntriesApplied) {
+          partialEntriesApplied = true;
+          mergeEntryGeometryIntoPartial(partialW, entryW);
+          for (const entry of entries) {
+            const list =
+              entry.side === "long" ? partialW.longRungs : partialW.shortRungs;
+            const at = list.findIndex((r) => r.rungIndex === entry.rungIndex);
+            const fillEvent = fills.find(
+              (f) => f.side === entry.side && f.rungIndex === entry.rungIndex,
+            );
+            const matchingClose = closes.find(
+              (c) =>
+                entryMatchesCloseLifetime(entry, c) ||
+                (c.side === entry.side &&
+                  c.rungIndex === entry.rungIndex &&
+                  entry.entryTimestamp === undefined),
+            );
+            const stamped = partialConfirmedEntryRung(
+              entry,
+              at >= 0 ? list[at] : undefined,
+              fillEvent,
+              matchingClose,
+              close,
+              options,
+              last.timestamp.getTime(),
+              list[at >= 0 ? at : 0]?.positionFraction,
+            );
+            if (at >= 0) list[at] = stamped;
+            else list.push(stamped);
+          }
+        }
+        // Materialize any model-kept (null-exit) closes before this one:
+        // their rungs never reached the venue, so they close in the
+        // partial state at model PnL and stay out of the recovery set.
+        // Excluded UNSENT closes (review 6312080197 #3) are NOT
+        // model-kept: their rung stays armed in the partial state, no
+        // outcome is counted, no PnL lands — only the cumulative
+        // adjustment subtracts their modeled PnL so later confirmed
+        // closes keep an exact capitalBefore chain (mirrors the final
+        // reconcile). Without this skip the incremental recovery
+        // snapshot carried the unsent rung's PnL/win-loss with no
+        // trade row after a crash+replay.
+        // Snapshot the partial state first: if the recovery persist then
+        // fails, this rung's close is rolled out of the partial state so
+        // the canonical partial state never claims a close whose fill
+        // evidence was not durably retained.
+        const beforeClose = cloneWorking(partialW);
+        const excludedSet = new Set(excludedCloseIndexes);
+        for (let i = partialAppliedThrough + 1; i < index; i++) {
+          const skipped = closes[i];
+          if (excludedSet.has(i)) {
+            partialCumulative = partialCumulative.minus(money(skipped.pnl));
+            continue;
+          }
+          removePartialRung(skipped);
+          countPartialModelOutcome(skipped);
+          partialW.capital = Decimal.max(
+            0,
+            partialW.capital.plus(money(skipped.pnl)),
+          );
+        }
+        const trade = applyPartialClose(close, fill, entries);
+        partialAppliedThrough = index;
+        if (repo.saveConfirmedCloseRecovery === undefined) return;
+        const notificationId = `ladder:${trade.id}`;
+        const recoveryId = `ladder-close:${notificationId}`;
+        // Cursor stays PRE-BAR (review 6311806578 #4): later closes this
+        // bar may still be unconfirmed, and replaying this recovery must
+        // leave the same candles eligible so the retained rung's stop
+        // re-evaluates — the already-confirmed close above is gone from
+        // the replayed state, so it is never re-sent. The batch booking
+        // on full success writes the advanced cursor instead.
+        const partialState = workingToState(
+          options,
+          partialW,
+          state.lastTimestamp,
+          state,
+        );
+        const exitBaselines = yield* resolveLadderBaselines(options);
+        const saved = yield* repo
+          .saveConfirmedCloseRecovery({
+            id: recoveryId,
+            engine: "ladder",
+            exchange: options.exchange,
+            symbol: options.symbol,
+            payload: serializeLadderRecovery(
+              partialState,
+              [trade],
+              trade.pnl,
+              notificationId,
+              {
+                baselineCapital: exitBaselines.capital,
+                baselineByDate: exitBaselines.byDate,
+                dailyLossPool: ladderDailyLossPool(options),
+              },
+            ),
+            createdAt: new Date().toISOString(),
+          })
+          .pipe(Effect.result);
+        if (saved._tag === "Failure") {
+          rollbackWorkingState(partialW, beforeClose);
+          partialAppliedThrough = index - 1;
+          unretainedConfirmedExitRef.current = {
+            orderId: fill.orderId,
+            recoveryId,
+          };
+          return yield* Effect.fail(
+            new PaperTradingRepositoryError(
+              `failed to persist ladder rung recovery ${recoveryId} for confirmed exit ${fill.orderId}: ${saved.failure instanceof Error ? saved.failure.message : String(saved.failure)}`,
+            ),
+          );
+        }
+        partialRecoveryIds.push(recoveryId);
+      });
+    // Incremental per-rung ENTRY persistence (review 6310298142 #3):
+    // each confirmed entry fill is stamped onto a snapshot-based
+    // working state (candle cursor NOT advanced) and persisted BEFORE
+    // the next rung is attempted. A later rung failure therefore
+    // cannot roll back an earlier venue fill; the retry loads the
+    // retained rung as filled and never re-sends its order.
+    //
+    // The snapshot is PRE-BAR: overlay the ladder GEOMETRY seeded by
+    // this bar's candles from `w` (long/short bases, every armed rung
+    // — review 6310696230; pause stays pre-bar per 6311103299 #5) so
+    // the persisted snapshot is the
+    // complete post-seed ladder, not a lone filled rung in an empty
+    // ladder. Theoretical fills not yet confirmed at the venue stay
+    // ARMED BUT UNFILLED; snapshot-filled rungs this bar closed
+    // theoretically stay filled (their venue close has not sent yet).
+    // Capital/wins/losses stay snapshot values — no theoretical close
+    // is booked by an entry persist.
+    const entryW = cloneWorking(snapshot);
+    overlayEntryGeometry(entryW, w, fills);
+    let persistedEntryCount = 0;
+    const unretainedEntryRef: UnretainedConfirmedEntryRef = {
+      current: null,
+    };
+    const onConfirmedEntry = (
+      fill: LadderFillEvent,
+      confirmed: FuturesOrderFill,
+      bracket?: LadderLiveBracket,
+    ): Effect.Effect<
+      void,
+      ExchangeError | RiskError | PaperTradingRepositoryError | KillSwitchError,
+      never
+    > =>
+      Effect.gen(function* () {
+        const wList = fill.side === "long" ? w.longRungs : w.shortRungs;
+        const theoretical = wList.find(
+          (r) => r.rungIndex === fill.rungIndex && r.filled,
+        );
+        ensureEntrySideGeometry(entryW, w, fill, options);
+        const list =
+          fill.side === "long" ? entryW.longRungs : entryW.shortRungs;
+        const matchingClose = closes.find((c) =>
+          fillMatchesCloseLifetime(fill, c),
+        );
+        const stamped = confirmedEntryRung(
+          fill,
+          confirmed,
+          bracket,
+          theoretical,
+          matchingClose,
+          options,
+          last.timestamp.getTime(),
+        );
+        const at = list.findIndex((r) => r.rungIndex === fill.rungIndex);
+        if (at >= 0) list[at] = stamped;
+        else list.push(stamped);
+        const entryState = workingToState(
+          options,
+          entryW,
+          state.lastTimestamp,
+          state,
+        );
+        // Record the unretained entry BEFORE the checkpoint/kill-switch
+        // attempts (review 6312368739 #5): if all saves fail AND engage
+        // itself fails, the caller must still identify this confirmed
+        // order and bypass the ordinary rollback (which would advance
+        // the cursor and report "booked"). Cleared only on a landed save.
+        unretainedEntryRef.current = { orderId: confirmed.orderId };
+        const savedRes = yield* saveLadderStateWithRetry(
+          repo,
+          services.killSwitch,
+          entryState,
+          `state save failed after a confirmed ladder entry ${confirmed.orderId}`,
+        ).pipe(Effect.result);
+        if (savedRes._tag === "Failure") {
+          return yield* Effect.fail(
+            new PaperTradingRepositoryError(
+              `failed to persist ladder entry state for confirmed entry ${confirmed.orderId} and kill-switch engage also failed: ${ladderLiveFailureReason(savedRes.failure)}`,
+            ),
+          );
+        }
+        if (!savedRes.success) {
+          return yield* Effect.fail(
+            new PaperTradingRepositoryError(
+              `failed to persist ladder entry state for confirmed entry ${confirmed.orderId}`,
+            ),
+          );
+        }
+        unretainedEntryRef.current = null;
+        persistedEntryCount += 1;
+      });
+    // Venue accepted the bracket (6311103299 #4): clear the pending
+    // marker in the entry checkpoint AND the post-bar working state,
+    // then re-persist the checkpoint (candle cursor still unadvanced)
+    // so a crash cannot resurrect a bracket the venue already holds.
+    const onBracketAttached = (
+      fill: LadderFillEvent,
+      confirmed: FuturesOrderFill,
+    ): Effect.Effect<
+      void,
+      ExchangeError | RiskError | PaperTradingRepositoryError | KillSwitchError,
+      never
+    > =>
+      Effect.gen(function* () {
+        for (const target of [entryW, w]) {
+          const list =
+            fill.side === "long" ? target.longRungs : target.shortRungs;
+          const at = list.findIndex((r) => r.rungIndex === fill.rungIndex);
+          if (at >= 0) {
+            list[at] = {
+              ...list[at],
+              bracketPending: undefined,
+              bracketTakeProfit: undefined,
+              bracketStopLoss: undefined,
+            };
+          }
+        }
+        const entryState = workingToState(
+          options,
+          entryW,
+          state.lastTimestamp,
+          state,
+        );
+        const saved = yield* repo
+          .saveLadderState(entryState)
+          .pipe(Effect.result);
+        if (saved._tag === "Failure") {
+          // Marker-save failure is NOT an unretained fill (review
+          // 6311517190 #9): the entry checkpoint committed earlier and
+          // the venue accepted the bracket, so the fill stays retained
+          // and protected. Log the failed marker update and leave the
+          // marker pending in the durable checkpoint for the next
+          // iteration's retry (same persisted prices); only a failure
+          // to save the fill itself (onConfirmedEntry) is unretained.
+          yield* Effect.logWarning(
+            `[ladder] bracket marker update failed for confirmed entry ${confirmed.orderId}; fill retained and venue-protected, marker retry next iteration: ${saved.failure instanceof Error ? saved.failure.message : String(saved.failure)}`,
+          );
+        }
+      });
     const outcome = yield* executeLadderBarLive(
       fills,
       closes,
       w,
+      snapshot,
       options,
       services.adapter.value,
       services.riskGuard.value,
       repo,
       Option.isSome(services.gateway) ? services.gateway.value : undefined,
+      onConfirmedExit,
+      onConfirmedEntry,
+      onBracketAttached,
     ).pipe(Effect.result);
     if (outcome._tag === "Success") {
       reconcileLiveLadderAccounting(
@@ -2256,7 +4525,15 @@ function executeLadderLiveEvents(
         outcome.success,
         snapshot.peak,
       );
-      return null;
+      // Drop excluded modeled closes from the caller's booking list
+      // (review 6311806578 #2): unsent rungs book no trade.
+      dropExcludedLadderCloses(closes, outcome.success.excludedCloseIndexes);
+      // Review 6309269704 #7: per-rung recovery rows stay durable until
+      // the caller's batch booking transaction commits — they ride
+      // along in the outcome and recordLadderClose deletes them inside
+      // that transaction. A crash before the booking therefore always
+      // leaves replayable evidence of every confirmed exit.
+      return { recoveryIds: [...partialRecoveryIds] };
     }
     const failureReason = ladderLiveFailureReason(outcome.failure);
     if (/11012[356]/.test(failureReason)) {
@@ -2265,16 +4542,136 @@ function executeLadderLiveEvents(
         Date.now() + AGREEMENT_BLOCK_MS,
       );
     }
+    const unretainedEntry = unretainedEntryRef.current;
+    if (unretainedEntry !== null) {
+      // Review 6310298142 #3 (entry analogue of #6-exit): a venue-
+      // confirmed entry whose state persist failed is retained
+      // NOWHERE — latch the switch with its order id for manual
+      // reconciliation instead of an ordinary rollback that would
+      // license a duplicate order on retry.
+      // saveLadderStateWithRetry already engaged the switch with the
+      // order id in its reason; engaging again would only overwrite it.
+      const reason = `confirmed ladder rung entry ${unretainedEntry.orderId} could not be persisted; manual reconciliation required`;
+      return {
+        recoveryIds: [...partialRecoveryIds],
+        holdResult: {
+          action: "hold",
+          capital: toNumber(snapshot.capital),
+          peakCapital: toNumber(snapshot.peak),
+          openRungs: openRungCount(snapshot),
+          closedThisIteration: 0,
+          bookingStatus: "unbooked",
+          note: `KILL SWITCH ENGAGED: ${reason}; entry unbooked until state commits (checkpoint/kill-switch failure: ${failureReason})`,
+        },
+      };
+    }
+    const unretainedConfirmedExit = unretainedConfirmedExitRef.current;
+    if (unretainedConfirmedExit !== null) {
+      // Review 6309269704 #6: a venue-confirmed exit whose recovery
+      // insert failed is NOT an ordinary unconfirmed close. Neither
+      // booking nor recovery retained the fill, so latch the switch
+      // with its order id and write NO canonical state (the old rung
+      // must not silently stay open with the candle advanced).
+      const reason = `confirmed ladder rung exit ${unretainedConfirmedExit.orderId} could not be recovery-persisted (${unretainedConfirmedExit.recoveryId}); manual reconciliation required`;
+      if (Option.isSome(services.killSwitch)) {
+        yield* services.killSwitch.value.engage(reason);
+      }
+      return {
+        recoveryIds: [...partialRecoveryIds],
+        holdResult: {
+          action: "hold",
+          capital: toNumber(snapshot.capital),
+          peakCapital: toNumber(snapshot.peak),
+          openRungs: openRungCount(snapshot),
+          closedThisIteration: 0,
+          bookingStatus: "unbooked",
+          note: `KILL SWITCH ENGAGED: ${reason}; close unbooked until recovery commits`,
+        },
+      };
+    }
+    if (partialAppliedThrough >= 0) {
+      // At least one rung exit confirmed (and recovery-persisted) before
+      // the failure. Review 6309269704 #9: the partial snapshot stays
+      // ONLY in the recovery payloads — canonical state remains the
+      // last-booked snapshot, so unbooked rung PnL never enters the
+      // persisted ladder. The hold exposes last-booked capital and is
+      // explicitly unbooked (#10) so the CLI skips portfolio writes.
+      void partialW;
+      return {
+        recoveryIds: [...partialRecoveryIds],
+        holdResult: {
+          action: "hold",
+          capital: toNumber(snapshot.capital),
+          peakCapital: toNumber(snapshot.peak),
+          openRungs: openRungCount(snapshot),
+          closedThisIteration: 0,
+          bookingStatus: "unbooked",
+          note: `live ladder execution failed (bar rolled back; ${partialRecoveryIds.length} confirmed rung exit(s) retained in recovery ${partialRecoveryIds.join(",")}, unconfirmed rungs kept open in last-booked state; close unbooked): ${failureReason}`,
+        },
+      };
+    }
+    if (persistedEntryCount > 0) {
+      // Review 6310298142 #3: entries confirmed AND persisted before
+      // the failure are already the canonical state (cursor unchanged
+      // — entryState kept the previous lastTimestamp). Do NOT roll
+      // back over them: the retry replays the same candle with the
+      // retained rungs filled (fillLadderSide skips filled rungs), so
+      // no venue order is ever re-sent for a retained fill, while the
+      // not-yet-sent rungs and held-rung exits still evaluate.
+      return {
+        recoveryIds: [...partialRecoveryIds],
+        holdResult: {
+          action: "hold",
+          capital: toNumber(snapshot.capital),
+          peakCapital: toNumber(snapshot.peak),
+          openRungs: openRungCount(entryW),
+          closedThisIteration: 0,
+          bookingStatus: "booked" as const,
+          note: `live ladder execution failed (bar rolled back; ${persistedEntryCount} confirmed entr${persistedEntryCount === 1 ? "y" : "ies"} retained in persisted state with candle cursor unchanged, unconfirmed rungs kept open; retry replays retained fills without re-sending venue orders): ${failureReason}`,
+        },
+      };
+    }
     rollbackWorkingState(w, cloneWorking(snapshot));
-    const rolledState = workingToState(options, w, last.timestamp, state);
-    yield* repo.saveLadderState(rolledState);
+    // A repository read failure at the executor backstop (#3/C) must NOT
+    // advance the candle cursor: the bar's stops were never processed,
+    // so the next iteration reprocesses the same bar (the pre-check
+    // above then blocks entries while the stops execute). The same
+    // holds whenever this bar carried closes and failure reached this
+    // plain rollback (no partial exit persisted, no entry retained):
+    // advancing would skip the unexecuted held-rung stops forever —
+    // including a recovered exit-only candle whose retrying close
+    // returned no fill again (#6), which must stay eligible until the
+    // venue confirms or the position is verified gone.
+    const rolledState = workingToState(
+      options,
+      w,
+      outcome.failure instanceof PaperTradingRepositoryError ||
+        closes.length > 0
+        ? state.lastTimestamp
+        : last.timestamp,
+      state,
+    );
+    // Same durability rule as the success path: a rollback write that cannot
+    // land must latch, not throw a bare error out of the iteration.
+    const rolled = yield* saveLadderStateWithRetry(
+      repo,
+      services.killSwitch,
+      rolledState,
+      "state save failed after a rolled-back live ladder bar",
+    );
     return {
-      action: "hold",
-      capital: toNumber(w.capital),
-      peakCapital: toNumber(w.peak),
-      openRungs: openRungCount(w),
-      closedThisIteration: 0,
-      note: `live ladder execution failed (bar rolled back): ${failureReason}`,
+      recoveryIds: [],
+      holdResult: {
+        action: "hold",
+        capital: toNumber(w.capital),
+        peakCapital: toNumber(w.peak),
+        openRungs: openRungCount(w),
+        closedThisIteration: 0,
+        bookingStatus: rolled ? "booked" : "unbooked",
+        note: rolled
+          ? `live ladder execution failed (bar rolled back): ${failureReason}`
+          : `KILL SWITCH ENGAGED: live ladder failed (${failureReason}) and the rollback could not be persisted`,
+      },
     };
   });
 }
@@ -2309,7 +4706,12 @@ function resolveLiveEntryVenuePrice(
   );
 }
 
-/** Target/stop bracket around a live rung entry (undefined stop when disabled). */
+/** Target/stop bracket around a live rung entry (undefined stop when
+ *  disabled). Legs the generation formula drives to a non-positive
+ *  price (e.g. a 101x stop ratio, or a target ratio past zero) are
+ *  OMITTED at the source (review 6312080197 #4): a negative stop must
+ *  never be persisted into an entry checkpoint, where recovery
+ *  validation would reject the whole close-recovery payload. */
 function liveBracketPrices(
   fill: LadderFillEvent,
   fillPrice: ReturnType<typeof money>,
@@ -2319,12 +4721,14 @@ function liveBracketPrices(
   const stepAbs = toNumber(fillPrice) * (options.gridStepPct / 100);
   const direction = fill.side === "long" ? 1 : -1;
   const stopRatio = options.stopRatio ?? 0;
+  const takeProfit = toNumber(fillPrice) + direction * stepAbs * targetRatio;
+  const stopLoss =
+    stopRatio > 0
+      ? toNumber(fillPrice) - direction * stepAbs * stopRatio
+      : undefined;
   return {
-    takeProfit: toNumber(fillPrice) + direction * stepAbs * targetRatio,
-    stopLoss:
-      stopRatio > 0
-        ? toNumber(fillPrice) - direction * stepAbs * stopRatio
-        : undefined,
+    takeProfit: takeProfit > 0 ? takeProfit : undefined,
+    stopLoss: stopLoss !== undefined && stopLoss > 0 ? stopLoss : undefined,
   };
 }
 
@@ -2422,10 +4826,465 @@ function ladderRequiredCandles(
     : Math.max(tailWarmup + 1, 2);
 }
 
+/** Retain a venue-confirmed ladder close as a recovery payload BEFORE the
+ *  kill switch engages, then report it unbooked until a later iteration
+ *  books it locally with no second venue order. */
+function persistLadderFailedCloseRecovery(
+  repo: PaperTradingRepositoryService,
+  services: LadderOptionalServices,
+  options: LadderPaperTradingOptions,
+  nextState: LadderPaperState,
+  trades: readonly LadderPaperTrade[],
+  breakerPnl: Decimal,
+  notificationId: string,
+  w: WorkingState,
+  lastClose: number,
+  bookedState: LadderPaperState,
+): Effect.Effect<LadderPaperIterationResult, KillSwitchError> {
+  return Effect.gen(function* () {
+    const recoveryId = `ladder-close:${notificationId}`;
+    let recoverySaved = false;
+    const failedBaselines = yield* resolveLadderBaselines(options);
+    if (repo.saveConfirmedCloseRecovery !== undefined) {
+      const saved = yield* repo
+        .saveConfirmedCloseRecovery({
+          id: recoveryId,
+          engine: "ladder",
+          exchange: options.exchange,
+          symbol: options.symbol,
+          payload: serializeLadderRecovery(
+            nextState,
+            trades,
+            breakerPnl,
+            notificationId,
+            {
+              baselineCapital: failedBaselines.capital,
+              baselineByDate: failedBaselines.byDate,
+              dailyLossPool: ladderDailyLossPool(options),
+            },
+          ),
+          createdAt: new Date().toISOString(),
+        })
+        .pipe(Effect.result);
+      recoverySaved = saved._tag === "Success";
+    }
+    const reason = `ladder close persistence failed after a confirmed fill (${trades.map((t) => t.exitOrderId ?? t.id).join(",")}); recovery ${recoverySaved ? `saved as ${recoveryId}` : "NOT saved — manual reconciliation required"}`;
+    if (Option.isSome(services.killSwitch)) {
+      yield* services.killSwitch.value.engage(reason);
+    }
+    // Expose the LAST BOOKED state (finding 3): the CLI persists result
+    // capital/equity to the portfolio member, and the unbooked post-close
+    // capital must never land there before the recovery commits. The
+    // confirmed venue position stays visible only via the recovery row.
+    void w;
+    return ladderHoldResult(
+      bookedState,
+      `KILL SWITCH ENGAGED: ${reason}; close unbooked until recovery commits`,
+      stateToWorking(bookedState),
+      lastClose,
+      options,
+      "unbooked",
+    );
+  });
+}
+
+/** Immediate delivery of committed notifications ONLY when they are
+ *  still at the head of the CURRENT pending queue, re-read here at
+ *  delivery time (finding 5): this iteration's drain result is stale by
+ *  delivery time — a concurrent run may have committed an earlier close
+ *  while this iteration waited for candles, and applying this gain
+ *  before that loss would leave the breaker closed past its limit.
+ *  Never ahead of an earlier pending row; an empty queue means another
+ *  run already drained these rows. Stop at the first failure; a cleanup
+ *  failure retains the row (idempotent claim) without rejecting the
+ *  booked close. */
+function deliverLadderCommittedNotifications(
+  repo: PaperTradingRepositoryService,
+  services: LadderOptionalServices,
+  committed: readonly BreakerNotificationPending[],
+): Effect.Effect<void, never> {
+  return Effect.gen(function* () {
+    if (Option.isNone(services.circuitBreaker)) return;
+    for (const notification of committed) {
+      // Pool-scoped head check (review 6311517190 #7/#12): the queue
+      // head that matters is THIS pool's head — another pool's row can
+      // never defer this pool's delivery, and `committed` is already
+      // in persisted queue order so older resolved rows deliver first.
+      const pending = yield* repo
+        .listPendingBreakerNotifications(notification.pool)
+        .pipe(Effect.result);
+      if (pending._tag === "Failure") {
+        yield* Effect.logWarning(
+          `[ladder] breaker delivery for ${notification.id} deferred: pending queue re-read failed (commit order preserved)`,
+        );
+        return;
+      }
+      if (pending.success[0]?.id !== notification.id) {
+        yield* Effect.logWarning(
+          `[ladder] breaker delivery for ${notification.id} deferred behind earlier pending notifications (commit order preserved)`,
+        );
+        return;
+      }
+      const delivered = yield* services.circuitBreaker.value
+        .recordTradeResult(
+          notification.realizedPnl,
+          notification.startOfDayCapital,
+          notification.id,
+          notification.date,
+          notification.pool,
+        )
+        .pipe(Effect.result);
+      if (delivered._tag === "Failure") {
+        yield* Effect.logWarning(
+          `[ladder] breaker delivery for ${notification.id} failed; pending retained for next drain`,
+        );
+        return;
+      }
+      const deleted = yield* repo
+        .deleteBreakerNotification(notification.id)
+        .pipe(Effect.result);
+      if (deleted._tag === "Failure") {
+        yield* Effect.logWarning(
+          `[ladder] breaker notification ${notification.id} applied but cleanup failed; retained for next drain`,
+        );
+        return;
+      }
+    }
+  });
+}
+
+/**
+ * Retry venue bracket attachment for retained fills whose bracketPending
+ * marker survived a crash/failure (review 6311103299 #4). Runs on the
+ * loaded state BEFORE any bar advances — the filled-rung path would
+ * otherwise skip these rungs forever, leaving the position open without
+ * its exchange-side TP/SL. The entry order is never re-sent: only
+ * setTradingStop, resending the prices persisted at first submission.
+ * Runs BEFORE candle fetching (review 6311517190 #3) so an OHLCV outage
+ * cannot starve it; a failure blocks further entries but never aborts
+ * stop evaluation (#4) — success clears the markers and persists.
+ */
+/** Persist cleared bracket markers after a successful retained-bracket
+ *  retry. ONE save attempt (review 6311806578 #6): a failure is a
+ *  marker-cleanup failure, not an unretained fill — log it and let the
+ *  caller keep the durable marker for the next retry (no kill latch,
+ *  mirroring onBracketAttached). */
+function persistClearedBracketMarkers(
+  repo: PaperTradingRepositoryService,
+  clearedState: LadderPaperState,
+): Effect.Effect<boolean, never, never> {
+  return Effect.gen(function* () {
+    const persisted = yield* repo
+      .saveLadderState(clearedState)
+      .pipe(Effect.result);
+    if (persisted._tag === "Failure") {
+      yield* Effect.logWarning(
+        `[ladder] bracket marker cleanup failed after retained attachment; marker kept for retry, entries blocked, software exits still evaluated: ${persisted.failure instanceof Error ? persisted.failure.message : String(persisted.failure)}`,
+      );
+      return false;
+    }
+    return true;
+  });
+}
+
+/** Bracket prices for a retained-rung retry (review 6312080197 #4):
+ *  persisted checkpoint legs verbatim, non-positive legacy legs
+ *  dropped; rows without persisted legs derive from the confirmed
+ *  entry price (generation-clamped at the source). */
+function ladderBracketRetryPrices(
+  rung: LadderPaperRungState,
+  side: LadderSide,
+  options: LadderPaperTradingOptions,
+): LadderLiveBracket {
+  const positiveLeg = (v: number | undefined): number | undefined =>
+    v !== undefined && v > 0 ? v : undefined;
+  if (
+    rung.bracketTakeProfit !== undefined ||
+    rung.bracketStopLoss !== undefined
+  ) {
+    return {
+      takeProfit: positiveLeg(rung.bracketTakeProfit),
+      stopLoss: positiveLeg(rung.bracketStopLoss),
+    };
+  }
+  return liveBracketPrices(
+    {
+      rungIndex: rung.rungIndex,
+      side,
+      fillPrice: rung.entryPrice,
+      level: rung.level,
+      qty: rung.filledQty ?? 0,
+    },
+    money(rung.entryPrice),
+    options,
+  );
+}
+
+function retryPendingLadderBrackets(
+  options: LadderPaperTradingOptions,
+  state: LadderPaperState,
+  w: WorkingState,
+  repo: PaperTradingRepositoryService,
+  services: LadderOptionalServices,
+): Effect.Effect<
+  {
+    readonly hold: LadderPaperIterationResult | null;
+    readonly bracketBlocked: boolean;
+  },
+  PaperTradingRepositoryError | KillSwitchError
+> {
+  return Effect.gen(function* () {
+    const none = { hold: null, bracketBlocked: false } as const;
+    if (options.isLive !== true || Option.isNone(services.adapter)) {
+      return none;
+    }
+    const pending: { side: LadderSide; rung: LadderPaperRungState }[] = [];
+    for (const side of ["long", "short"] as const) {
+      for (const rung of sideRungs(w, side)) {
+        if (rung.filled && rung.bracketPending === true) {
+          pending.push({ side, rung });
+        }
+      }
+    }
+    if (pending.length === 0) return none;
+    const adapter = services.adapter.value;
+    const productType = options.productType ?? "USDT-FUTURES";
+    const marginMode = options.marginMode ?? "isolated";
+    let bracketBlocked = false;
+    let clearedAny = false;
+    for (const { side, rung } of pending) {
+      const prices = ladderBracketRetryPrices(rung, side, options);
+      if (adapter.setTradingStop !== undefined && bracketHasLeg(prices)) {
+        const attached = yield* adapter
+          .setTradingStop({
+            symbol: options.symbol,
+            productType,
+            marginMode,
+            side,
+            takeProfit: bracketLegMoney(prices.takeProfit),
+            stopLoss: bracketLegMoney(prices.stopLoss),
+          })
+          .pipe(Effect.result);
+        if (attached._tag === "Failure") {
+          // Keep the marker, block further entries, but do NOT abort:
+          // the caller still evaluates/executes software stops for
+          // every confirmed rung this iteration (review 6311517190
+          // #3/#4); the retry runs again next iteration.
+          bracketBlocked = true;
+          yield* Effect.logWarning(
+            `[ladder] venue bracket attachment retry failed for retained rung ${side} ${rung.rungIndex} (entry order ${rung.entryOrderId ?? "unknown"}); entries blocked, software exits still evaluated, retry next iteration: ${ladderLiveFailureReason(attached.failure)}`,
+          );
+          continue;
+        }
+      }
+      const list = sideRungs(w, side);
+      const at = list.findIndex((r) => r.rungIndex === rung.rungIndex);
+      if (at >= 0) {
+        list[at] = {
+          ...list[at],
+          bracketPending: undefined,
+          bracketTakeProfit: undefined,
+          bracketStopLoss: undefined,
+        };
+      }
+      clearedAny = true;
+    }
+    if (!clearedAny) return { hold: null, bracketBlocked };
+    const clearedState = workingToState(options, w, state.lastTimestamp, state);
+    // Marker cleanup failure is NOT an unretained fill (review
+    // 6311806578 #6): the venue accepted the bracket; only the write
+    // clearing the durable marker failed. Keep the marker for the next
+    // iteration's retry, block new entries, and CONTINUE — returning a
+    // hold here would skip this candle's software exits while only a
+    // (possibly target-only) venue bracket covers the rung.
+    const persisted = yield* persistClearedBracketMarkers(repo, clearedState);
+    if (!persisted) return { hold: null, bracketBlocked: true };
+    return { hold: null, bracketBlocked };
+  });
+}
+
 /**
  * Run one paper-trading iteration: fetch candles, advance the ladder over any
  * candles newer than the last processed one, persist, and report.
  */
+/** Post-fetch breaker re-read (review 6311806578 #5): a sibling can
+ *  open this pool's breaker while OHLCV is in flight, so the pre-fetch
+ *  guard result is stale by processing time. Returns the FRESH
+ *  decision; a failed re-read fails closed (true). No breaker service
+ *  → false (the guard already decided there is nothing to read). */
+function refreshLadderBreakerAfterFetch(
+  services: LadderOptionalServices,
+  options: LadderPaperTradingOptions,
+): Effect.Effect<boolean, never, never> {
+  return Effect.gen(function* () {
+    if (Option.isNone(services.circuitBreaker)) return false;
+    const refreshed = yield* services.circuitBreaker.value
+      .isOpen(ladderDailyLossPool(options))
+      .pipe(Effect.result);
+    if (refreshed._tag === "Success") return refreshed.success;
+    yield* Effect.logWarning(
+      `[ladder] post-fetch circuit breaker re-read failed; entries blocked fail-closed this iteration, exits still evaluated: ${refreshed.failure.reason}`,
+    );
+    return true;
+  });
+}
+
+/** Read-only post-fetch pending-queue refresh (review 6312080197
+ *  #7): true when the pool's breaker queue is non-empty (or unreadable
+ *  — fail closed) at decision time. Delivery/resolution stays with
+ *  the pre-fetch drain. Skipped entirely when NO breaker is installed
+ *  (review 6312368739 #8): callers like ladder-live-smoke provide only
+ *  repo+gateway, both delivery paths no-op without a breaker, and an
+ *  unconditional queue read would block entries forever on rows no
+ *  drainer can ever clear. */
+function refreshPostFetchPendingBlocked(
+  repo: PaperTradingRepositoryService,
+  services: LadderOptionalServices,
+  options: LadderPaperTradingOptions,
+): Effect.Effect<boolean, never, never> {
+  if (Option.isNone(services.circuitBreaker)) {
+    return Effect.succeed(false);
+  }
+  return repo
+    .listPendingBreakerNotifications(ladderDailyLossPool(options))
+    .pipe(
+      Effect.result,
+      Effect.map((pending) =>
+        pending._tag === "Failure" ? true : pending.success.length > 0,
+      ),
+    );
+}
+
+/** True when `candle` is a bar whose closes this iteration's replay
+ *  just booked (review 6312080197 #6) — exit-only evaluation. */
+function isRecoveredBar(
+  recoveredBarSet: ReadonlySet<number>,
+  candle: CandleLike,
+): boolean {
+  return recoveredBarSet.has(candle.timestamp.getTime());
+}
+
+/** Post-fetch entry-block decision (review 6312080197 #1/#5/#7):
+ *  fresh latch re-read, pending-queue refresh, the caller's
+ *  stale-plan entriesBlocked flag, and the pre-fetch guard/drain/
+ *  bracket blocks — ORed. Held exits evaluate regardless. */
+function ladderPostFetchBreakerOpen(
+  services: LadderOptionalServices,
+  options: LadderPaperTradingOptions,
+  guard: LadderGuardResult,
+  postFetchBlocked: boolean,
+  drainBlocked: boolean,
+  bracketBlocked: boolean,
+): Effect.Effect<boolean, never, never> {
+  return Effect.gen(function* () {
+    const breakerOpenNow =
+      Option.isSome(services.circuitBreaker) || guard.breakerOpen
+        ? yield* refreshLadderBreakerAfterFetch(services, options)
+        : false;
+    return (
+      breakerOpenNow ||
+      postFetchBlocked ||
+      options.entriesBlocked === true ||
+      ladderEntriesBlocked(guard, drainBlocked, bracketBlocked)
+    );
+  });
+}
+
+/** SMA trend series over the fetched closes when a trend filter is armed. */
+function ladderTrendSeries(
+  candles: readonly CandleLike[],
+  options: LadderPaperTradingOptions,
+): readonly number[] | null {
+  const period = options.trendFilterPeriod ?? 0;
+  if (period <= 0) return null;
+  return calculateSMA(
+    candles.map((ck) => ck.close),
+    period,
+  );
+}
+
+/** Book one iteration's closes (or persist the no-close state). Returns
+ *  a hold result when booking could not commit; null when the caller
+ *  should build the normal iteration result. */
+function bookLadderIterationCloses(
+  repo: PaperTradingRepositoryService,
+  services: LadderOptionalServices,
+  options: LadderPaperTradingOptions,
+  state: LadderPaperState,
+  w: WorkingState,
+  snapshot: WorkingState,
+  nextState: LadderPaperState,
+  iterationCloses: readonly LadderCloseEvent[],
+  liveRecoveryIds: readonly string[],
+  lastClose: number,
+): Effect.Effect<LadderPaperIterationResult | null, KillSwitchError, never> {
+  return Effect.gen(function* () {
+    if (iterationCloses.length > 0) {
+      // ONE transaction: state + close rows + day anchor + pending breaker
+      // notification (finding 3). The pre-fix order committed the advanced
+      // state first, then the trade rows; a trade-write failure lost the
+      // close accounting forever (state advanced past the candle, breaker
+      // never notified) while the CLI caught the error and continued. Now
+      // a failure rolls the whole bar back for replay, and the pending
+      // notification makes the breaker apply recoverable and idempotent.
+      const trades = iterationCloses.map((close) =>
+        ladderTradeFromClose(options, close),
+      );
+      const breakerPnl = w.capital.minus(snapshot.capital);
+      const notificationId = `ladder:${trades.map((t) => t.id).join("|")}`;
+      const bookingBaselines = yield* resolveLadderBaselines(options);
+      const committed = yield* recordLadderCloseWithRetry(
+        repo,
+        services.killSwitch,
+        nextState,
+        trades,
+        breakerPnl,
+        notificationId,
+        "ladder close persistence failed after a confirmed fill",
+        // Per-rung recovery rows are consumed inside THIS transaction
+        // (#7) — until it commits they remain the replay evidence.
+        liveRecoveryIds,
+        bookingBaselines.capital,
+        ladderDailyLossPool(options),
+        bookingBaselines.byDate,
+      );
+      if (committed === null) {
+        return yield* persistLadderFailedCloseRecovery(
+          repo,
+          services,
+          options,
+          nextState,
+          trades,
+          breakerPnl,
+          notificationId,
+          w,
+          lastClose,
+          state,
+        );
+      }
+      yield* deliverLadderCommittedNotifications(repo, services, committed);
+      return null;
+    }
+    const persisted = yield* saveLadderStateWithRetry(
+      repo,
+      services.killSwitch,
+      nextState,
+      "state save failed after a confirmed ladder fill",
+    );
+    if (!persisted) {
+      return ladderHoldResult(
+        nextState,
+        "KILL SWITCH ENGAGED: ladder state save failed after a confirmed fill",
+        w,
+        lastClose,
+        options,
+        "unbooked",
+      );
+    }
+    return null;
+  });
+}
+
 export function runLadderPaperTradingIteration(
   options: LadderPaperTradingOptions,
 ): Effect.Effect<
@@ -2440,9 +5299,70 @@ export function runLadderPaperTradingIteration(
     const repo = yield* PaperTradingRepository;
     const gateway = yield* MarketDataGateway;
     yield* repo.ensureTables();
+    // Drain BEFORE any market-data early return (finding 10): a committed
+    // close whose breaker apply failed already advanced the persisted
+    // candle timestamp, so "no new candle" iterations used to skip the
+    // drain forever and the breaker never saw the loss. Entry gating is
+    // unchanged — entries still wait for a new candle below.
+    const services = yield* loadLadderOptionalServices();
+    // Replay retained venue-confirmed closes BEFORE the drain, so their
+    // notifications are in the queue this iteration's drain sees; then ONE
+    // ordered drain (before any load/market early return, finding 10)
+    // whose failure blocks seeds/fills but never aborts filled-rung exit
+    // evaluation below.
+    const ladderRecovery = yield* replayLadderConfirmedCloseRecoveries(
+      repo,
+      options,
+      services,
+    );
+    if (ladderRecovery.failureNote !== undefined) {
+      const stored =
+        (yield* repo.getLadderState(
+          options.exchange,
+          options.symbol,
+          options.timeframe,
+        )) ?? freshLadderState(options);
+      return ladderHoldResult(
+        stored,
+        ladderRecovery.failureNote,
+        undefined,
+        undefined,
+        undefined,
+        "unbooked",
+      );
+    }
+    const drainBlocked = yield* drainPendingLadderBreakerNotifications(
+      repo,
+      services,
+      ladderDailyLossPool(options),
+    ).pipe(Effect.orElseSucceed(() => true));
     const loaded = yield* loadLadderState(repo, gateway, options);
     if (loaded.earlyResult) return loaded.earlyResult;
     const state = loaded.state;
+    const w = stateToWorking(state);
+
+    const guard = yield* guardLadderIteration(
+      options,
+      state,
+      w,
+      repo,
+      services,
+    );
+    if (guard.early) return guard.early;
+    // Retained fills whose venue bracket never confirmed (6311103299
+    // #4): retry attachment AFTER retained state is loaded and the
+    // safety guard passed, but BEFORE candle fetching (review
+    // 6311517190 #3) — an OHLCV outage must not starve the retry, and
+    // the candle cursor stays unchanged. A failure blocks further
+    // entries without aborting stop evaluation below (#4).
+    const bracketRetry = yield* retryPendingLadderBrackets(
+      options,
+      state,
+      w,
+      repo,
+      services,
+    );
+    if (bracketRetry.hold !== null) return bracketRetry.hold;
     const candles = yield* gateway.fetchOHLCV(
       options.exchange,
       options.symbol,
@@ -2464,36 +5384,64 @@ export function runLadderPaperTradingIteration(
     }
     const startIndex = start.index ?? 0;
 
-    const w = stateToWorking(state);
-
-    const services = yield* loadLadderOptionalServices();
-    const guardResult = yield* guardLadderIteration(
-      options,
-      state,
-      w,
+    // Refresh the breaker decision AFTER the candle fetch (review
+    // 6311806578 #5): a sibling member can book a loss that opens this
+    // pool's breaker while OHLCV is in flight — the pre-fetch guard
+    // result is stale by processing time (in shadow mode no live entry
+    // check re-reads it later). Bracket retry stays pre-fetch above.
+    // Review 6312080197 #7: refresh the PENDING QUEUE too, not just
+    // the latch — a sibling loss whose breaker delivery FAILED during
+    // the wait leaves the latch closed but the loss queued. READ-ONLY
+    // re-check (delivery/resolution stays with the pre-fetch drain):
+    // any unresolved row for this pool blocks entries now; held-rung
+    // exits still evaluate either way.
+    const postFetchDrainBlocked = yield* refreshPostFetchPendingBlocked(
       repo,
       services,
+      options,
     );
-    if (guardResult) return guardResult;
+    const breakerOpen = yield* ladderPostFetchBreakerOpen(
+      services,
+      options,
+      guard,
+      postFetchDrainBlocked,
+      drainBlocked,
+      bracketRetry.bracketBlocked,
+    );
+    // Exit-only recovered bars (review 6312080197 #6): a candle whose
+    // closes this iteration's replay just booked re-evaluates ONLY
+    // exits — admitting entries from it could re-seed the same rung
+    // and send a duplicate venue order. Newer bars keep normal entry
+    // evaluation.
+    const recoveredBarSet = new Set(
+      ladderRecovery.recoveredBarTimestamps ?? [],
+    );
+    // Persisted marker from an EARLIER iteration's replay (#7): the
+    // recovery row was consumed then, but the candle never committed,
+    // so it stays exit-only until processing it commits below.
+    if (state.exitOnlyUntil !== undefined) {
+      recoveredBarSet.add(state.exitOnlyUntil);
+    }
 
-    const trendSeries =
-      (options.trendFilterPeriod ?? 0) > 0
-        ? calculateSMA(
-            candles.map((ck) => ck.close),
-            options.trendFilterPeriod ?? 0,
-          )
-        : null;
+    const trendSeries = ladderTrendSeries(candles, options);
     const openBefore = openRungCount(w);
     const snapshot = cloneWorking(w);
-    const startOfDayCapital = yield* repo.getStartOfDayCapital(
-      new Date(),
-      w.capital,
-    );
     let closedThisIteration = 0;
     const iterationFills: LadderFillEvent[] = [];
     const iterationCloses: LadderCloseEvent[] = [];
     for (let i = startIndex; i < candles.length; i++) {
-      const barEvents = advanceLadderBar(w, candles, i, options, trendSeries);
+      // Breaker open: no seeding, no new fills — but filled-rung exits in
+      // the same bar machine still evaluate (finding 2). In live mode this
+      // also means no new entry is sent to the venue, so a rejected entry
+      // can no longer abort the bar before existing exits execute.
+      const barEvents = advanceLadderBar(
+        w,
+        candles,
+        i,
+        options,
+        trendSeries,
+        breakerOpen || isRecoveredBar(recoveredBarSet, candles[i]!),
+      );
       closedThisIteration += barEvents.closes.length;
       iterationFills.push(...barEvents.fills);
       iterationCloses.push(...barEvents.closes);
@@ -2511,22 +5459,41 @@ export function runLadderPaperTradingIteration(
       repo,
       services,
     );
-    if (liveResult) return liveResult;
+    if (liveResult?.holdResult) return liveResult.holdResult;
+    const liveRecoveryIds = liveResult?.recoveryIds ?? [];
+    // Review 6312080197 #12: the reported count comes from the FINAL
+    // booked close list — live execution drops excluded modeled
+    // closes from iterationCloses in place, so its length now equals
+    // the booked trades (unchanged in paper mode, where nothing is
+    // dropped).
+    closedThisIteration = iterationCloses.length;
 
-    if (iterationCloses.length > 0 && repo.recordLadderTrades !== undefined) {
-      yield* repo.recordLadderTrades(
-        iterationCloses.map((close) => ladderTradeFromClose(options, close)),
-      );
-    }
-    if (Option.isSome(services.circuitBreaker) && iterationCloses.length > 0) {
-      yield* services.circuitBreaker.value.recordTradeResult(
-        toNumber(w.capital.minus(snapshot.capital)),
-        toNumber(startOfDayCapital),
-      );
-    }
+    // Clear the persisted exit-only marker once this iteration's commit
+    // covers the recovered candle (#7): bookLadderIterationCloses below
+    // persists nextState atomically with the closes, so a failure there
+    // leaves the marked state on disk untouched for the next retry.
+    const nextState = {
+      ...workingToState(options, w, last.timestamp, state),
+      exitOnlyUntil:
+        state.exitOnlyUntil !== undefined &&
+        state.exitOnlyUntil <= last.timestamp.getTime()
+          ? undefined
+          : state.exitOnlyUntil,
+    };
+    const bookingHold = yield* bookLadderIterationCloses(
+      repo,
+      services,
+      options,
+      state,
+      w,
+      snapshot,
+      nextState,
+      iterationCloses,
+      liveRecoveryIds,
+      last.close,
+    );
+    if (bookingHold !== null) return bookingHold;
 
-    const nextState = workingToState(options, w, last.timestamp, state);
-    yield* repo.saveLadderState(nextState);
     return buildLadderIterationResult(
       nextState,
       w,

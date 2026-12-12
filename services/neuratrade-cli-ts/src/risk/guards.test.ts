@@ -5,6 +5,7 @@ import {
   makeRiskGuard,
   type RiskContext,
 } from "./guards.js";
+import { money } from "../utils/money.js";
 
 function baseContext(overrides: Partial<RiskContext> = {}): RiskContext {
   return {
@@ -69,6 +70,71 @@ describe("makeRiskGuard", () => {
             isLive: true,
             dailyRealizedPnl: -300,
             startOfDayCapital: 10_000,
+          }),
+        )
+        .pipe(Effect.flip),
+    );
+    expect(error.violations.some((v) => v.includes("daily loss"))).toBe(true);
+  });
+
+  // PR #490 re-review finding 13: the inclusive 2% boundary in exact
+  // Decimal. Float (-2.26/113)*100 = 1.9999999999999998 passed the guard;
+  // 2.25 stays eligible, 2.26 and 2.27 against 113 must block.
+  it("enforces the inclusive daily-loss boundary in decimal arithmetic", async () => {
+    const guard = makeRiskGuard(defaultRiskLimits(true));
+    const at113 = (pnl: number) =>
+      baseContext({
+        isLive: true,
+        capital: 113,
+        peakCapital: 113,
+        startOfDayCapital: 113,
+        dailyRealizedPnl: pnl,
+        positionValue: 10,
+        productType: "USDT-FUTURES",
+      });
+    await Effect.runPromise(guard.check(at113(-2.25)));
+    for (const pnl of [-2.26, -2.27]) {
+      const error = await Effect.runPromise(
+        guard.check(at113(pnl)).pipe(Effect.flip),
+      );
+      expect(error.violations.some((v) => v.includes("daily loss"))).toBe(true);
+    }
+    // Same boundary via the Decimal ledger fields the flow engine passes.
+    const error = await Effect.runPromise(
+      guard
+        .check({
+          ...at113(-2.26),
+          dailyRealizedPnlDecimal: money("-2.26"),
+          startOfDayCapitalDecimal: money("113"),
+        })
+        .pipe(Effect.flip),
+    );
+    expect(error.violations.some((v) => v.includes("daily loss"))).toBe(true);
+  });
+
+  // Zero-limit tolerance: a clean account (0 PnL) at limit 0 passes; any
+  // negative loss at limit 0 violates.
+  it("allows zero realized PnL at a zero daily-loss limit, blocks any loss", async () => {
+    const guard = makeRiskGuard({
+      ...defaultRiskLimits(true),
+      maxDailyLossPct: 0,
+    });
+    await Effect.runPromise(
+      guard.check(
+        baseContext({
+          isLive: true,
+          dailyRealizedPnl: 0,
+          productType: "USDT-FUTURES",
+        }),
+      ),
+    );
+    const error = await Effect.runPromise(
+      guard
+        .check(
+          baseContext({
+            isLive: true,
+            dailyRealizedPnl: -0.01,
+            productType: "USDT-FUTURES",
           }),
         )
         .pipe(Effect.flip),
@@ -266,19 +332,24 @@ describe("makeRiskGuard", () => {
     expect(overLimit.violations.some((v) => v.includes("drawdown"))).toBe(true);
   });
 
-  it("allows daily loss exactly at the max and blocks just over", async () => {
+  // Daily loss uses `>=` (unlike drawdown/position-size above): the circuit
+  // breaker latches at exactly the limit, so the guard must not approve one
+  // more entry on a day that has already reached it (PR #490 finding 1).
+  it("blocks daily loss exactly at the max and just over", async () => {
     const guard = makeRiskGuard(defaultRiskLimits(true));
     const atLimit = await Effect.runPromise(
-      guard.check(
-        baseContext({
-          isLive: true,
-          productType: "USDT-FUTURES",
-          dailyRealizedPnl: -200,
-          startOfDayCapital: 10_000,
-        }),
-      ),
+      guard
+        .check(
+          baseContext({
+            isLive: true,
+            productType: "USDT-FUTURES",
+            dailyRealizedPnl: -200,
+            startOfDayCapital: 10_000,
+          }),
+        )
+        .pipe(Effect.flip),
     );
-    expect(atLimit).toBeUndefined();
+    expect(atLimit.violations.some((v) => v.includes("daily loss"))).toBe(true);
     const overLimit = await Effect.runPromise(
       guard
         .check(
