@@ -396,16 +396,17 @@ class CircuitBreakerSQLite implements CircuitBreakerService {
    *  (review 6311517190 #8) — the ONLY legacy '' halts a ladder pool may
    *  inherit. Fresh databases never stamp (no swap ever runs). */
   private legacyHaltStamped(date: string = todayKey()): boolean {
-    try {
-      const row = this.db
-        .query(
-          `SELECT 1 AS stamped FROM risk_circuit_breaker_migration_halt WHERE date = ?`,
-        )
-        .get(date) as { stamped: number } | null;
-      return row !== null;
-    } catch {
-      return false;
-    }
+    // A failed stamp READ is unknown state, not a missing stamp (review
+    // 6311806578 #7): let the SQL error propagate to the callers'
+    // CircuitBreakerError handlers (fail closed) instead of reporting
+    // "not stamped" and silently dropping an active migration halt.
+    // `false` is returned only when the query succeeds and finds no row.
+    const row = this.db
+      .query(
+        `SELECT 1 AS stamped FROM risk_circuit_breaker_migration_halt WHERE date = ?`,
+      )
+      .get(date) as { stamped: number } | null;
+    return row !== null;
   }
 
   /**
@@ -430,7 +431,30 @@ class CircuitBreakerSQLite implements CircuitBreakerService {
 
   private readRowEffective(pool: string = ""): DailyBreakerRow | null {
     const scoped = this.readRow(pool);
-    if (scoped !== null) return scoped;
+    if (scoped !== null) {
+      // A scoped row must never mask an active migration halt (review
+      // 6311806578 #8): a break-even exit booked while the inherited
+      // latch was open creates this pool's row with open=0, and returning
+      // it directly would re-admit entries without a reset. The
+      // effective latch is scoped-latch OR stamped-legacy-latch; the
+      // scoped row still reports its own PnL/reason when it is the one
+      // halting.
+      if (
+        scoped.open ||
+        !(pool.startsWith("ladder:") || pool.startsWith("ladder-wl:"))
+      ) {
+        return scoped;
+      }
+      if (!this.legacyHaltStamped()) return scoped;
+      const legacy = this.readRow("");
+      if (legacy === null && this.rowVanished("")) {
+        throw new Error(
+          "inherited unscoped circuit-breaker row was observed earlier and has vanished; failing closed",
+        );
+      }
+      if (legacy === null || !legacy.open) return scoped;
+      return { ...scoped, open: true, reason: legacy.reason };
+    }
     if (this.rowVanished(pool)) {
       throw new Error(
         "today's circuit-breaker row was observed earlier and has vanished; failing closed",
@@ -664,6 +688,20 @@ class CircuitBreakerSQLite implements CircuitBreakerService {
               existing.reason,
               options?.by ?? "",
             );
+          // Retire the migration stamp in the SAME transaction (review
+          // 6311806578 #9): this authorized unscoped reset cleared the
+          // migrated '' latch — the only halt the stamp ever vouched
+          // for. Keeping it would make ladder pools inherit any LATER
+          // unscoped loss that reopens '' today. A scoped-pool reset
+          // never reaches here with pool="", and a failed/rolled-back
+          // reset rolls the DELETE back with it.
+          if (pool === "") {
+            this.db
+              .query(
+                "DELETE FROM risk_circuit_breaker_migration_halt WHERE date = ?",
+              )
+              .run(date);
+          }
           this.observedRowKeys.add(`${date}|${pool}`);
           this.db.exec("COMMIT");
         } catch (err) {

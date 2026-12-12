@@ -127,6 +127,27 @@ export function planLadderPortfolioRebalance(
 }
 
 /**
+ * Effective rebalance cap for one member under an explicit plan-
+ * usability policy (review 6311806578 #12): a plan whose refresh was
+ * DUE but deferred (incomplete balance coverage) is STALE — its caps
+ * were derived from balances that no longer hold, so reusing them can
+ * allow orders larger than the verified target. While stale, entries
+ * are blocked outright (cap 0; exits are unaffected — they do not size
+ * from this cap). A never-built plan (empty map) keeps the
+ * pre-rebalance base sizing (undefined), and a rebuilt plan clears
+ * staleness so its verified caps apply again.
+ */
+export function effectiveLadderRebalanceCap(
+  plan: ReadonlyMap<string, LadderRebalancePlan>,
+  stale: boolean,
+  key: string,
+): number | undefined {
+  if (plan.size === 0) return undefined;
+  if (stale) return 0;
+  return plan.get(key)?.positionPct;
+}
+
+/**
  * Expected members with no BOOKED result this sweep (review 6309770193
  * #2/H): a skipped/unbooked/fetch-failed member must defer the account
  * summary — summing only the members that did book would publish a

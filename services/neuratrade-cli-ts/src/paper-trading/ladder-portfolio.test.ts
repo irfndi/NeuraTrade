@@ -2,6 +2,7 @@ import { describe, expect, it } from "bun:test";
 import { money } from "../utils/money.js";
 import {
   allocateLadderPortfolioCapital,
+  effectiveLadderRebalanceCap,
   missingLadderBookedMembers,
   planLadderPortfolioRebalance,
   summarizeLadderPortfolio,
@@ -152,5 +153,41 @@ describe("ladder shared portfolio", () => {
     expect(plans.get("ENA")?.positionPct).toBe(100);
     // Above-target member sizes down to 12.5/26 ≈ 48%.
     expect(plans.get("GPS")?.positionPct).toBeCloseTo(48.0769, 3);
+  });
+
+  // Review 6311806578 #12: a DUE refresh deferred by incomplete
+  // coverage expires the existing plan — its stale caps must NOT size
+  // entries (they can exceed the verified target once a missing
+  // member's balance moved). Entries block at cap 0 until coverage
+  // returns and a fresh plan rebuilds; a never-built plan keeps base
+  // sizing.
+  it("blocks entries at cap 0 while a due rebalance plan is stale", () => {
+    const entries = [{ key: "A" }, { key: "B" }];
+    const plan = planLadderPortfolioRebalance(
+      entries,
+      new Map([
+        ["A", money("800")],
+        ["B", money("800")],
+      ]),
+    );
+    // Usable plan: verified caps apply (100% each at equal balances).
+    expect(effectiveLadderRebalanceCap(plan, false, "B")).toBe(100);
+    // Stale (due refresh deferred, e.g. A evicted at $400): NOT the old
+    // 100% cap, and NOT uncapped either — entries blocked at 0.
+    expect(effectiveLadderRebalanceCap(plan, true, "B")).toBe(0);
+    expect(effectiveLadderRebalanceCap(plan, true, "A")).toBe(0);
+    // Coverage returns with A's new balance: rebuilt plan caps B at
+    // target 600/800 = 75% (the CR scenario's correct value).
+    const rebuilt = planLadderPortfolioRebalance(
+      entries,
+      new Map([
+        ["A", money("400")],
+        ["B", money("800")],
+      ]),
+    );
+    expect(effectiveLadderRebalanceCap(rebuilt, false, "B")).toBe(75);
+    // Never-built plan: base sizing (no cap), stale flag irrelevant.
+    expect(effectiveLadderRebalanceCap(new Map(), true, "B")).toBeUndefined();
+    expect(effectiveLadderRebalanceCap(new Map(), false, "B")).toBeUndefined();
   });
 });

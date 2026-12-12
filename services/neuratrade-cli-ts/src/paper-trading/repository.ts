@@ -3167,6 +3167,100 @@ export class PaperTradingRepositorySQLite implements PaperTradingRepositoryServi
    * split capital and PnL across two committed states. Undefined when
    * any member capital is unverifiable.
    */
+  /** All-time booked PnL for ONE member triple, any booking pool. */
+  private ladderMemberPnlAllPools(member: LadderPoolSnapshotMember): Decimal {
+    const rows = this.db
+      .query(
+        `SELECT COALESCE(pnl_decimal, CAST(pnl AS TEXT)) AS pnl_value
+         FROM ladder_paper_trades
+         WHERE exchange = ? AND symbol = ? AND timeframe = ?`,
+      )
+      .all(member.exchange, member.symbol, member.timeframe) as Array<{
+      pnl_value: string;
+    }>;
+    return rows.reduce(
+      (total, row) => total.plus(new Decimal(row.pnl_value)),
+      money(0),
+    );
+  }
+
+  /**
+   * Pool-exact member capital for a watchlist pool (review 6311806578
+   * #1): `base + this pool's all-time booked PnL for the member`, where
+   * the base is the member's allocation — portfolio-member row first
+   * (keyed by THIS portfolio), then the caller's fallback allocation,
+   * then the base implied by the shared state row (state capital minus
+   * the member's all-pool booked PnL, which cancels contamination from
+   * another watchlist sharing the same state partition). The PnL side
+   * of the snapshot is pool-scoped the same way, so openingCapital =
+   * Σbases + pool PnL before the date — never moved by a foreign
+   * watchlist's close on a shared triple.
+   */
+  private ladderWatchlistMemberCapital(
+    pool: string,
+    member: LadderPoolSnapshotMember,
+  ): Decimal | undefined {
+    const base =
+      this.ladderMemberPortfolioFallback(pool, member) ??
+      member.fallbackCapital ??
+      this.ladderMemberStateBase(member);
+    if (base === undefined) return undefined;
+    return base.plus(this.ladderMemberPnlInPool(pool, member));
+  }
+
+  /** All-time booked PnL for one member under THIS pool's filter. */
+  private ladderMemberPnlInPool(
+    pool: string,
+    member: LadderPoolSnapshotMember,
+  ): Decimal {
+    const filter = ladderMemberFilter(pool, [member]);
+    // Triple restriction first: the filter's booking_pool branch alone
+    // would count every pool trade for every member.
+    const rows = this.db
+      .query(
+        `SELECT COALESCE(pnl_decimal, CAST(pnl AS TEXT)) AS pnl_value
+         FROM ladder_paper_trades
+         WHERE exchange = ? AND symbol = ? AND timeframe = ? AND ${filter.clause}`,
+      )
+      .all(
+        member.exchange,
+        member.symbol,
+        member.timeframe,
+        ...filter.params,
+      ) as Array<{
+      pnl_value: string;
+    }>;
+    return rows.reduce(
+      (total, row) => total.plus(new Decimal(row.pnl_value)),
+      money(0),
+    );
+  }
+
+  /** Allocation implied by a member's state row: its current capital
+   *  minus every booked PnL on that triple (any pool). Undefined when
+   *  no state row exists or it does not parse. */
+  private ladderMemberStateBase(
+    member: LadderPoolSnapshotMember,
+  ): Decimal | undefined {
+    const row = this.db
+      .query(
+        `SELECT state_json FROM ladder_paper_state
+         WHERE exchange = ? AND symbol = ? AND timeframe = ?`,
+      )
+      .get(member.exchange, member.symbol, member.timeframe) as {
+      state_json: string;
+    } | null;
+    if (row === null) return undefined;
+    try {
+      const parsed = JSON.parse(row.state_json) as { capital?: unknown };
+      return new Decimal(String(parsed.capital)).minus(
+        this.ladderMemberPnlAllPools(member),
+      );
+    } catch {
+      return undefined;
+    }
+  }
+
   private ladderPoolSnapshotInTx(
     pool: string,
     members: readonly LadderPoolSnapshotMember[],
@@ -3174,6 +3268,15 @@ export class PaperTradingRepositorySQLite implements PaperTradingRepositoryServi
   ): LadderPoolSnapshot | undefined {
     let capital = money(0);
     for (const member of members) {
+      if (pool.startsWith("ladder-wl:")) {
+        // Pool-exact cash (review 6311806578 #1): never the shared
+        // state row's raw capital — a BTC-only watchlist's loss must
+        // not move a BTC+ETH watchlist's opening anchor.
+        const memberCapital = this.ladderWatchlistMemberCapital(pool, member);
+        if (memberCapital === undefined) return undefined;
+        capital = capital.plus(memberCapital);
+        continue;
+      }
       const row = this.db
         .query(
           `SELECT state_json FROM ladder_paper_state

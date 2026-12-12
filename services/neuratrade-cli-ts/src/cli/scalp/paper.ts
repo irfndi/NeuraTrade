@@ -76,6 +76,7 @@ import {
 } from "../../paper-trading/ladder-engine.js";
 import {
   allocateLadderPortfolioCapital,
+  effectiveLadderRebalanceCap,
   missingLadderBookedMembers,
   planLadderPortfolioRebalance,
   type LadderRebalancePlan,
@@ -1999,6 +2000,11 @@ function paperTradeProgram(args: PaperTradeArgs) {
     let ladderRebalancePlan: ReadonlyMap<string, LadderRebalancePlan> =
       new Map();
     let ladderRebalanceAt = 0;
+    // Plan usability (review 6311806578 #12): set when a DUE refresh is
+    // deferred by incomplete balance coverage while a plan exists —
+    // its caps are stale and must not size entries (see
+    // effectiveLadderRebalanceCap). Cleared when a refresh rebuilds.
+    let ladderRebalanceStale = false;
     const ladderRefreshRebalancePlan = (): string[] => {
       if (
         ladderRebalanceMs <= 0 ||
@@ -2014,8 +2020,12 @@ function paperTradeProgram(args: PaperTradeArgs) {
         .map((row) => row.key)
         .filter((key) => !ladderLiveCapital.has(key));
       if (missing.length > 0) {
+        // An existing plan is now EXPIRED (review 6311806578 #12): mark
+        // it stale so entries block (cap 0) instead of reusing caps
+        // derived from balances that no longer hold; exits stay open.
+        if (ladderRebalancePlan.size > 0) ladderRebalanceStale = true;
         return [
-          `[${new Date().toISOString()}] REBALANCE SKIPPED: ${missing.length}/${ladderPortfolioRows.length} member(s) missing live capital (${missing.join(", ")})`,
+          `[${new Date().toISOString()}] REBALANCE SKIPPED: ${missing.length}/${ladderPortfolioRows.length} member(s) missing live capital (${missing.join(", ")}); ${ladderRebalanceStale ? "stale plan caps NOT applied — entries blocked until full coverage returns, exits available" : "no prior plan to expire"}`,
         ];
       }
       const plan = planLadderPortfolioRebalance(
@@ -2027,6 +2037,7 @@ function paperTradeProgram(args: PaperTradeArgs) {
       );
       if (plan.size === 0) return [];
       ladderRebalancePlan = plan;
+      ladderRebalanceStale = false;
       ladderRebalanceAt = Date.now();
       return [...plan].map(
         ([key, entry]) =>
@@ -2034,7 +2045,11 @@ function paperTradeProgram(args: PaperTradeArgs) {
       );
     };
     const ladderRebalanceCapFor = (key: string): number | undefined =>
-      ladderRebalancePlan.get(key)?.positionPct;
+      effectiveLadderRebalanceCap(
+        ladderRebalancePlan,
+        ladderRebalanceStale,
+        key,
+      );
 
     const makeSpotOptions = (
       symbol: string,

@@ -538,17 +538,25 @@ describe("CircuitBreakerService", () => {
   // post-upgrade UNSCOPED loss must never be inherited by a ladder
   // pool through the legacy fallback.
   it("does not inherit a fresh-database unscoped halt into ladder pools", async () => {
-    const db = freshDb();
-    const cb = makeCircuitBreakerService(db, 2);
-    await Effect.runPromise(cb.recordTradeResult(-20, 1000));
-    expect(await Effect.runPromise(cb.isOpen())).toBe(true);
-    expect(
-      await Effect.runPromise(cb.isOpen("ladder-wl:ladder:anything")),
-    ).toBe(false);
-    expect(await Effect.runPromise(cb.isOpen("ladder:bybit:TEST:15m"))).toBe(
-      false,
-    );
-    db.close();
+    // UTC clock pinned (review 6311806578 #11): a midnight rollover
+    // between the loss write and the isOpen reads would move reads to a
+    // fresh day and report closed for the wrong reason.
+    setSystemTime(new Date("2026-08-20T12:00:00.000Z"));
+    try {
+      const db = freshDb();
+      const cb = makeCircuitBreakerService(db, 2);
+      await Effect.runPromise(cb.recordTradeResult(-20, 1000));
+      expect(await Effect.runPromise(cb.isOpen())).toBe(true);
+      expect(
+        await Effect.runPromise(cb.isOpen("ladder-wl:ladder:anything")),
+      ).toBe(false);
+      expect(await Effect.runPromise(cb.isOpen("ladder:bybit:TEST:15m"))).toBe(
+        false,
+      );
+      db.close();
+    } finally {
+      setSystemTime();
+    }
   });
 
   // Reviews 6311517190 #8/#13/#14/#15: a halt that existed at the
@@ -558,8 +566,17 @@ describe("CircuitBreakerService", () => {
   // fails closed; and an authorized unscoped reset binds the RAW
   // stored PnL text ("-2.0" for a migrated NULL-decimal row).
   it("inherits only migration-stamped halts, rejects inherited resets, fails closed on vanish, resets migrated rows by raw text", async () => {
+    setSystemTime(new Date("2026-08-20T12:00:00.000Z"));
+    try {
+      await inheritedMigrationHaltScenario();
+    } finally {
+      setSystemTime();
+    }
+  });
+
+  async function inheritedMigrationHaltScenario(): Promise<void> {
     const db = freshDb();
-    const today = new Date().toISOString().slice(0, 10);
+    const today = "2026-08-20";
     // Pre-pool schema: date-only latch, REAL PnL -2, open.
     db.exec(`
       CREATE TABLE risk_circuit_breaker (
@@ -595,11 +612,22 @@ describe("CircuitBreakerService", () => {
     const vanished = await Effect.runPromise(Effect.result(cb.isOpen(pool)));
     expect(vanished._tag).toBe("Failure");
     db.close();
-  });
+  }
 
   it("resets a migrated NULL-decimal row by binding its raw stored PnL text", async () => {
+    // Clock pinned (review 6311806578 #11): a UTC rollover before the
+    // reset would target the fresh day instead, leaving no audit row.
+    setSystemTime(new Date("2026-08-20T12:00:00.000Z"));
+    try {
+      await migratedRawTextResetScenario();
+    } finally {
+      setSystemTime();
+    }
+  });
+
+  async function migratedRawTextResetScenario(): Promise<void> {
     const db = freshDb();
-    const today = new Date().toISOString().slice(0, 10);
+    const today = "2026-08-20";
     db.exec(`
       CREATE TABLE risk_circuit_breaker (
         date TEXT PRIMARY KEY,
@@ -623,5 +651,105 @@ describe("CircuitBreakerService", () => {
       .all() as Array<{ cleared_by: string }>;
     expect(audits).toHaveLength(1);
     db.close();
+  }
+
+  // Review 6311806578 #7/#8/#9: a failed stamp READ fails closed (never
+  // "not stamped"); a scoped open=0 row created by a break-even exit
+  // must not mask the migration halt; and the authorized unscoped reset
+  // retires the stamp in its own transaction, so a LATER unscoped loss
+  // re-tripping '' the same day is not inherited by ladder pools.
+  it("fails closed on stamp-read errors, keeps the migration halt over scoped rows, and retires the stamp on unscoped reset", async () => {
+    setSystemTime(new Date("2026-08-20T12:00:00.000Z"));
+    try {
+      const db = freshDb();
+      const today = "2026-08-20";
+      db.exec(`
+        CREATE TABLE risk_circuit_breaker (
+          date TEXT PRIMARY KEY,
+          daily_pnl REAL NOT NULL DEFAULT 0,
+          open BOOLEAN NOT NULL DEFAULT 0,
+          reason TEXT NOT NULL DEFAULT '',
+          updated_at DATETIME NOT NULL
+        );
+      `);
+      db.query(
+        "INSERT INTO risk_circuit_breaker (date, daily_pnl, open, reason, updated_at) VALUES (?, -2, 1, 'legacy daily loss', datetime('now'))",
+      ).run(today);
+      const cb = makeCircuitBreakerService(db, 2);
+      const pool =
+        "ladder-wl:ladder:bybit-futures:15m:1000:bybit-futures:BTC/USDT:USDT:15m";
+      expect(await Effect.runPromise(cb.isOpen(pool))).toBe(true);
+
+      // #8: a break-even exit books a scoped row with open=0 — the pool
+      // still reports the migration halt (and stays bookable: this
+      // recordTradeResult itself succeeded).
+      await Effect.runPromise(
+        cb.recordTradeResult(0, 1000, "breakeven-exit", undefined, pool),
+      );
+      expect(await Effect.runPromise(cb.isOpen(pool))).toBe(true);
+      expect(await Effect.runPromise(cb.getReason(pool))).toBe(
+        "legacy daily loss",
+      );
+
+      // #7: breaking the stamp read fails closed instead of reporting
+      // "not stamped" (the scoped row above would otherwise read open).
+      const scopedOnly =
+        "ladder-wl:ladder:bybit-futures:15m:500:bybit-futures:ETH/USDT:USDT:15m";
+      db.exec("DROP TABLE risk_circuit_breaker_migration_halt");
+      const brokenStamp = await Effect.runPromise(
+        Effect.result(cb.isOpen(scopedOnly)),
+      );
+      expect(brokenStamp._tag).toBe("Failure");
+      const brokenReset = await Effect.runPromise(
+        Effect.result(cb.reset({ authorized: true, pool: scopedOnly })),
+      );
+      expect(brokenReset._tag).toBe("Failure");
+      db.close();
+    } finally {
+      setSystemTime();
+    }
+  });
+
+  it("does not inherit a new unscoped halt after the authorized reset retires the migration stamp", async () => {
+    setSystemTime(new Date("2026-08-20T12:00:00.000Z"));
+    try {
+      const db = freshDb();
+      const today = "2026-08-20";
+      db.exec(`
+        CREATE TABLE risk_circuit_breaker (
+          date TEXT PRIMARY KEY,
+          daily_pnl REAL NOT NULL DEFAULT 0,
+          open BOOLEAN NOT NULL DEFAULT 0,
+          reason TEXT NOT NULL DEFAULT '',
+          updated_at DATETIME NOT NULL
+        );
+      `);
+      db.query(
+        "INSERT INTO risk_circuit_breaker (date, daily_pnl, open, reason, updated_at) VALUES (?, -2, 1, 'legacy daily loss', datetime('now'))",
+      ).run(today);
+      const cb = makeCircuitBreakerService(db, 2);
+      const pool =
+        "ladder-wl:ladder:bybit-futures:15m:1000:bybit-futures:BTC/USDT:USDT:15m";
+      expect(await Effect.runPromise(cb.isOpen(pool))).toBe(true);
+      // Authorized unscoped reset: clears '' AND retires the stamp.
+      await Effect.runPromise(cb.reset({ authorized: true, by: "op" }));
+      expect(await Effect.runPromise(cb.isOpen(pool))).toBe(false);
+      const stamp = db
+        .query(
+          "SELECT COUNT(*) AS n FROM risk_circuit_breaker_migration_halt WHERE date = ?",
+        )
+        .get(today) as { n: number };
+      expect(stamp.n).toBe(0);
+      // A later unscoped loss re-trips '' — ladder pools must NOT
+      // inherit the NEW halt (the stamp vouched only for the old one).
+      await Effect.runPromise(
+        cb.recordTradeResult(-50, 1000, "new-unscoped-loss"),
+      );
+      expect(await Effect.runPromise(cb.isOpen())).toBe(true);
+      expect(await Effect.runPromise(cb.isOpen(pool))).toBe(false);
+      db.close();
+    } finally {
+      setSystemTime();
+    }
   });
 });

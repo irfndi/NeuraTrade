@@ -4363,6 +4363,91 @@ describe("PaperTradingRepositorySQLite", () => {
     db.close();
   });
 
+  // Review 6311806578 #1: cash and PnL must come from the SAME pool. A
+  // BTC-only watchlist books a −100 loss on the shared BTC state
+  // partition; the BTC+ETH watchlist's snapshot (capital AND opening)
+  // must not move — its cash is its own allocations plus its own
+  // pool's booked PnL, never the shared partition row.
+  it("keeps a watchlist snapshot pool-exact when another watchlist shares a partition", async () => {
+    const db = new Database(":memory:");
+    const repository = new PaperTradingRepositorySQLite(db);
+    await Effect.runPromise(repository.ensureTables());
+    const poolB =
+      "ladder-wl:ladder:bybit-futures:15m:1500:bybit-futures:BTC/USDT:USDT:15m,bybit-futures:ETH/USDT:USDT:15m";
+    const poolA = "ladder:bybit-futures:BTC/USDT:USDT:15m";
+    const membersB = [
+      {
+        exchange: "bybit-futures",
+        symbol: "BTC/USDT:USDT",
+        timeframe: "15m",
+        fallbackCapital: money("1000"),
+      },
+      {
+        exchange: "bybit-futures",
+        symbol: "ETH/USDT:USDT",
+        timeframe: "15m",
+        fallbackCapital: money("500"),
+      },
+    ];
+    const closedAt = new Date("2026-08-21T00:15:00.000Z");
+    const stateA = {
+      ...freshLadderState({
+        exchange: "bybit-futures",
+        symbol: "BTC/USDT:USDT",
+        timeframe: "15m",
+        rungs: 2,
+        gridStepPct: 1,
+        gridMaxGrids: 5,
+        gridPauseAfterLossBars: 0,
+        feePct: 0.05,
+        slippageBps: 0,
+        initialCapital: 1000,
+        trendFilterPeriod: 0,
+        leverage: 1,
+      }),
+      capital: money("900"),
+      lastTimestamp: closedAt,
+      updatedAt: closedAt,
+    };
+    await Effect.runPromise(
+      repository.recordLadderClose(
+        stateA,
+        [
+          {
+            id: "btc-only-loss",
+            exchange: "bybit-futures",
+            symbol: "BTC/USDT:USDT",
+            timeframe: "15m",
+            side: "long",
+            rungIndex: 1,
+            entryPrice: money("100"),
+            exitPrice: money("90"),
+            capitalBefore: money("1000"),
+            capitalAfter: money("900"),
+            pnl: money("-100"),
+            pnlPct: money("-10"),
+            exitReason: "stop",
+            openedAt: new Date("2026-08-21T00:00:00.000Z"),
+            closedAt,
+          },
+        ],
+        money("-100"),
+        "ladder:btc-only-loss",
+        undefined,
+        undefined,
+        poolA,
+        new Map([["2026-08-21", money("1000")]]),
+      ),
+    );
+    const snapshotB = await Effect.runPromise(
+      repository.getLadderPoolSnapshot!(poolB, membersB, "2026-08-21"),
+    );
+    expect(snapshotB?.capital.toString()).toBe("1500");
+    expect(snapshotB?.pnlOnOrAfter.toString()).toBe("0");
+    expect(snapshotB?.openingCapital.toString()).toBe("1500");
+    db.close();
+  });
+
   // Review 6311517190 #7: pending-queue reads are pool-scoped — Grid's
   // list never sees a Ladder anchor-pending row (placeholder zero
   // capital), and one pool's scoped list holds only its own rows.
