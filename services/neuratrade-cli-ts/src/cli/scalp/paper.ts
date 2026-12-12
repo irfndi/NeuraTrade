@@ -76,11 +76,8 @@ import {
 } from "../../paper-trading/ladder-engine.js";
 import {
   allocateLadderPortfolioCapital,
-  clearLadderBookedCapital,
-  markLadderBookedCapitalUnavailable,
   missingLadderBookedMembers,
   planLadderPortfolioRebalance,
-  refreshLadderBookedCapital,
   type LadderRebalancePlan,
   summarizeLadderPortfolio,
 } from "../../paper-trading/ladder-portfolio.js";
@@ -1991,47 +1988,11 @@ function paperTradeProgram(args: PaperTradeArgs) {
     // maxPositionPct). 0 disables; default every 24h.
     const ladderRebalanceMs = ladderRebalanceIntervalMs();
     const ladderLiveCapital = new Map<string, number>();
-    // Last BOOKED capital per member (review 6309770193 #8/B): seeded
-    // from persisted member ladder state so the combined opening-cash
-    // baseline is the cash the partitions actually hold at day start,
-    // not configured --capital. Updated ONLY on booked results (never
-    // deleted on a skip — the pre-skip booked balance IS the opening
-    // cash); ladderLiveCapital below is the rebalance map, which DOES
-    // drop a skipped member so no stale capital refreshes the plan (#3/H).
-    const ladderBookedCapital = new Map<string, Decimal>();
-    // Members whose booked-balance READ failed at startup (review
-    // 6310298142 #1): distinct from a successful no-state result. Their
-    // allocation must NOT substitute for the unknown real balance in
-    // the combined opening cash — the anchor computation fails closed
-    // (no combined baseline) until a verified balance lands. The
-    // allocation seeds only members with NO booked state at all.
-    const ladderBookedUnavailable = new Set<string>();
-    for (const row of ladderPortfolioRows) {
-      const persistedResult = yield* paperRepo
-        .getLadderState(
-          resolveFuturesMarketExchange(
-            row.entry.exchange ?? args.exchange,
-            true,
-          ),
-          row.entry.symbol,
-          args.timeframe,
-        )
-        .pipe(Effect.result);
-      if (persistedResult._tag === "Failure") {
-        ladderBookedUnavailable.add(row.key);
-        yield* Console.error(
-          `⚠️ Ladder booked balance for ${row.key} could not be read (${persistedResult.failure.reason}) — combined opening cash will fail closed (no substituted allocation) until a verified balance is reloaded`,
-        );
-        continue;
-      }
-      const persisted = persistedResult.success;
-      ladderBookedCapital.set(
-        row.key,
-        persisted?.capital ??
-          ladderPortfolio.allocations.get(row.key) ??
-          money(args.capital),
-      );
-    }
+    // No booked-capital cache (review 6311517190 nitpick): the combined
+    // baseline resolver re-reads member state fresh in ONE repository
+    // snapshot at close-commit time (see resolveWatchlistCombinedBaseline
+    // below), so a startup/post-skip cache would only ever be stale.
+    // ladderLiveCapital above stays for rebalancing only.
     // Members with a booked result in the CURRENT sweep (#2/H): the
     // account summary is deferred until every expected member books.
     const ladderBookedThisSweep = new Set<string>();
@@ -2249,84 +2210,52 @@ function paperTradeProgram(args: PaperTradeArgs) {
     };
 
     // Combined-baseline resolver (review 6310696230, corrected by
-    // 6311103299): re-reads every member's BOOKED state from the
-    // repository at close-commit time, so a sibling recovery replayed
-    // during this concurrent sweep is reflected even before that
-    // sibling's post-iteration cache refresh. A failed member read
-    // fails the WHOLE baseline closed (undefined — never a substituted
-    // allocation); a successful no-state member falls back to its
-    // allocation. Verified reads also refresh the cache; failed reads
-    // mark the member unavailable, keeping its last value for
-    // diagnostics only. Values stay Decimal end-to-end.
+    // 6311103299, made atomic by review 6311517190 #1): member BOOKED
+    // capitals and today's booked pool PnL come from ONE repository
+    // snapshot transaction (getLadderPoolSnapshot) at close-commit
+    // time, so a concurrent sibling close can never split cash and PnL
+    // across two committed states (which mis-anchored the day's
+    // opening by exactly the sibling's PnL). A member with no booked
+    // state falls back to its allocation; an unverifiable member (or
+    // a failed snapshot read) fails the WHOLE baseline closed
+    // (undefined — never a substituted allocation).
     //
-    // The returned pair is a SNAPSHOT, not an opening balance:
-    // `capital` is current booked cash across members, and the dated
-    // entry is that cash MINUS today's already-booked pool PnL from the
-    // ledger — i.e. today's opening. Passing current cash as today's
-    // opening anchored a day at post-loss cash after an unanchored
-    // close (or at a sibling's today-gain balance) on the repository
-    // side; it now re-derives/corrects from the ledger instead. A
-    // failed ledger read fails the baseline closed like a member read.
+    // The returned pair: `capital` is current booked cash across
+    // members, and the dated entry is that cash MINUS today's
+    // already-booked pool PnL — i.e. today's opening, both from the
+    // same snapshot. Values stay Decimal end-to-end.
     const resolveWatchlistCombinedBaseline = (): Effect.Effect<
       LadderCombinedBaseline | undefined,
       never,
       never
     > =>
       Effect.gen(function* () {
-        let total = money(0);
-        for (const row of ladderPortfolioRows) {
-          const memberResult = yield* paperRepo
-            .getLadderState(
-              resolveFuturesMarketExchange(
+        const todayKey = new Date().toISOString().slice(0, 10);
+        if (paperRepo.getLadderPoolSnapshot === undefined) return undefined;
+        const snapshot = yield* paperRepo
+          .getLadderPoolSnapshot(
+            ladderPortfolioId !== undefined
+              ? `ladder-wl:${ladderPortfolioId}`
+              : "ladder",
+            ladderPortfolioRows.map((row) => ({
+              exchange: resolveFuturesMarketExchange(
                 row.entry.exchange ?? args.exchange,
                 true,
               ),
-              row.entry.symbol,
-              args.timeframe,
-            )
-            .pipe(Effect.result);
-          if (memberResult._tag === "Failure") {
-            markLadderBookedCapitalUnavailable(
-              ladderBookedUnavailable,
-              row.key,
-            );
-            return undefined;
-          }
-          if (memberResult.success === null) {
-            clearLadderBookedCapital(
-              ladderBookedCapital,
-              ladderBookedUnavailable,
-              row.key,
-            );
-            total = total.plus(
-              ladderPortfolio.allocations.get(row.key) ?? money(0),
-            );
-          } else {
-            refreshLadderBookedCapital(
-              ladderBookedCapital,
-              ladderBookedUnavailable,
-              row.key,
-              memberResult.success.capital,
-            );
-            total = total.plus(memberResult.success.capital);
-          }
-        }
-        const today = new Date();
-        const todayKey = today.toISOString().slice(0, 10);
-        const bookedToday = yield* paperRepo
-          .getTodayRealizedPnl(
-            today,
-            ladderPortfolioId !== undefined
-              ? `ladder-wl:${ladderPortfolioId}`
-              : undefined,
+              symbol: row.entry.symbol,
+              timeframe: args.timeframe,
+              fallbackCapital:
+                ladderPortfolio.allocations.get(row.key) ?? money(0),
+            })),
+            todayKey,
           )
           .pipe(Effect.result);
-        if (bookedToday._tag === "Failure") {
+        if (snapshot._tag === "Failure" || snapshot.success === undefined) {
           return undefined;
         }
         return {
-          capital: total,
-          byDate: new Map([[todayKey, total.minus(bookedToday.success)]]),
+          capital: snapshot.success.capital,
+          byDate: new Map([[todayKey, snapshot.success.openingCapital]]),
         };
       });
 
@@ -2621,54 +2550,13 @@ function paperTradeProgram(args: PaperTradeArgs) {
         // sizing siblings off the old balance.
         if (ladderResult.bookingStatus === "unbooked") {
           ladderLiveCapital.delete(input.entryKey);
-          // Review 6310298142 #2 + 6310696230: recovery replay may have
-          // COMMITTED a new booked balance before this iteration failed
-          // (e.g. the candle fetch). Refresh the opening-cash cache from
-          // the verified repository state so a sibling's next close
-          // cannot anchor the day on the pre-recovery balance — but skip
-          // all equity/rebalance/portfolio writes above. A FAILED reload
-          // keeps the last value for diagnostics but marks it
-          // unavailable for accounting (combined baseline fails closed);
-          // a successful NO-STATE read clears the entry so the allocation
-          // fallback applies, as it should for a never-booked member.
-          const reloaded = yield* paperRepo
-            .getLadderState(
-              resolveFuturesMarketExchange(input.entryExchange, true),
-              input.entry.symbol,
-              args.timeframe,
-            )
-            .pipe(Effect.result);
-          if (reloaded._tag === "Success" && reloaded.success !== null) {
-            refreshLadderBookedCapital(
-              ladderBookedCapital,
-              ladderBookedUnavailable,
-              input.entryKey,
-              reloaded.success.capital,
-            );
-          } else if (reloaded._tag === "Success") {
-            clearLadderBookedCapital(
-              ladderBookedCapital,
-              ladderBookedUnavailable,
-              input.entryKey,
-            );
-          } else {
-            yield* Console.warn(
-              `⚠️ Ladder booked-capital reload FAILED for ${input.entryKey}; last balance kept for diagnostics but marked unavailable — combined opening cash fails closed until verified`,
-            );
-            markLadderBookedCapitalUnavailable(
-              ladderBookedUnavailable,
-              input.entryKey,
-            );
-          }
+          // No booked-capital reload here (review 6311517190 nitpick):
+          // the combined baseline is resolved fresh from the repository
+          // snapshot at the next close commit, so a recovery that
+          // committed before this failure is reflected automatically.
           return;
         }
         ladderLiveCapital.set(input.entryKey, ladderResult.capital);
-        refreshLadderBookedCapital(
-          ladderBookedCapital,
-          ladderBookedUnavailable,
-          input.entryKey,
-          money(ladderResult.capital),
-        );
         ladderBookedThisSweep.add(input.entryKey);
         // Call through the repo object — extracting the method unbound loses `this.db`.
         yield* paperRepo.saveLadderPortfolioMember({

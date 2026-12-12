@@ -1561,6 +1561,19 @@ interface LadderLiveEntry {
   readonly side: LadderSide;
   readonly rungIndex: number;
   readonly fill: FuturesOrderFill;
+  /** Venue bracket attachment failed (review 6311517190 #4): the fill is
+   *  retained with bracketPending set; software exits still evaluate. */
+  readonly bracketPending?: boolean;
+  readonly bracketTakeProfit?: number;
+  readonly bracketStopLoss?: number;
+}
+
+/** Exact bracket prices submitted with a live entry (review 6311517190
+ *  #2): computed from the theoretical fill price ONCE, persisted in the
+ *  entry checkpoint, and resent verbatim on every retry. */
+interface LadderLiveBracket {
+  readonly takeProfit: number;
+  readonly stopLoss?: number;
 }
 
 /** Confirmed venue fills for one bar: entries plus index-aligned exits. */
@@ -1597,6 +1610,7 @@ function executeLadderFillLive(
   onConfirmedEntry?: (
     fill: LadderFillEvent,
     confirmed: FuturesOrderFill,
+    bracket?: LadderLiveBracket,
   ) => Effect.Effect<
     void,
     ExchangeError | RiskError | PaperTradingRepositoryError | KillSwitchError,
@@ -1611,7 +1625,11 @@ function executeLadderFillLive(
     never
   >,
 ): Effect.Effect<
-  FuturesOrderFill,
+  {
+    readonly fill: FuturesOrderFill;
+    readonly bracketPending: boolean;
+    readonly bracket?: LadderLiveBracket;
+  },
   ExchangeError | RiskError | PaperTradingRepositoryError | KillSwitchError,
   never
 > {
@@ -1741,36 +1759,50 @@ function executeLadderFillLive(
     // bracketPending (6311103299): cleared ONLY after the venue accepts
     // the bracket below — a crash or attachment failure leaves it set
     // for the restart retry instead of an unprotected open position.
+    // Bracket prices are computed from the THEORETICAL fill price once,
+    // BEFORE the checkpoint, and persisted with it (review 6311517190
+    // #2): a retry resends these exact prices instead of recomputing
+    // them from the confirmed venue price after a restart.
+    const bracket =
+      adapter.setTradingStop !== undefined
+        ? liveBracketPrices(fill, fillPrice, options)
+        : undefined;
     if (onConfirmedEntry !== undefined) {
-      yield* onConfirmedEntry(fill, confirmed);
+      yield* onConfirmedEntry(fill, confirmed, bracket);
     }
-    if (adapter.setTradingStop !== undefined) {
-      const { takeProfit, stopLoss } = liveBracketPrices(
-        fill,
-        fillPrice,
-        options,
-      );
+    let bracketPending = false;
+    if (adapter.setTradingStop !== undefined && bracket !== undefined) {
       const attached = yield* adapter
         .setTradingStop({
           symbol: options.symbol,
           productType,
           marginMode,
           side: fill.side,
-          takeProfit: money(takeProfit),
-          stopLoss: stopLoss === undefined ? undefined : money(stopLoss),
+          takeProfit: money(bracket.takeProfit),
+          stopLoss:
+            bracket.stopLoss === undefined
+              ? undefined
+              : money(bracket.stopLoss),
         })
         .pipe(Effect.result);
       if (attached._tag === "Failure") {
-        // Propagate (6311103299): the retained entry stays durable with
-        // bracketPending set; the caller hold/kill path runs and the
-        // next iteration retries attachment — never re-sending the entry.
-        return yield* Effect.fail(attached.failure);
+        // Software exits stay available (review 6311517190 #4): the
+        // retained entry stays durable with bracketPending set and its
+        // persisted prices; the caller continues to stop evaluation
+        // for this and every confirmed rung, blocks further entries,
+        // and retries attachment next iteration — never re-sending
+        // the entry order.
+        bracketPending = true;
+        yield* Effect.logWarning(
+          `[ladder] venue bracket attachment failed for confirmed rung ${fill.side} ${fill.rungIndex} (entry order ${confirmed.orderId}); fill retained protected by software exits, bracket retry next iteration: ${ladderLiveFailureReason(attached.failure)}`,
+        );
+        return { fill: confirmed, bracketPending, bracket };
       }
     }
     if (onBracketAttached !== undefined) {
       yield* onBracketAttached(fill, confirmed);
     }
-    return confirmed;
+    return { fill: confirmed, bracketPending, bracket };
   });
 }
 
@@ -1857,6 +1889,7 @@ function executeLadderBarLive(
   onConfirmedEntry?: (
     fill: LadderFillEvent,
     confirmed: FuturesOrderFill,
+    bracket?: LadderLiveBracket,
   ) => Effect.Effect<
     void,
     ExchangeError | RiskError | PaperTradingRepositoryError | KillSwitchError,
@@ -1888,7 +1921,7 @@ function executeLadderBarLive(
       // right after the fill confirms and before venue stops attach
       // (review 6310696230): a later rung's failure — or a crash during
       // setTradingStop — must never discard an earlier venue fill.
-      const confirmed = yield* executeLadderFillLive(
+      const outcome = yield* executeLadderFillLive(
         fill,
         w,
         options,
@@ -1901,11 +1934,35 @@ function executeLadderBarLive(
         onConfirmedEntry,
         onBracketAttached,
       );
+      const confirmed = outcome.fill;
       entries.push({
         side: fill.side,
         rungIndex: fill.rungIndex,
         fill: confirmed,
+        bracketPending: outcome.bracketPending ? true : undefined,
+        bracketTakeProfit: outcome.bracketPending
+          ? outcome.bracket?.takeProfit
+          : undefined,
+        bracketStopLoss: outcome.bracketPending
+          ? outcome.bracket?.stopLoss
+          : undefined,
       });
+      if (outcome.bracketPending) {
+        // Stamp the pending marker (+ exact prices) onto the post-bar
+        // working rung so the booked next state carries it (review
+        // 6311517190 #4). A rung the bar already closed theoretically
+        // is gone from `w` — its booked close removes the marker.
+        const list = fill.side === "long" ? w.longRungs : w.shortRungs;
+        const at = list.findIndex((r) => r.rungIndex === fill.rungIndex);
+        if (at >= 0) {
+          list[at] = {
+            ...list[at],
+            bracketPending: true,
+            bracketTakeProfit: outcome.bracket?.takeProfit,
+            bracketStopLoss: outcome.bracket?.stopLoss,
+          };
+        }
+      }
     }
     const exits: (FuturesOrderFill | null)[] = [];
     // A close is only a real reduce-only order when the rung it reduces was
@@ -2244,9 +2301,13 @@ function describeCloseFailure(
 function ladderEntriesBlocked(
   guard: LadderGuardResult,
   drainBlocked: boolean,
+  bracketBlocked?: boolean,
 ): boolean {
   return (
-    guard.breakerOpen || drainBlocked || guard.entryReadFailure !== undefined
+    guard.breakerOpen ||
+    drainBlocked ||
+    bracketBlocked === true ||
+    guard.entryReadFailure !== undefined
   );
 }
 
@@ -2451,19 +2512,26 @@ function saveLadderStateWithRetry(
 function drainPendingLadderBreakerNotifications(
   repo: PaperTradingRepositoryService,
   services: LadderOptionalServices,
+  pool?: string,
 ): Effect.Effect<boolean, PaperTradingRepositoryError | CircuitBreakerError> {
   return Effect.gen(function* () {
     // FIFO, stop at first failure: returns entriesBlocked (true when a
     // notification remains pending or delivery/cleanup failed). The caller
     // must NOT abort on this: filled-rung exits still evaluate below.
     if (Option.isNone(services.circuitBreaker)) return false;
-    // Finalize anchor-pending rows whose pool day has now settled
-    // (6311103299 #3) BEFORE reading the queue, so retained losses are
-    // stamped with their ledger-derived opening and delivered in order.
+    // Pool-scoped drain (review 6311517190 #7): an unresolved loss in
+    // ANOTHER pool must never block this pool's entries or strand its
+    // ready rows. Finalize anchor-pending rows whose pool day has now
+    // settled (6311103299 #3) BEFORE reading the queue, so retained
+    // losses are stamped with their ledger-derived opening and
+    // delivered in order. The drain also reconstructs a first deferred
+    // day's opening from the cash+ledger snapshot when no earlier
+    // anchor exists (review 6311517190 #5/#8) — provider recovery
+    // alone delivers the retained row with no new close required.
     if (repo.resolveDeferredBreakerNotifications !== undefined) {
-      yield* repo.resolveDeferredBreakerNotifications().pipe(Effect.result);
+      yield* repo.resolveDeferredBreakerNotifications(pool).pipe(Effect.result);
     }
-    const pending = yield* repo.listPendingBreakerNotifications();
+    const pending = yield* repo.listPendingBreakerNotifications(pool);
     for (const notification of pending) {
       if (notification.anchorPending === true) {
         // Unresolved opening balance: never deliver with a placeholder
@@ -3662,6 +3730,7 @@ function executeLadderLiveEvents(
     const onConfirmedEntry = (
       fill: LadderFillEvent,
       confirmed: FuturesOrderFill,
+      bracket?: LadderLiveBracket,
     ): Effect.Effect<
       void,
       ExchangeError | RiskError | PaperTradingRepositoryError | KillSwitchError,
@@ -3701,7 +3770,11 @@ function executeLadderLiveEvents(
           // Bracket attaches AFTER this persist (6311103299 #4): the
           // marker survives a crash/failure during setTradingStop and
           // drives the restart retry; cleared only on venue accept.
+          // The EXACT prices submitted first are persisted here too
+          // (review 6311517190 #2) so the retry resends them verbatim.
           bracketPending: true,
+          bracketTakeProfit: bracket?.takeProfit,
+          bracketStopLoss: bracket?.stopLoss,
         };
         const at = list.findIndex((r) => r.rungIndex === fill.rungIndex);
         if (at >= 0) list[at] = stamped;
@@ -3745,7 +3818,14 @@ function executeLadderLiveEvents(
           const list =
             fill.side === "long" ? target.longRungs : target.shortRungs;
           const at = list.findIndex((r) => r.rungIndex === fill.rungIndex);
-          if (at >= 0) list[at] = { ...list[at], bracketPending: undefined };
+          if (at >= 0) {
+            list[at] = {
+              ...list[at],
+              bracketPending: undefined,
+              bracketTakeProfit: undefined,
+              bracketStopLoss: undefined,
+            };
+          }
         }
         const entryState = workingToState(
           options,
@@ -3753,18 +3833,19 @@ function executeLadderLiveEvents(
           state.lastTimestamp,
           state,
         );
-        const saved = yield* saveLadderStateWithRetry(
-          repo,
-          services.killSwitch,
-          entryState,
-          `state save failed after venue bracket attached for confirmed ladder entry ${confirmed.orderId}`,
-        );
-        if (!saved) {
-          unretainedEntryRef.current = { orderId: confirmed.orderId };
-          return yield* Effect.fail(
-            new PaperTradingRepositoryError(
-              `failed to persist cleared bracket marker for confirmed entry ${confirmed.orderId}`,
-            ),
+        const saved = yield* repo
+          .saveLadderState(entryState)
+          .pipe(Effect.result);
+        if (saved._tag === "Failure") {
+          // Marker-save failure is NOT an unretained fill (review
+          // 6311517190 #9): the entry checkpoint committed earlier and
+          // the venue accepted the bracket, so the fill stays retained
+          // and protected. Log the failed marker update and leave the
+          // marker pending in the durable checkpoint for the next
+          // iteration's retry (same persisted prices); only a failure
+          // to save the fill itself (onConfirmedEntry) is unretained.
+          yield* Effect.logWarning(
+            `[ladder] bracket marker update failed for confirmed entry ${confirmed.orderId}; fill retained and venue-protected, marker retry next iteration: ${saved.failure instanceof Error ? saved.failure.message : String(saved.failure)}`,
           );
         }
       });
@@ -4153,8 +4234,12 @@ function deliverLadderCommittedNotifications(
   return Effect.gen(function* () {
     if (Option.isNone(services.circuitBreaker)) return;
     for (const notification of committed) {
+      // Pool-scoped head check (review 6311517190 #7/#12): the queue
+      // head that matters is THIS pool's head — another pool's row can
+      // never defer this pool's delivery, and `committed` is already
+      // in persisted queue order so older resolved rows deliver first.
       const pending = yield* repo
-        .listPendingBreakerNotifications()
+        .listPendingBreakerNotifications(notification.pool)
         .pipe(Effect.result);
       if (pending._tag === "Failure") {
         yield* Effect.logWarning(
@@ -4202,9 +4287,10 @@ function deliverLadderCommittedNotifications(
  * loaded state BEFORE any bar advances — the filled-rung path would
  * otherwise skip these rungs forever, leaving the position open without
  * its exchange-side TP/SL. The entry order is never re-sent: only
- * setTradingStop. A failure holds the iteration (booked: the retained
- * state is already durable, cursor unadvanced) so the next iteration
- * retries; success clears the markers and persists before bars run.
+ * setTradingStop, resending the prices persisted at first submission.
+ * Runs BEFORE candle fetching (review 6311517190 #3) so an OHLCV outage
+ * cannot starve it; a failure blocks further entries but never aborts
+ * stop evaluation (#4) — success clears the markers and persists.
  */
 function retryPendingLadderBrackets(
   options: LadderPaperTradingOptions,
@@ -4213,12 +4299,16 @@ function retryPendingLadderBrackets(
   repo: PaperTradingRepositoryService,
   services: LadderOptionalServices,
 ): Effect.Effect<
-  LadderPaperIterationResult | null,
+  {
+    readonly hold: LadderPaperIterationResult | null;
+    readonly bracketBlocked: boolean;
+  },
   PaperTradingRepositoryError | KillSwitchError
 > {
   return Effect.gen(function* () {
+    const none = { hold: null, bracketBlocked: false } as const;
     if (options.isLive !== true || Option.isNone(services.adapter)) {
-      return null;
+      return none;
     }
     const pending: { side: LadderSide; rung: LadderPaperRungState }[] = [];
     for (const side of ["long", "short"] as const) {
@@ -4228,48 +4318,72 @@ function retryPendingLadderBrackets(
         }
       }
     }
-    if (pending.length === 0) return null;
+    if (pending.length === 0) return none;
     const adapter = services.adapter.value;
     const productType = options.productType ?? "USDT-FUTURES";
     const marginMode = options.marginMode ?? "isolated";
+    let bracketBlocked = false;
+    let clearedAny = false;
     for (const { side, rung } of pending) {
+      // Same prices as the first submission (review 6311517190 #2):
+      // persisted at the checkpoint; legacy rows without them fall
+      // back to deriving from the confirmed entry price.
+      let prices =
+        rung.bracketTakeProfit !== undefined
+          ? {
+              takeProfit: rung.bracketTakeProfit,
+              stopLoss: rung.bracketStopLoss,
+            }
+          : liveBracketPrices(
+              {
+                rungIndex: rung.rungIndex,
+                side,
+                fillPrice: rung.entryPrice,
+                level: rung.level,
+                qty: rung.filledQty ?? 0,
+              },
+              money(rung.entryPrice),
+              options,
+            );
       if (adapter.setTradingStop !== undefined) {
-        const { takeProfit, stopLoss } = liveBracketPrices(
-          {
-            rungIndex: rung.rungIndex,
-            side,
-            fillPrice: rung.entryPrice,
-            level: rung.level,
-            qty: rung.filledQty ?? 0,
-          },
-          money(rung.entryPrice),
-          options,
-        );
         const attached = yield* adapter
           .setTradingStop({
             symbol: options.symbol,
             productType,
             marginMode,
             side,
-            takeProfit: money(takeProfit),
-            stopLoss: stopLoss === undefined ? undefined : money(stopLoss),
+            takeProfit: money(prices.takeProfit),
+            stopLoss:
+              prices.stopLoss === undefined
+                ? undefined
+                : money(prices.stopLoss),
           })
           .pipe(Effect.result);
         if (attached._tag === "Failure") {
-          return ladderHoldResult(
-            state,
-            `venue bracket attachment failed for retained ladder rung ${side} ${rung.rungIndex} (entry order ${rung.entryOrderId ?? "unknown"}); holding for retry, entry NOT re-sent: ${ladderLiveFailureReason(attached.failure)}`,
-            w,
-            undefined,
-            options,
-            "booked",
+          // Keep the marker, block further entries, but do NOT abort:
+          // the caller still evaluates/executes software stops for
+          // every confirmed rung this iteration (review 6311517190
+          // #3/#4); the retry runs again next iteration.
+          bracketBlocked = true;
+          yield* Effect.logWarning(
+            `[ladder] venue bracket attachment retry failed for retained rung ${side} ${rung.rungIndex} (entry order ${rung.entryOrderId ?? "unknown"}); entries blocked, software exits still evaluated, retry next iteration: ${ladderLiveFailureReason(attached.failure)}`,
           );
+          continue;
         }
       }
       const list = sideRungs(w, side);
       const at = list.findIndex((r) => r.rungIndex === rung.rungIndex);
-      if (at >= 0) list[at] = { ...list[at], bracketPending: undefined };
+      if (at >= 0) {
+        list[at] = {
+          ...list[at],
+          bracketPending: undefined,
+          bracketTakeProfit: undefined,
+          bracketStopLoss: undefined,
+        };
+      }
+      clearedAny = true;
     }
+    if (!clearedAny) return { hold: null, bracketBlocked };
     const clearedState = workingToState(options, w, state.lastTimestamp, state);
     const persisted = yield* saveLadderStateWithRetry(
       repo,
@@ -4278,16 +4392,19 @@ function retryPendingLadderBrackets(
       "state save failed after retained ladder bracket attachment",
     );
     if (!persisted) {
-      return ladderHoldResult(
-        state,
-        "KILL SWITCH ENGAGED: ladder state save failed after retained bracket attachment",
-        w,
-        undefined,
-        options,
-        "unbooked",
-      );
+      return {
+        hold: ladderHoldResult(
+          state,
+          "KILL SWITCH ENGAGED: ladder state save failed after retained bracket attachment",
+          w,
+          undefined,
+          options,
+          "unbooked",
+        ),
+        bracketBlocked: true,
+      };
     }
-    return null;
+    return { hold: null, bracketBlocked };
   });
 }
 
@@ -4344,10 +4461,35 @@ export function runLadderPaperTradingIteration(
     const drainBlocked = yield* drainPendingLadderBreakerNotifications(
       repo,
       services,
+      ladderDailyLossPool(options),
     ).pipe(Effect.orElseSucceed(() => true));
     const loaded = yield* loadLadderState(repo, gateway, options);
     if (loaded.earlyResult) return loaded.earlyResult;
     const state = loaded.state;
+    const w = stateToWorking(state);
+
+    const guard = yield* guardLadderIteration(
+      options,
+      state,
+      w,
+      repo,
+      services,
+    );
+    if (guard.early) return guard.early;
+    // Retained fills whose venue bracket never confirmed (6311103299
+    // #4): retry attachment AFTER retained state is loaded and the
+    // safety guard passed, but BEFORE candle fetching (review
+    // 6311517190 #3) — an OHLCV outage must not starve the retry, and
+    // the candle cursor stays unchanged. A failure blocks further
+    // entries without aborting stop evaluation below (#4).
+    const bracketRetry = yield* retryPendingLadderBrackets(
+      options,
+      state,
+      w,
+      repo,
+      services,
+    );
+    if (bracketRetry.hold !== null) return bracketRetry.hold;
     const candles = yield* gateway.fetchOHLCV(
       options.exchange,
       options.symbol,
@@ -4369,28 +4511,11 @@ export function runLadderPaperTradingIteration(
     }
     const startIndex = start.index ?? 0;
 
-    const w = stateToWorking(state);
-
-    const guard = yield* guardLadderIteration(
-      options,
-      state,
-      w,
-      repo,
-      services,
+    const breakerOpen = ladderEntriesBlocked(
+      guard,
+      drainBlocked,
+      bracketRetry.bracketBlocked,
     );
-    if (guard.early) return guard.early;
-    // Retained fills whose venue bracket never confirmed (6311103299 #4):
-    // retry attachment BEFORE the bar loop skips them as already-filled.
-    // A failure holds this iteration; the candle cursor does not advance.
-    const bracketRetry = yield* retryPendingLadderBrackets(
-      options,
-      state,
-      w,
-      repo,
-      services,
-    );
-    if (bracketRetry !== null) return bracketRetry;
-    const breakerOpen = ladderEntriesBlocked(guard, drainBlocked);
 
     const trendSeries =
       (options.trendFilterPeriod ?? 0) > 0

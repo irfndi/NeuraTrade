@@ -292,6 +292,14 @@ export interface LadderPaperRungState {
    * still-held rung instead of skipping it as already-filled.
    */
   readonly bracketPending?: boolean;
+  /**
+   * Exact TP/SL prices first submitted with the venue bracket
+   * (review 6311517190 #2). Persisted with the entry checkpoint at the
+   * first attempt so a retry resends the same prices instead of
+   * recomputing them from the confirmed fill price.
+   */
+  readonly bracketTakeProfit?: number;
+  readonly bracketStopLoss?: number;
 }
 
 /**

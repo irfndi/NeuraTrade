@@ -533,4 +533,95 @@ describe("CircuitBreakerService", () => {
       setSystemTime();
     }
   });
+
+  // Review 6311517190 #8: a fresh database has no migration, so a
+  // post-upgrade UNSCOPED loss must never be inherited by a ladder
+  // pool through the legacy fallback.
+  it("does not inherit a fresh-database unscoped halt into ladder pools", async () => {
+    const db = freshDb();
+    const cb = makeCircuitBreakerService(db, 2);
+    await Effect.runPromise(cb.recordTradeResult(-20, 1000));
+    expect(await Effect.runPromise(cb.isOpen())).toBe(true);
+    expect(
+      await Effect.runPromise(cb.isOpen("ladder-wl:ladder:anything")),
+    ).toBe(false);
+    expect(await Effect.runPromise(cb.isOpen("ladder:bybit:TEST:15m"))).toBe(
+      false,
+    );
+    db.close();
+  });
+
+  // Reviews 6311517190 #8/#13/#14/#15: a halt that existed at the
+  // pool migration IS stamped and inherited same-day; a pool reset
+  // against the inherited latch is rejected explicitly (never a
+  // silent success while isOpen stays true); a vanished inherited row
+  // fails closed; and an authorized unscoped reset binds the RAW
+  // stored PnL text ("-2.0" for a migrated NULL-decimal row).
+  it("inherits only migration-stamped halts, rejects inherited resets, fails closed on vanish, resets migrated rows by raw text", async () => {
+    const db = freshDb();
+    const today = new Date().toISOString().slice(0, 10);
+    // Pre-pool schema: date-only latch, REAL PnL -2, open.
+    db.exec(`
+      CREATE TABLE risk_circuit_breaker (
+        date TEXT PRIMARY KEY,
+        daily_pnl REAL NOT NULL DEFAULT 0,
+        open BOOLEAN NOT NULL DEFAULT 0,
+        reason TEXT NOT NULL DEFAULT '',
+        updated_at DATETIME NOT NULL
+      );
+    `);
+    db.query(
+      `INSERT INTO risk_circuit_breaker (date, daily_pnl, open, reason, updated_at)
+       VALUES (?, -2, 1, 'legacy daily loss', datetime('now'))`,
+    ).run(today);
+    const cb = makeCircuitBreakerService(db, 2);
+    const pool =
+      "ladder-wl:ladder:bybit-futures:15m:1000:bybit-futures:BTC/USDT:USDT:15m";
+    // Stamped at migration → inherited by ladder pools same-day.
+    expect(await Effect.runPromise(cb.isOpen(pool))).toBe(true);
+    // Pool reset against the inherited latch: explicit rejection.
+    const resetResult = await Effect.runPromise(
+      Effect.result(cb.reset({ authorized: true, pool, by: "op" })),
+    );
+    expect(resetResult._tag).toBe("Failure");
+    if (resetResult._tag === "Failure") {
+      expect(resetResult.failure.reason).toContain("inherits");
+    }
+    expect(await Effect.runPromise(cb.isOpen(pool))).toBe(true);
+    // Inherited row vanishes after being observed → fail closed.
+    db.query(
+      "DELETE FROM risk_circuit_breaker WHERE date = ? AND pool = ''",
+    ).run(today);
+    const vanished = await Effect.runPromise(Effect.result(cb.isOpen(pool)));
+    expect(vanished._tag).toBe("Failure");
+    db.close();
+  });
+
+  it("resets a migrated NULL-decimal row by binding its raw stored PnL text", async () => {
+    const db = freshDb();
+    const today = new Date().toISOString().slice(0, 10);
+    db.exec(`
+      CREATE TABLE risk_circuit_breaker (
+        date TEXT PRIMARY KEY,
+        daily_pnl REAL NOT NULL DEFAULT 0,
+        open BOOLEAN NOT NULL DEFAULT 0,
+        reason TEXT NOT NULL DEFAULT '',
+        updated_at DATETIME NOT NULL
+      );
+    `);
+    db.query(
+      `INSERT INTO risk_circuit_breaker (date, daily_pnl, open, reason, updated_at)
+       VALUES (?, -2.0, 1, 'legacy daily loss', datetime('now'))`,
+    ).run(today);
+    const cb = makeCircuitBreakerService(db, 2);
+    // Migrated row: daily_pnl_decimal is NULL, REAL stores -2 → the
+    // stored text is "-2.0"; binding normalized "-2" would miss.
+    await Effect.runPromise(cb.reset({ authorized: true, by: "op" }));
+    expect(await Effect.runPromise(cb.isOpen())).toBe(false);
+    const audits = db
+      .query("SELECT cleared_by FROM risk_circuit_breaker_resets")
+      .all() as Array<{ cleared_by: string }>;
+    expect(audits).toHaveLength(1);
+    db.close();
+  });
 });

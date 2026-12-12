@@ -1925,8 +1925,13 @@ function drainPendingBreakerNotifications(
     // first failure so a later notification can never apply ahead of an
     // earlier pending one. Returns true when entries must block (a row
     // remains pending or the drain failed partway).
-    const pending = yield* repo.listPendingBreakerNotifications();
+    // Pool-scoped queue (review 6311517190 #7): Grid sees only its own
+    // rows, and never an anchor-pending Ladder row (placeholder zero
+    // capital) — those stay for Ladder to resolve with its verified
+    // opening balance; neither delivered nor deleted here.
+    const pending = yield* repo.listPendingBreakerNotifications("grid");
     for (const notification of pending) {
+      if (notification.anchorPending === true) continue;
       const applied = yield* circuitBreaker
         .recordTradeResult(
           toNumber(notification.realizedPnl),
@@ -1976,7 +1981,7 @@ function deliverGridNotificationIfQueueEmpty(
 ): Effect.Effect<void, never> {
   return Effect.gen(function* () {
     const pending = yield* repo
-      .listPendingBreakerNotifications()
+      .listPendingBreakerNotifications("grid")
       .pipe(Effect.result);
     if (pending._tag === "Failure") {
       yield* Effect.logWarning(

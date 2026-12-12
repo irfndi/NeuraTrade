@@ -152,6 +152,11 @@ interface LadderRungJson {
   readonly entryFee?: string;
   /** Venue bracket not yet confirmed for this retained fill. */
   readonly bracketPending?: boolean;
+  /** Exact TP/SL prices first submitted with the venue bracket
+   *  (review 6311517190 #2): persisted at the first attempt so a
+   *  restart retry resends the SAME prices, never recomputed ones. */
+  readonly bracketTakeProfit?: number;
+  readonly bracketStopLoss?: number;
 }
 
 /**
@@ -456,6 +461,25 @@ export interface BreakerNotificationPending {
    * with a placeholder capital, and never skipped for a later row.
    */
   readonly anchorPending?: boolean;
+}
+
+/** One member of a pool cash snapshot: identity plus the allocation used
+ *  only when the member has never booked (no persisted ladder state). */
+export interface LadderPoolSnapshotMember {
+  readonly exchange: string;
+  readonly symbol: string;
+  readonly timeframe: string;
+  readonly fallbackCapital?: Decimal;
+}
+
+/** Atomic cash+ledger snapshot for a ladder pool (review 6311517190
+ *  #1/#6): `openingCapital = capital − pnlOnOrAfter` is the pool's
+ *  opening balance for the snapshot date, with both reads taken inside
+ *  one transaction. */
+export interface LadderPoolSnapshot {
+  readonly capital: Decimal;
+  readonly pnlOnOrAfter: Decimal;
+  readonly openingCapital: Decimal;
 }
 
 /**
@@ -779,7 +803,13 @@ export interface PaperTradingRepositoryService {
    * still reaches the breaker on the next iteration instead of drifting
    * permanently (PR #490 findings 1 and 3).
    */
-  readonly listPendingBreakerNotifications: () => Effect.Effect<
+  readonly listPendingBreakerNotifications: (
+    /** Booking-pool scope (review 6311517190 #7): only that pool's rows,
+     *  FIFO within the pool, so one pool's unresolved deferred loss can
+     *  never block — or be consumed by — another pool's drain. Omitted
+     *  keeps the legacy all-pools queue for reporting/tests. */
+    pool?: string,
+  ) => Effect.Effect<
     readonly BreakerNotificationPending[],
     PaperTradingRepositoryError,
     never
@@ -795,8 +825,33 @@ export interface PaperTradingRepositoryService {
    * interface so in-memory fakes stay valid; engines treat a missing
    * method as "still pending" and block entries behind the row.
    */
-  readonly resolveDeferredBreakerNotifications?: () => Effect.Effect<
+  readonly resolveDeferredBreakerNotifications?: (
+    /** Pool scope (review 6311517190 #7): resolve only this pool's
+     *  deferred rows. Omitted = every pool with pending rows. */
+    pool?: string,
+  ) => Effect.Effect<
     readonly BreakerNotificationPending[],
+    PaperTradingRepositoryError,
+    never
+  >;
+
+  /**
+   * Atomic ladder-pool cash+ledger snapshot (review 6311517190 #1/#6):
+   * member booked capitals (persisted ladder state, allocation fallback
+   * for never-booked members) AND pool PnL booked on/after `dateKey`,
+   * read inside ONE transaction so a concurrent sibling close can never
+   * split the pair across two committed states. `openingCapital` is
+   * capital − pnlOnOrAfter: the pool's opening balance for `dateKey` as
+   * of this snapshot. Undefined when any member's capital cannot be
+   * verified (no state and no fallback) — callers fail closed.
+   * Optional on the interface for legacy fakes; production implements it.
+   */
+  readonly getLadderPoolSnapshot?: (
+    pool: string,
+    members: readonly LadderPoolSnapshotMember[],
+    dateKey: string,
+  ) => Effect.Effect<
+    LadderPoolSnapshot | undefined,
     PaperTradingRepositoryError,
     never
   >;
@@ -2623,6 +2678,8 @@ export class PaperTradingRepositorySQLite implements PaperTradingRepositoryServi
             entryOrderId: r.entryOrderId,
             entryFee: r.entryFee === undefined ? undefined : money(r.entryFee),
             bracketPending: r.bracketPending,
+            bracketTakeProfit: r.bracketTakeProfit,
+            bracketStopLoss: r.bracketStopLoss,
           })),
           shortRungs: parsed.shortRungs.map((r) => ({
             rungIndex: r.rungIndex,
@@ -2638,6 +2695,8 @@ export class PaperTradingRepositorySQLite implements PaperTradingRepositoryServi
             entryOrderId: r.entryOrderId,
             entryFee: r.entryFee === undefined ? undefined : money(r.entryFee),
             bracketPending: r.bracketPending,
+            bracketTakeProfit: r.bracketTakeProfit,
+            bracketStopLoss: r.bracketStopLoss,
           })),
           longBase: parsed.longBase,
           shortBase: parsed.shortBase,
@@ -3072,6 +3131,118 @@ export class PaperTradingRepositorySQLite implements PaperTradingRepositoryServi
   }
 
   /**
+   * Allocation fallback for a never-booked member, from the persisted
+   * portfolio-member row (review 6311517190 #5): the CLI writes it after
+   * every booked member iteration. Undefined when no row exists.
+   */
+  private ladderMemberPortfolioFallback(
+    pool: string,
+    member: LadderPoolMember,
+  ): Decimal | undefined {
+    if (!pool.startsWith("ladder-wl:")) return undefined;
+    const portfolioId = pool.slice("ladder-wl:".length);
+    try {
+      const row = this.db
+        .query(
+          `SELECT COALESCE(allocated_capital_decimal, CAST(allocated_capital AS TEXT)) AS allocated_value
+           FROM ladder_paper_portfolio_member
+           WHERE portfolio_id = ? AND exchange = ? AND symbol = ? AND timeframe = ?`,
+        )
+        .get(portfolioId, member.exchange, member.symbol, member.timeframe) as {
+        allocated_value: string;
+      } | null;
+      return row === null ? undefined : new Decimal(row.allocated_value);
+    } catch {
+      return undefined;
+    }
+  }
+
+  /**
+   * Cash+ledger snapshot for a pool inside the caller's transaction
+   * (review 6311517190 #1/#6/#8): every member's booked capital (state
+   * row, else explicit/portfolio fallback) and the pool PnL booked
+   * on/after `dateKey`, all read under the CURRENT transaction — the
+   * caller owns the boundary (close tx, drain tx, or the read tx in
+   * getLadderPoolSnapshot), so a concurrent sibling close can never
+   * split capital and PnL across two committed states. Undefined when
+   * any member capital is unverifiable.
+   */
+  private ladderPoolSnapshotInTx(
+    pool: string,
+    members: readonly LadderPoolSnapshotMember[],
+    dateKey: string,
+  ): LadderPoolSnapshot | undefined {
+    let capital = money(0);
+    for (const member of members) {
+      const row = this.db
+        .query(
+          `SELECT state_json FROM ladder_paper_state
+           WHERE exchange = ? AND symbol = ? AND timeframe = ?`,
+        )
+        .get(member.exchange, member.symbol, member.timeframe) as {
+        state_json: string;
+      } | null;
+      if (row === null) {
+        const fallback =
+          member.fallbackCapital ??
+          this.ladderMemberPortfolioFallback(pool, member);
+        if (fallback === undefined) return undefined;
+        capital = capital.plus(fallback);
+        continue;
+      }
+      let memberCapital: Decimal;
+      try {
+        const parsed = JSON.parse(row.state_json) as { capital?: unknown };
+        memberCapital = new Decimal(String(parsed.capital));
+      } catch {
+        return undefined;
+      }
+      capital = capital.plus(memberCapital);
+    }
+    const pnlOnOrAfter = this.ladderPoolPnlBetween(pool, dateKey, "9999-12-31");
+    return {
+      capital,
+      pnlOnOrAfter,
+      openingCapital: capital.minus(pnlOnOrAfter),
+    };
+  }
+
+  /** Snapshot opening for a pool parsed from its key (see derive). */
+  private ladderPoolOpeningInTx(
+    pool: string,
+    dateKey: string,
+  ): Decimal | undefined {
+    const members = ladderPoolMembers(pool);
+    if (members === undefined) return undefined;
+    return this.ladderPoolSnapshotInTx(pool, members, dateKey)?.openingCapital;
+  }
+
+  getLadderPoolSnapshot(
+    pool: string,
+    members: readonly LadderPoolSnapshotMember[],
+    dateKey: string,
+  ): Effect.Effect<
+    LadderPoolSnapshot | undefined,
+    PaperTradingRepositoryError,
+    never
+  > {
+    return Effect.try({
+      try: () => {
+        let snapshot: LadderPoolSnapshot | undefined;
+        this.db.transaction(() => {
+          snapshot = this.ladderPoolSnapshotInTx(pool, members, dateKey);
+        })();
+        return snapshot;
+      },
+      catch: (err) =>
+        new PaperTradingRepositoryError(
+          `Failed to read ladder pool snapshot: ${err instanceof Error ? err.message : String(err)}`,
+          err,
+        ),
+    });
+  }
+
+  /**
    * True when every member of a watchlist pool has settled `dateKey`:
    * its persisted ladder state has advanced to a candle on/after that
    * UTC day (review 6311103299 #2). A member with no state row (never
@@ -3129,7 +3300,16 @@ export class PaperTradingRepositorySQLite implements PaperTradingRepositoryServi
       .all(pool) as Array<{ date: string }>;
     for (const { date } of pending) {
       if (!this.ladderMembersSettled(pool, date)) continue;
-      const anchor = this.deriveLadderAnchor(pool, date);
+      // No earlier anchor (review 6311517190 #5/#8): reconstruct the
+      // oldest pending day's opening from ONE cash+ledger snapshot in
+      // this transaction — member booked capitals minus pool PnL
+      // booked on/after the day. Both sides exclude unbooked sibling
+      // closes, so the opening is exact once members settle, with NO
+      // new close required (a flat pool's retained row still resolves
+      // on provider recovery). Unverifiable snapshot → stays pending.
+      const anchor =
+        this.deriveLadderAnchor(pool, date) ??
+        this.ladderPoolOpeningInTx(pool, date);
       if (anchor === undefined) continue;
       this.ensureStartOfDayCapital(date, anchor, pool);
       this.db
@@ -3206,6 +3386,16 @@ export class PaperTradingRepositorySQLite implements PaperTradingRepositoryServi
       const byDate = baselineByDate?.get(group.dateKey);
       if (byDate !== undefined) return byDate;
       if (baselineCapital !== undefined) {
+        // Same-snapshot first for watchlist pools (review 6311517190
+        // #6): member booked capitals and the ledger PnL read inside
+        // THIS close transaction, so a sibling catch-up booked moments
+        // earlier is included/excluded coherently by the snapshot
+        // point. The caller-supplied scalar correction below remains
+        // the fallback (single-partition pools, unverifiable members).
+        const snapshotOpening = pool.startsWith("ladder-wl:")
+          ? this.ladderPoolOpeningInTx(pool, group.dateKey)
+          : undefined;
+        if (snapshotOpening !== undefined) return snapshotOpening;
         const bookedAtOrAfter = this.ladderPoolPnlBetween(
           pool,
           group.dateKey,
@@ -3397,6 +3587,22 @@ export class PaperTradingRepositorySQLite implements PaperTradingRepositoryServi
     for (const row of this.resolveDeferredForPoolInTx(pool)) {
       if (!committed.some((c) => c.id === row.id)) committed.push(row);
     }
+    // Persisted queue order (review 6311517190 #12): an older deferred
+    // row resolved by the second pass above was appended AFTER this
+    // batch's row, but the queue still holds it FIRST — the caller's
+    // immediate-delivery head check would then defer both. Re-sort the
+    // committed set by rowid so older resolved notifications precede
+    // the new close, matching the queue the head check reads.
+    const queueOrder = new Map<string, number>();
+    const queued = this.db
+      .query(`SELECT id FROM breaker_notifications_pending ORDER BY rowid`)
+      .all() as Array<{ id: string }>;
+    queued.forEach((row, index) => queueOrder.set(row.id, index));
+    committed.sort(
+      (a, b) =>
+        (queueOrder.get(a.id) ?? Number.MAX_SAFE_INTEGER) -
+        (queueOrder.get(b.id) ?? Number.MAX_SAFE_INTEGER),
+    );
   }
 
   /**
@@ -3485,20 +3691,35 @@ export class PaperTradingRepositorySQLite implements PaperTradingRepositoryServi
     });
   }
 
-  listPendingBreakerNotifications(): Effect.Effect<
+  listPendingBreakerNotifications(
+    pool?: string,
+  ): Effect.Effect<
     readonly BreakerNotificationPending[],
     PaperTradingRepositoryError,
     never
   > {
     return Effect.try({
       try: () => {
-        const rows = this.db
-          .query(
-            `SELECT id, realized_pnl_decimal, start_of_day_capital_decimal, date, pool, anchor_pending
-             FROM breaker_notifications_pending
-             ORDER BY rowid`,
-          )
-          .all() as Array<{
+        // Pool-scoped FIFO (review 6311517190 #7): a scoped read sees
+        // only its own pool's rows, in commit order within the pool.
+        const rows = (
+          pool === undefined
+            ? this.db
+                .query(
+                  `SELECT id, realized_pnl_decimal, start_of_day_capital_decimal, date, pool, anchor_pending
+                   FROM breaker_notifications_pending
+                   ORDER BY rowid`,
+                )
+                .all()
+            : this.db
+                .query(
+                  `SELECT id, realized_pnl_decimal, start_of_day_capital_decimal, date, pool, anchor_pending
+                   FROM breaker_notifications_pending
+                   WHERE pool = ?
+                   ORDER BY rowid`,
+                )
+                .all(pool)
+        ) as Array<{
           id: string;
           realized_pnl_decimal: string;
           start_of_day_capital_decimal: string;
@@ -3540,7 +3761,9 @@ export class PaperTradingRepositorySQLite implements PaperTradingRepositoryServi
     });
   }
 
-  resolveDeferredBreakerNotifications(): Effect.Effect<
+  resolveDeferredBreakerNotifications(
+    pool?: string,
+  ): Effect.Effect<
     readonly BreakerNotificationPending[],
     PaperTradingRepositoryError,
     never
@@ -3549,12 +3772,21 @@ export class PaperTradingRepositorySQLite implements PaperTradingRepositoryServi
       try: () => {
         const resolved: BreakerNotificationPending[] = [];
         this.db.transaction(() => {
-          const pools = this.db
-            .query(
-              `SELECT DISTINCT pool FROM breaker_notifications_pending
-               WHERE anchor_pending = 1 AND pool IS NOT NULL`,
-            )
-            .all() as Array<{ pool: string }>;
+          const pools = (
+            pool === undefined
+              ? this.db
+                  .query(
+                    `SELECT DISTINCT pool FROM breaker_notifications_pending
+                     WHERE anchor_pending = 1 AND pool IS NOT NULL`,
+                  )
+                  .all()
+              : this.db
+                  .query(
+                    `SELECT DISTINCT pool FROM breaker_notifications_pending
+                     WHERE anchor_pending = 1 AND pool IS NOT NULL AND pool = ?`,
+                  )
+                  .all(pool)
+          ) as Array<{ pool: string }>;
           for (const { pool } of pools) {
             resolved.push(...this.resolveDeferredForPoolInTx(pool));
           }

@@ -140,9 +140,21 @@ ON CONFLICT(date, pool) DO NOTHING;
 interface DailyBreakerRow {
   dailyPnl: number;
   dailyPnlDecimal: Decimal;
+  /** PnL text EXACTLY as stored (review 6311517190 #15): the reset
+   *  conditional update must bind this raw form — a migrated row with
+   *  REAL -2 and NULL decimal stores "-2.0", and binding the normalized
+   *  Decimal "-2" would match no row and fail the reset. */
+  dailyPnlText: string;
   open: boolean;
   reason: string;
 }
+
+const ensureMigrationHaltTableSQL = `
+CREATE TABLE IF NOT EXISTS risk_circuit_breaker_migration_halt (
+  date TEXT PRIMARY KEY,
+  stamped_at DATETIME NOT NULL
+);
+`;
 
 /** Idempotent breaker-schema migration, safe to run from every
  *  connection (exported for the two-connection race regression test). */
@@ -157,6 +169,7 @@ export function migrateCircuitBreakerSchema(db: Database): void {
   // second connection observe the pool column and skip the swap.
   try {
     db.exec("BEGIN IMMEDIATE");
+    db.exec(ensureMigrationHaltTableSQL);
     const breakerCols = new Set(
       (
         db.query("PRAGMA table_info(risk_circuit_breaker)").all() as Array<{
@@ -184,7 +197,11 @@ export function migrateCircuitBreakerSchema(db: Database): void {
     // after the upgrade never existed at migration time. Instead the
     // READ path falls back to the legacy '' latch for ladder pools
     // (review 6311103299 #7) — same-day only, because the fallback
-    // reads TODAY's '' row.
+    // reads TODAY's '' row, and ONLY for a halt stamped at THIS
+    // migration (review 6311517190 #8): the swap records every
+    // then-open legacy row into risk_circuit_breaker_migration_halt,
+    // and the fallback consults that stamp — a post-upgrade unscoped
+    // loss on a fresh database is never inherited by ladder pools.
     if (!breakerCols.has("pool")) {
       db.exec(`
           CREATE TABLE risk_circuit_breaker_new (
@@ -205,6 +222,9 @@ export function migrateCircuitBreakerSchema(db: Database): void {
             (date, pool, daily_pnl, daily_pnl_decimal, open, reason, updated_at)
           SELECT date, 'grid', daily_pnl, daily_pnl_decimal, open, reason, updated_at
           FROM risk_circuit_breaker;
+          INSERT OR IGNORE INTO risk_circuit_breaker_migration_halt
+            (date, stamped_at)
+          SELECT date, datetime('now') FROM risk_circuit_breaker WHERE open = 1;
           DROP TABLE risk_circuit_breaker;
           ALTER TABLE risk_circuit_breaker_new RENAME TO risk_circuit_breaker;
         `);
@@ -347,6 +367,7 @@ class CircuitBreakerSQLite implements CircuitBreakerService {
     return {
       dailyPnl: dailyPnlDecimal.toNumber(),
       dailyPnlDecimal,
+      dailyPnlText: row.total_value,
       open: row.open === 1,
       reason: row.reason,
     };
@@ -371,6 +392,42 @@ class CircuitBreakerSQLite implements CircuitBreakerService {
    * applies. A vanished scoped row still fails closed (throws)
    * instead of silently falling back.
    */
+  /** True when a halt for `date` was stamped at the pool migration
+   *  (review 6311517190 #8) — the ONLY legacy '' halts a ladder pool may
+   *  inherit. Fresh databases never stamp (no swap ever runs). */
+  private legacyHaltStamped(date: string = todayKey()): boolean {
+    try {
+      const row = this.db
+        .query(
+          `SELECT 1 AS stamped FROM risk_circuit_breaker_migration_halt WHERE date = ?`,
+        )
+        .get(date) as { stamped: number } | null;
+      return row !== null;
+    } catch {
+      return false;
+    }
+  }
+
+  /**
+   * Why a pool-scoped reset must refuse (review 6311517190 #14): the
+   * pool inherits an open migration-time latch, or that inherited row
+   * vanished after observation. Null when the pool may reset cleanly.
+   */
+  private inheritedLadderHaltError(pool: string, date: string): string | null {
+    if (!pool.startsWith("ladder:") && !pool.startsWith("ladder-wl:")) {
+      return null;
+    }
+    if (!this.legacyHaltStamped(date)) return null;
+    const legacy = this.readRow("");
+    if (legacy !== null && legacy.open) {
+      return `ladder pool ${pool} inherits an open migration-time unscoped halt (${legacy.reason}); a pool-scoped reset cannot clear an inherited latch — reset the unscoped breaker explicitly`;
+    }
+    if (legacy === null && this.rowVanished("")) {
+      return "inherited unscoped circuit-breaker row has vanished; refusing to reset unknown state";
+    }
+    return null;
+  }
+
   private readRowEffective(pool: string = ""): DailyBreakerRow | null {
     const scoped = this.readRow(pool);
     if (scoped !== null) return scoped;
@@ -380,7 +437,20 @@ class CircuitBreakerSQLite implements CircuitBreakerService {
       );
     }
     if (pool.startsWith("ladder:") || pool.startsWith("ladder-wl:")) {
-      return this.readRow("");
+      // Migration-time fallback only (review 6311517190 #8): ordinary
+      // post-upgrade unscoped activity is never inherited.
+      if (!this.legacyHaltStamped()) return null;
+      const legacy = this.readRow("");
+      if (legacy === null && this.rowVanished("")) {
+        // The inherited row was observed earlier and has since
+        // disappeared (review 6311517190 #13): fail closed exactly
+        // like a vanished scoped row. A genuinely unobserved day
+        // (never read in this process) keeps open=false below.
+        throw new Error(
+          "inherited unscoped circuit-breaker row was observed earlier and has vanished; failing closed",
+        );
+      }
+      return legacy;
     }
     return null;
   }
@@ -530,7 +600,15 @@ class CircuitBreakerSQLite implements CircuitBreakerService {
             }
             // A scoped pool with no row today has nothing accumulated and
             // no latch to clear (the '' row is seeded at construction, so
-            // the legacy path above still refuses unknown state).
+            // the legacy path above still refuses unknown state) — UNLESS
+            // it inherits an open migration-time latch through the
+            // fallback (review 6311517190 #14): report success only when
+            // isOpen(pool) would actually read false afterwards, so an
+            // inherited halt is rejected explicitly instead of silently
+            // surviving a "successful" reset. The unscoped row itself is
+            // never cleared here (other strategies share it).
+            const inheritedError = this.inheritedLadderHaltError(pool, date);
+            if (inheritedError !== null) throw new Error(inheritedError);
             this.db.exec("COMMIT");
             return;
           }
@@ -560,7 +638,10 @@ class CircuitBreakerSQLite implements CircuitBreakerService {
               date,
               pool,
               existing.open ? 1 : 0,
-              existing.dailyPnlDecimal.toString(),
+              // Raw stored text (review 6311517190 #15): migrated rows
+              // store "-2.0" (REAL -2, NULL decimal); the normalized
+              // Decimal "-2" would match nothing.
+              existing.dailyPnlText,
             ) as { date: string; pool: string; total_value: string } | null;
           if (cleared === null) {
             throw new Error(
