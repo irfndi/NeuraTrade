@@ -7,6 +7,7 @@ import type {
   GridPaperState,
   GridPaperTrade,
   LadderPaperTrade,
+  LadderPaperRungState,
   LadderPaperState,
   LadderPaperPortfolioMember,
   LadderPaperPortfolioSummary,
@@ -2872,6 +2873,142 @@ export class PaperTradingRepositorySQLite implements PaperTradingRepositoryServi
     });
   }
 
+  /**
+   * Recovery-write guard (review 6314609318 #6): a replayed close
+   * snapshot must never replace a NEWER canonical state row (by
+   * updatedAt — e.g. a confirmed-entry checkpoint committed after
+   * the recovery payload was persisted). When the stored row is
+   * newer, overlay every stored rung not closed by this booking's
+   * trades onto the passed state by rung lifetime (same slot newer
+   * version wins; a different lifetime in the slot replaces), take
+   * that side's base, the later cursor, the union of exit-only
+   * markers, and the longer pause. Caller supplies the transaction
+   * boundary; the passed state wins everywhere else (its booked
+   * trades' capital/counters are authoritative).
+   */
+  private ladderStateForRecoveryWrite(
+    state: LadderPaperState,
+    trades: readonly LadderPaperTrade[],
+  ): LadderPaperState {
+    const row = this.db
+      .query(
+        `SELECT state_json FROM ladder_paper_state
+         WHERE exchange = ? AND symbol = ? AND timeframe = ?`,
+      )
+      .get(state.exchange, state.symbol, state.timeframe) as {
+      state_json: string;
+    } | null;
+    if (!row) return state;
+    const stored = parseJsonColumn<LadderStateJson>(
+      row.state_json,
+      "ladder_paper_state.state_json",
+    );
+    if (!(new Date(stored.updatedAt).getTime() > state.updatedAt.getTime())) {
+      return state;
+    }
+    const toRung = (r: LadderRungJson): LadderPaperRungState => ({
+      rungIndex: r.rungIndex,
+      side: r.side,
+      level: r.level,
+      step: r.step,
+      filled: r.filled,
+      entryPrice: r.entryPrice,
+      entryBar: r.entryBar,
+      entryTimestamp: r.entryTimestamp,
+      filledQty: r.filledQty,
+      entryFillSource: r.entryFillSource,
+      entryOrderId: r.entryOrderId,
+      entryFee: r.entryFee === undefined ? undefined : money(r.entryFee),
+      bracketPending: r.bracketPending,
+      bracketTakeProfit: r.bracketTakeProfit,
+      bracketStopLoss: r.bracketStopLoss,
+      positionFraction: r.positionFraction,
+    });
+    const matchesTrade = (
+      rung: LadderRungJson,
+      trade: LadderPaperTrade,
+    ): boolean => {
+      if (rung.side !== trade.side || rung.rungIndex !== trade.rungIndex) {
+        return false;
+      }
+      if (trade.entryOrderId !== undefined && rung.entryOrderId !== undefined) {
+        return trade.entryOrderId === rung.entryOrderId;
+      }
+      const tradeEntryTs = trade.openedAt.getTime();
+      if (tradeEntryTs > 0 && rung.entryTimestamp > 0) {
+        return tradeEntryTs === rung.entryTimestamp;
+      }
+      return true;
+    };
+    const sameLifetime = (
+      a: LadderPaperRungState,
+      b: LadderRungJson,
+    ): boolean => {
+      if (a.side !== b.side || a.rungIndex !== b.rungIndex) return false;
+      if (a.entryOrderId !== undefined && b.entryOrderId !== undefined) {
+        return a.entryOrderId === b.entryOrderId;
+      }
+      if (a.entryTimestamp > 0 && b.entryTimestamp > 0) {
+        return a.entryTimestamp === b.entryTimestamp;
+      }
+      return true;
+    };
+    const longRungs: LadderPaperRungState[] = state.longRungs.map((r) => ({
+      ...r,
+    }));
+    const shortRungs: LadderPaperRungState[] = state.shortRungs.map((r) => ({
+      ...r,
+    }));
+    let longBase = state.longBase;
+    let shortBase = state.shortBase;
+    for (const side of ["long", "short"] as const) {
+      const list = side === "long" ? longRungs : shortRungs;
+      const storedRungs =
+        side === "long" ? stored.longRungs : stored.shortRungs;
+      let overlaid = false;
+      for (const storedRung of storedRungs) {
+        if (trades.some((trade) => matchesTrade(storedRung, trade))) {
+          continue;
+        }
+        const at = list.findIndex((r) => r.rungIndex === storedRung.rungIndex);
+        if (at < 0) {
+          list.push(toRung(storedRung));
+          overlaid = true;
+        } else {
+          if (!sameLifetime(list[at]!, storedRung)) overlaid = true;
+          list[at] = toRung(storedRung);
+        }
+      }
+      list.sort((a, b) => a.rungIndex - b.rungIndex);
+      if (overlaid) {
+        if (side === "long") longBase = stored.longBase;
+        else shortBase = stored.shortBase;
+      }
+    }
+    const storedCursor = stored.lastTimestamp
+      ? new Date(stored.lastTimestamp)
+      : null;
+    const lastTimestamp =
+      storedCursor !== null &&
+      (state.lastTimestamp === null ||
+        storedCursor.getTime() > state.lastTimestamp.getTime())
+        ? storedCursor
+        : state.lastTimestamp;
+    return {
+      ...state,
+      longRungs,
+      shortRungs,
+      longBase,
+      shortBase,
+      lastTimestamp,
+      paused: Math.max(state.paused, stored.paused),
+      exitOnlyCandles: mergeExitOnlyCandles([
+        ...(state.exitOnlyCandles ?? []),
+        ...(stored.exitOnlyCandles ?? []),
+      ]),
+    };
+  }
+
   /** Upsert the ladder state row. Caller supplies the transaction boundary. */
   private upsertLadderStateRow(state: LadderPaperState): void {
     this.db
@@ -4226,7 +4363,13 @@ export class PaperTradingRepositorySQLite implements PaperTradingRepositoryServi
                 this.bumpLadderMemberCheckpoint(pool, trade, generation);
               }
             }
-            this.upsertLadderStateRow(state);
+            // Recovery replay (review 6314609318 #6): never let an
+            // older snapshot replace a newer stored checkpoint.
+            this.upsertLadderStateRow(
+              recoveryIds.length > 0
+                ? this.ladderStateForRecoveryWrite(state, trades)
+                : state,
+            );
           }
           for (const id of recoveryIds) {
             this.db

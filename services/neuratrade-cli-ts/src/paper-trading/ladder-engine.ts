@@ -1078,24 +1078,51 @@ function applyLadderRiskExit(
       .slice(closesBefore)
       .some((close) => money(close.pnl).lessThan(0));
     if (opts.isLive !== true && !reducesCapital) return;
-    w.paused = opts.gridPauseAfterLossBars;
     for (let i = closesBefore; i < events.closes.length; i++) {
       events.closes[i]!.pauseAfterLoss = true;
     }
+    // Live mode must NOT set the modeled pause counter (review
+    // 6314609318 #1): a provisional pause from a modeled T1 stop would
+    // suppress every later entry in this batch before the venue result
+    // is known, and reconciliation clearing it afterwards cannot
+    // resurrect the discarded T2 signal. Instead the closes are only
+    // STAMPED eligible; the chronological executor blocks later
+    // entries only when the T1 close BOOKS a loss (its pause window),
+    // and final reconciliation settles the counter from booked PnL
+    // and the bars actually elapsed. Paper mode keeps setting the
+    // counter here (modeled fills ARE its venue — backtest parity).
+    if (opts.isLive !== true) {
+      w.paused = opts.gridPauseAfterLossBars;
+    }
+  };
+  // Rungs filled AFTER this candle (review 6314609318 #5) are not part
+  // of this exit's lifetime: a recovered snapshot can hold a later
+  // replacement rung in state while the cursor re-evaluates the
+  // earlier candle, and resetting the side must preserve it untouched.
+  const preservedFuture = sideRungs(w, side).filter(
+    (rung) =>
+      rung.filled && rung.entryTimestamp > ctx.candle.timestamp.getTime(),
+  );
+  const resetSidePreservingFuture = (): void => {
+    setSideRungs(w, side, [...preservedFuture]);
+    if (preservedFuture.length === 0) setSideBase(w, side, 0);
   };
   if (exit.resetAll) {
-    setSideRungs(w, side, []);
-    setSideBase(w, side, 0);
+    resetSidePreservingFuture();
     applyLossPause();
     return;
   }
   const survivors = filled.filter((rung) => !exit.closeRungs.includes(rung));
   if (survivors.length === 0) {
-    setSideRungs(w, side, []);
-    setSideBase(w, side, 0);
+    resetSidePreservingFuture();
     applyLossPause();
   } else {
-    setSideRungs(w, side, survivors);
+    const merged = [...survivors];
+    for (const rung of preservedFuture) {
+      if (!merged.includes(rung)) merged.push(rung);
+    }
+    merged.sort((a, b) => a.rungIndex - b.rungIndex);
+    setSideRungs(w, side, merged);
   }
 }
 
@@ -1130,6 +1157,15 @@ function closeLadderTargets(ctx: LadderBarContext, side: LadderSide): void {
   let anyFillClosed = false;
   for (const rung of rungs) {
     if (!rung.filled) {
+      stillOpen.push(rung);
+      continue;
+    }
+    // Future-lifetime rung (review 6314609318 #5): filled AFTER this
+    // candle (a replacement restored by recovery replay while the
+    // cursor re-evaluates the earlier candle). It did not exist on
+    // this bar, so neither its target nor its max-hold may evaluate
+    // here; preserve it untouched in state.
+    if (rung.entryTimestamp > candle.timestamp.getTime()) {
       stillOpen.push(rung);
       continue;
     }
@@ -1187,7 +1223,16 @@ function manageLadderSide(ctx: LadderBarContext, side: LadderSide): void {
   // Breaker open: unfilled rungs must not fill (new risk), but filled rungs
   // still take their stop/target/max-hold exits below (finding 2).
   if (!ctx.entriesBlocked) fillLadderSide(ctx, side);
-  const filled = sideRungs(ctx.w, side).filter((rung) => rung.filled);
+  // Exit selection is lifetime-scoped (review 6314609318 #5): only
+  // rungs filled at/before this candle may be risk-/target-exited on
+  // it. A rung whose entryTimestamp is after the evaluated candle
+  // (a later replacement preserved by recovery replay) is untouched
+  // here and stays in state. entryTimestamp 0 (legacy rows) counts
+  // as at/before every candle, and a rung filled THIS bar stamps
+  // entryTimestamp == candle ts, so same-candle stops still fire.
+  const filled = sideRungs(ctx.w, side)
+    .filter((rung) => rung.filled)
+    .filter((rung) => rung.entryTimestamp <= ctx.candle.timestamp.getTime());
   if (filled.length === 0) return;
   const riskExit = resolveLadderRiskExit(ctx, side, filled);
   if (riskExit) {
@@ -1265,12 +1310,21 @@ export function advanceLadderBar(
    * so pure backtests (which have no breaker) are unchanged.
    */
   entriesBlocked: boolean = false,
+  /**
+   * This bar is a recovered exit-only candle being RE-evaluated after
+   * replay booked its confirmed closes (review 6314609318 #4): the
+   * candle already elapsed once, so re-evaluating it must not consume
+   * another pause bar — a pause restored by replay (booked loss) or
+   * carried from before the stop starts counting from the NEXT
+   * candle. Held exits still evaluate below.
+   */
+  recoveredBar: boolean = false,
 ): LadderBarEvents {
   const fills: LadderFillEvent[] = [];
   const closes: LadderCloseEvent[] = [];
   const events: MutableBarEvents = { fills, closes };
   if (w.paused > 0) {
-    w.paused -= 1;
+    if (!recoveredBar) w.paused -= 1;
     // Paused bars block ENTRIES only (review 6313160180 #3): held-rung
     // exits still evaluate, so a modeled loss pause from an entry the
     // venue later denies cannot skip a later candle's stop for a rung
@@ -1683,6 +1737,32 @@ interface LadderLiveEntry {
   readonly bracketStopLoss?: number;
 }
 
+/** A venue-confirmed close from THIS batch that is retained in
+ *  recovery but not yet booked in the ledger (review 6314609318 #2):
+ *  its exact booked PnL (Decimal) and close bar timestamp feed the
+ *  next entry's risk guard in its own UTC day, without waiting for
+ *  end-of-batch booking (which cannot unsend an admitted order). */
+interface LadderPendingConfirmedClose {
+  readonly pnl: Decimal;
+  readonly closedAtTs: number;
+}
+
+/** Exact-Decimal total + count of pending closes in one UTC day bucket. */
+function pendingConfirmedClosesForDay(
+  pending: readonly LadderPendingConfirmedClose[] | undefined,
+  dayKey: string,
+) {
+  let pnl = money(0);
+  let count = 0;
+  for (const close of pending ?? []) {
+    if (new Date(close.closedAtTs).toISOString().slice(0, 10) === dayKey) {
+      pnl = pnl.plus(close.pnl);
+      count += 1;
+    }
+  }
+  return { pnl, count };
+}
+
 /** Persistence callback for a venue-confirmed close (see
  *  executeLadderLiveEvents for the incremental-recovery wiring). */
 type LadderOnConfirmedExit = (
@@ -1832,6 +1912,7 @@ function executeLadderFillLive(
     ExchangeError | RiskError | PaperTradingRepositoryError | KillSwitchError,
     never
   >,
+  pendingConfirmedCloses?: readonly LadderPendingConfirmedClose[],
 ): Effect.Effect<
   {
     readonly fill: FuturesOrderFill;
@@ -1870,17 +1951,35 @@ function executeLadderFillLive(
     // or the PnL either.
     const iterationDate = new Date();
     const dailyPool = ladderDailyLossPool(options);
-    const tradesTodayCount = yield* repo.countTradesForDate(
-      iterationDate,
-      dailyPool,
+    // Earlier confirmed closes in this batch (review 6314609318 #2):
+    // chronological dispatch executes a T1 stop and retains it in
+    // recovery BEFORE a T2 entry is submitted, but batch BOOKING runs
+    // only at iteration end — reading just the ledger would show zero
+    // loss/count and admit T2 past a breached daily limit. Fold the
+    // retained closes into this guard read in their own UTC day (the
+    // same day bucket the booked ledger would report), exact Decimal,
+    // counted once here and never persisted — end-of-batch booking
+    // records them exactly once in the ledger.
+    const iterationDayKey = iterationDate.toISOString().slice(0, 10);
+    const pendingToday = pendingConfirmedClosesForDay(
+      pendingConfirmedCloses,
+      iterationDayKey,
     );
+    const pendingTodayPnl = pendingToday.pnl;
+    const pendingTodayCount = pendingToday.count;
+    const tradesTodayCount =
+      (yield* repo.countTradesForDate(iterationDate, dailyPool)) +
+      pendingTodayCount;
     // Fail closed (#4): a failed scoped PnL/count/baseline read aborts
     // the entry (the bar rolls back in the caller) — zero is only for a
     // successful read that reports no realized PnL. The iteration-level
     // pre-check (guardLadderIteration) normally catches this BEFORE the
     // bar loop so held-rung stops still execute this iteration (#3/C);
     // this remains the backstop for a read that breaks between the two.
-    const todayPnl = yield* repo.getTodayRealizedPnl(iterationDate, dailyPool);
+    const todayPnl = (yield* repo.getTodayRealizedPnl(
+      iterationDate,
+      dailyPool,
+    )).plus(pendingTodayPnl);
     const resolvedBaseline = (yield* resolveLadderBaselines(options)).capital;
     yield* riskGuard.check({
       isLive: true,
@@ -2249,7 +2348,10 @@ function fillMatchesCloseLifetime(
  *  to the index match. */
 function rungMatchesCloseLifetime(
   rung: LadderPaperRungState,
-  close: LadderCloseEvent,
+  close: Pick<
+    LadderCloseEvent,
+    "side" | "rungIndex" | "entryOrderId" | "entryTimestamp"
+  >,
 ): boolean {
   if (rung.side !== close.side || rung.rungIndex !== close.rungIndex) {
     return false;
@@ -2396,6 +2498,75 @@ function executeLadderCloseStep(
   });
 }
 
+/**
+ * Booked PnL of one settled close in chronological execution
+ * (review 6314609318 #1/#2), mirroring final reconciliation's venue
+ * economics: confirmed component + funding leg over the confirmed
+ * capital chain (tracked through `cumulativeAdjustment`). Model-kept
+ * closes (no venue fill) settle at their modeled PnL; closes whose
+ * confirmed economics cannot be priced also keep the modeled PnL,
+ * exactly as reconcileLiveLadderAccounting treats them.
+ */
+/** True when a fill's bar falls inside a booked-loss pause window
+ *  (review 6314609318 #1): legacy fills without a bar timestamp are
+ *  never window-blocked (they sort before every close anyway). */
+function ladderEntryPauseBlocked(
+  fill: LadderFillEvent,
+  pauseBlockedUntilTs: number,
+): boolean {
+  return (
+    fill.entryTimestamp !== undefined &&
+    fill.entryTimestamp <= pauseBlockedUntilTs
+  );
+}
+
+function settledCloseBookedPnl(
+  close: LadderCloseEvent,
+  exitFill: FuturesOrderFill | null,
+  entries: readonly LadderLiveEntry[],
+  options: LadderPaperTradingOptions,
+  cumulativeAdjustment: { current: Decimal },
+): Decimal {
+  if (exitFill === null) return money(close.pnl);
+  const entry = entries.find((e) => entryMatchesCloseLifetime(e, close));
+  const entryPrice = entry ? entry.fill.filledPrice : money(close.entryPrice);
+  const entryFee = entry ? entry.fill.fee : (close.entryFee ?? money(0));
+  const entryQty = entry
+    ? entry.fill.filledQty
+    : close.qty === undefined
+      ? money(0)
+      : money(close.qty);
+  if (
+    !entryPrice.greaterThan(0) ||
+    !entryQty.greaterThan(0) ||
+    !exitFill.filledQty.greaterThan(0)
+  ) {
+    return money(close.pnl);
+  }
+  const matchedQty = Decimal.min(entryQty, exitFill.filledQty);
+  const priceDelta =
+    close.side === "long"
+      ? exitFill.filledPrice.minus(entryPrice)
+      : entryPrice.minus(exitFill.filledPrice);
+  const confirmedComponent = priceDelta
+    .times(matchedQty)
+    .minus(entryFee)
+    .minus(exitFill.fee);
+  const capitalBeforeConfirmed = money(close.capitalBefore).plus(
+    cumulativeAdjustment.current,
+  );
+  const capitalAfterConfirmed = Decimal.max(
+    0,
+    capitalBeforeConfirmed
+      .plus(confirmedComponent)
+      .plus(confirmedCloseFunding(close, options, capitalBeforeConfirmed)),
+  );
+  cumulativeAdjustment.current = capitalAfterConfirmed.minus(
+    money(close.capitalAfter),
+  );
+  return capitalAfterConfirmed.minus(capitalBeforeConfirmed);
+}
+
 function executeLadderBarLive(
   fills: readonly LadderFillEvent[],
   closes: readonly LadderCloseEvent[],
@@ -2480,6 +2651,50 @@ function executeLadderBarLive(
     });
     const exits: (FuturesOrderFill | null)[] = closes.map(() => null);
     const excludedCloseIndexes: number[] = [];
+    // Booked-loss pause + pending-guard inputs (review 6314609318
+    // #1/#2): the model no longer sets a provisional pause in live
+    // mode, so this executor settles it from BOOKED results as each
+    // close confirms. A retained eligible close that books a loss
+    // blocks entries whose bar falls in (closeTs, closeTs +
+    // pauseBars*frame] — exactly the modeled pause window — while
+    // held-rung exits keep executing; a profit-books stop never
+    // blocks the later entry. Every executed/model-kept close also
+    // joins pendingConfirmedCloses (exact Decimal booked PnL) so the
+    // next entry's risk guard sees it before end-of-batch booking.
+    const pauseFrameMs = timeframeMs(options.timeframe);
+    const pauseBars = Math.max(
+      0,
+      Math.floor(options.gridPauseAfterLossBars ?? 0),
+    );
+    let pauseBlockedUntilTs = Number.NEGATIVE_INFINITY;
+    const closeCumulativeAdjustment = { current: money(0) };
+    const pendingConfirmedCloses: LadderPendingConfirmedClose[] = [];
+    const noteSettledClose = (
+      close: LadderCloseEvent,
+      exitFill: FuturesOrderFill | null,
+    ): void => {
+      const bookedPnl = settledCloseBookedPnl(
+        close,
+        exitFill,
+        entries,
+        options,
+        closeCumulativeAdjustment,
+      );
+      pendingConfirmedCloses.push({
+        pnl: bookedPnl,
+        closedAtTs: close.closedTimestamp,
+      });
+      if (
+        close.pauseAfterLoss === true &&
+        pauseBars > 0 &&
+        bookedPnl.lessThan(0)
+      ) {
+        pauseBlockedUntilTs = Math.max(
+          pauseBlockedUntilTs,
+          close.closedTimestamp + pauseBars * pauseFrameMs,
+        );
+      }
+    };
     // Exclusions knowable at each point (review 6312080197 #3): a
     // dependent close's fill step always precedes it (fill ts <= close
     // ts, entries win ties), so by the time the close runs its fill is
@@ -2515,11 +2730,29 @@ function executeLadderBarLive(
           excludedCloseIndexes.push(closeIndex);
         } else if (closeOutcome.kind === "executed") {
           exits[closeIndex] = closeOutcome.fill;
+          noteSettledClose(close, closeOutcome.fill);
+        } else {
+          // Model-kept close: books at modeled PnL, so it settles the
+          // pause window and the next entry's guard exactly like a
+          // confirmed close with that modeled result.
+          noteSettledClose(close, null);
         }
         continue;
       }
       const fill = step.fill;
       if (entriesBlocked) {
+        blockedFills.add(fill);
+        continue;
+      }
+      // Booked-loss pause window (review 6314609318 #1): an entry on
+      // a bar the pause covers is never submitted (its dependent
+      // close is excluded like any unsent fill, and the rung is
+      // restored armed), but entries AFTER the window — and every
+      // held-rung exit on later bars — still execute.
+      if (ladderEntryPauseBlocked(fill, pauseBlockedUntilTs)) {
+        yield* Effect.logWarning(
+          `[ladder] entry ${fill.side} rung ${fill.rungIndex} suppressed by booked-loss pause until ${new Date(pauseBlockedUntilTs).toISOString()}; entry suppressed, held-rung exits still execute`,
+        );
         blockedFills.add(fill);
         continue;
       }
@@ -2539,6 +2772,7 @@ function executeLadderBarLive(
         gateway,
         onConfirmedEntry,
         onBracketAttached,
+        pendingConfirmedCloses,
       ).pipe(Effect.result);
       if (outcomeEff._tag === "Failure") {
         // Guard denial (review 6312368739 #1) and definite pre-submission
@@ -3927,22 +4161,191 @@ function mergeLadderExitOnlyCandles(
   return set.size === 0 ? undefined : [...set].sort((a, b) => a - b);
 }
 
-/** Replay state with the persisted exit-only restrictions (#7/#6): the
- *  decoded state's own set (from `parsed.state`, review 6312860851 #3)
- *  merged with every candle this replay has booked so far — including
- *  markers persisted by earlier payloads in the same replay and any
- *  restriction already on disk — plus this payload's recovered candle
- *  timestamps. Never replaces a later marker with an older one. */
-function ladderReplayStateWithMarker(
+/** Two rungs are the same lifetime iff side+index match AND (order id
+ *  when both carry it) their entry timestamps agree; legacy rungs
+ *  with neither fall back to the slot match. */
+function ladderRungsSameLifetime(
+  a: LadderPaperRungState,
+  b: LadderPaperRungState,
+): boolean {
+  if (a.side !== b.side || a.rungIndex !== b.rungIndex) return false;
+  if (a.entryOrderId !== undefined && b.entryOrderId !== undefined) {
+    return a.entryOrderId === b.entryOrderId;
+  }
+  if (a.entryTimestamp > 0 && b.entryTimestamp > 0) {
+    return a.entryTimestamp === b.entryTimestamp;
+  }
+  return true;
+}
+
+/** The close-lifetime view of a recovery trade (its booked rung). */
+function ladderTradeCloseLifetime(
+  trade: LadderPaperTrade,
+): Pick<
+  LadderCloseEvent,
+  "side" | "rungIndex" | "entryOrderId" | "entryTimestamp"
+> {
+  return {
+    side: trade.side,
+    rungIndex: trade.rungIndex,
+    entryOrderId: trade.entryOrderId,
+    entryTimestamp: trade.openedAt.getTime(),
+  };
+}
+
+/** Overlay a NEWER canonical state's rungs onto snapshot rung lists
+ *  (review 6314609318 #6): every current rung not closed by this
+ *  payload's trades replaces/adds its snapshot slot by lifetime. */
+function overlayNewerCanonicalRungs(
+  snapshot: LadderPaperState,
+  current: LadderPaperState,
+  trades: readonly LadderPaperTrade[],
+) {
+  const longRungs: LadderPaperRungState[] = snapshot.longRungs.map((r) => ({
+    ...r,
+  }));
+  const shortRungs: LadderPaperRungState[] = snapshot.shortRungs.map((r) => ({
+    ...r,
+  }));
+  let longBase = snapshot.longBase;
+  let shortBase = snapshot.shortBase;
+  for (const side of ["long", "short"] as const) {
+    const list = side === "long" ? longRungs : shortRungs;
+    let overlaid = false;
+    for (const rung of side === "long"
+      ? current.longRungs
+      : current.shortRungs) {
+      if (
+        trades.some((trade) =>
+          rungMatchesCloseLifetime(rung, ladderTradeCloseLifetime(trade)),
+        )
+      ) {
+        continue;
+      }
+      const at = list.findIndex((r) => r.rungIndex === rung.rungIndex);
+      if (at < 0) {
+        list.push({ ...rung });
+        overlaid = true;
+      } else {
+        if (!ladderRungsSameLifetime(list[at]!, rung)) overlaid = true;
+        list[at] = { ...rung };
+      }
+    }
+    list.sort((a, b) => a.rungIndex - b.rungIndex);
+    if (overlaid) {
+      if (side === "long") longBase = current.longBase;
+      else shortBase = current.shortBase;
+    }
+  }
+  const lastTimestamp =
+    current.lastTimestamp !== null &&
+    (snapshot.lastTimestamp === null ||
+      current.lastTimestamp.getTime() > snapshot.lastTimestamp.getTime())
+      ? current.lastTimestamp
+      : snapshot.lastTimestamp;
+  return { longRungs, shortRungs, longBase, shortBase, lastTimestamp };
+}
+
+/** Pause for a replayed payload (review 6314609318 #4): a booked
+ *  stop/liquidation loss restores the configured duration; an earlier
+ *  payload of this replay's pause is preserved when asked. */
+function ladderReplayPaused(
+  snapshot: LadderPaperState,
+  trades: readonly LadderPaperTrade[],
+  options: LadderPaperTradingOptions,
+  current: LadderPaperState | null,
+  preserveCurrentPause: boolean,
+): number {
+  const pauseDuration =
+    options.gridPauseAfterLossBars > 0
+      ? Math.floor(options.gridPauseAfterLossBars)
+      : Math.max(0, Math.floor(snapshot.gridPauseAfterLossBars));
+  let paused = snapshot.paused;
+  if (
+    pauseDuration > 0 &&
+    trades.some(
+      (trade) =>
+        (trade.exitReason === "stop" || trade.exitReason === "liquidation") &&
+        trade.pnl.lessThan(0),
+    )
+  ) {
+    paused = pauseDuration;
+  }
+  if (preserveCurrentPause && current !== null) {
+    paused = Math.max(paused, current.paused);
+  }
+  return paused;
+}
+
+/**
+ * Merge one recovery payload onto the CURRENT canonical state
+ * (reviews 6314609318 #4/#6). The snapshot is the state as of ITS
+ * trade's booked prefix; it must never replace a newer canonical
+ * state wholesale — a confirmed-entry checkpoint committed after
+ * the payload was persisted (T2 entry after a retained T1 exit)
+ * would otherwise vanish from ladder state while still open at the
+ * venue. Merge rule:
+ *
+ * - Base is the snapshot (capital/counters/peak already carry this
+ *   trade and its prefix; the recovered candle re-models the rest).
+ * - When the current state is NEWER (later updatedAt — an entry
+ *   checkpoint, a bracket-marker clear, or an earlier payload of
+ *   this same replay), every current rung not closed by this
+ *   payload's trades overlays the snapshot by rung lifetime: same
+ *   slot + same lifetime prefer the current version (cleared
+ *   bracket marker), a different lifetime in the slot (the T2
+ *   replacement) replaces it, and a missing slot is added. That
+ *   side's base follows the current state when any rung overlaid.
+ * - Cursor never moves backward; exit-only markers union (snapshot
+ *   + current + already-booked + this payload's candles).
+ * - Pause (review 6314609318 #4): a stop/liquidation trade that
+ *   BOOKED a net loss (trade.pnl < 0, funding/fees included)
+ *   restores the configured pause duration instead of installing
+ *   the payload's pre-iteration partial pause — the recovered
+ *   candle re-evaluation does not consume it (advanceLadderBar's
+ *   recoveredBar path), so later candles see the full pause.
+ *   Profitable/excluded closes never start one. When an earlier
+ *   payload of this same replay already booked a loss pause, it is
+ *   preserved across later payloads of the replay.
+ */
+function mergeLadderRecoveryOntoCurrent(
+  current: LadderPaperState | null,
   parsed: LadderRecoveryPayload,
+  options: LadderPaperTradingOptions,
   alreadyBookedMarkers?: Iterable<number>,
+  preserveCurrentPause = false,
 ): LadderPaperState {
+  const snapshot = parsed.state;
+  const identityMatches =
+    current !== null &&
+    current.exchange === snapshot.exchange &&
+    current.symbol === snapshot.symbol &&
+    current.timeframe === snapshot.timeframe;
+  const overlaid =
+    identityMatches &&
+    current.updatedAt.getTime() > snapshot.updatedAt.getTime()
+      ? overlayNewerCanonicalRungs(snapshot, current, parsed.trades)
+      : null;
   const recoveredBarTss = parsed.trades.map((trade) =>
     trade.closedAt.getTime(),
   );
   return {
-    ...parsed.state,
-    exitOnlyCandles: mergeLadderExitOnlyCandles(parsed.state.exitOnlyCandles, [
+    ...snapshot,
+    longRungs: overlaid?.longRungs ?? snapshot.longRungs.map((r) => ({ ...r })),
+    shortRungs:
+      overlaid?.shortRungs ?? snapshot.shortRungs.map((r) => ({ ...r })),
+    longBase: overlaid?.longBase ?? snapshot.longBase,
+    shortBase: overlaid?.shortBase ?? snapshot.shortBase,
+    lastTimestamp: overlaid?.lastTimestamp ?? snapshot.lastTimestamp,
+    paused: ladderReplayPaused(
+      snapshot,
+      parsed.trades,
+      options,
+      current,
+      preserveCurrentPause,
+    ),
+    exitOnlyCandles: mergeLadderExitOnlyCandles(snapshot.exitOnlyCandles, [
+      ...(identityMatches ? (current.exitOnlyCandles ?? []) : []),
       ...(alreadyBookedMarkers ?? []),
       ...recoveredBarTss,
     ]),
@@ -4130,10 +4533,29 @@ function replayLadderConfirmedCloseRecoveries(
       // markers + everything booked earlier in this replay + this
       // payload's candles) — never replaced — and the main loop removes
       // each timestamp only when that candle commits.
+      //
+      // The booking state is the payload snapshot MERGED onto the
+      // current canonical state (review 6314609318 #6; repository
+      // re-applies the same guard inside the transaction): a
+      // confirmed-entry checkpoint newer than this payload keeps its
+      // rungs, and a booked-loss pause is restored from the trade
+      // (#4). Current is re-read per payload so sequential replays
+      // chain on the state the previous booking actually wrote.
+      const currentCanonical = yield* repo.getLadderState(
+        options.exchange,
+        options.symbol,
+        options.timeframe,
+      );
       const committed = yield* recordLadderCloseWithRetry(
         repo,
         services.killSwitch,
-        ladderReplayStateWithMarker(parsed, bookedExitOnlyMarkers),
+        mergeLadderRecoveryOntoCurrent(
+          currentCanonical,
+          parsed,
+          options,
+          bookedExitOnlyMarkers,
+          booked > 0,
+        ),
         parsed.trades,
         parsed.breakerPnl,
         parsed.notificationId,
@@ -4382,27 +4804,44 @@ function restoreExcludedLiveRungs(
 function reconcileLiveLossPause(
   w: WorkingState,
   options: LadderPaperTradingOptions,
-  pausedBefore: number,
+  _pausedBefore: number,
   closes: readonly LadderCloseEvent[],
   excluded: ReadonlySet<number>,
+  processedBarTimestamps?: readonly number[],
 ): void {
   if (options.gridPauseAfterLossBars <= 0) return;
-  let hasEligibleClose = false;
-  let retainedBookedLoss = false;
+  // Pause progression is tracked separately from the provisional
+  // loss reset (review 6314609318 #7): live modeling never sets
+  // `w.paused` for a stamped stop (see applyLadderRiskExit), so the
+  // counter here is exactly the real progression — a saved pause of
+  // 2 decremented by the stop's own candle to 1. When no retained
+  // eligible close BOOKED a loss (venue-profitable stop or
+  // excluded-only triggers), that progression stands: restoring the
+  // pre-batch value would resurrect the bar the stop candle already
+  // consumed. When a retained close did book a loss, the pause
+  // starts at that close's bar: remaining = duration minus the
+  // processed bars after it, never below the real progression.
+  let lastRetainedLossTs: number | undefined;
   for (let index = 0; index < closes.length; index++) {
     const close = closes[index]!;
     if (close.pauseAfterLoss !== true) continue;
-    hasEligibleClose = true;
     if (!excluded.has(index) && money(close.pnl).lessThan(0)) {
-      retainedBookedLoss = true;
+      lastRetainedLossTs =
+        lastRetainedLossTs === undefined
+          ? close.closedTimestamp
+          : Math.max(lastRetainedLossTs, close.closedTimestamp);
     }
   }
-  if (!hasEligibleClose || retainedBookedLoss) return;
-  // Restore the pre-bar pause unconditionally (review 6313160180 #3):
-  // later modeled bars may already have decremented the phantom
-  // pause (3 -> 2), so an equality check against the full duration
-  // would leave it in place.
-  w.paused = pausedBefore;
+  if (lastRetainedLossTs === undefined) return;
+  const barsAfterLoss =
+    processedBarTimestamps === undefined
+      ? 0
+      : processedBarTimestamps.filter((ts) => ts > lastRetainedLossTs).length;
+  const remaining = Math.max(
+    0,
+    Math.floor(options.gridPauseAfterLossBars) - barsAfterLoss,
+  );
+  w.paused = Math.max(w.paused, remaining);
 }
 
 function reconcileLiveLadderAccounting(
@@ -4412,6 +4851,7 @@ function reconcileLiveLadderAccounting(
   live: LadderLiveBarFills,
   peakBefore: Decimal,
   pausedBefore: number,
+  processedBarTimestamps?: readonly number[],
 ): void {
   const confirmedEntries = applyConfirmedEntries(w, live);
   const confirmedCloses: Decimal[] = [];
@@ -4505,7 +4945,14 @@ function reconcileLiveLadderAccounting(
   // when a retained eligible close booked a loss; otherwise the
   // pre-bar pause is restored (excluded-only triggers and
   // venue-profitable stops never persist a phantom pause).
-  reconcileLiveLossPause(w, options, pausedBefore, closes, excluded);
+  reconcileLiveLossPause(
+    w,
+    options,
+    pausedBefore,
+    closes,
+    excluded,
+    processedBarTimestamps,
+  );
   if (confirmedCloses.length === 0 && excluded.size === 0) return;
   w.capital = Decimal.max(0, w.capital.plus(cumulative));
   w.peak = Decimal.max(
@@ -4869,6 +5316,7 @@ function executeLadderLiveEvents(
   services: LadderOptionalServices,
   processedThrough?: CandleLike,
   windowTruncated?: boolean,
+  processedBarTimestamps?: readonly number[],
 ): Effect.Effect<
   LadderLiveOutcome | null,
   PaperTradingRepositoryError | KillSwitchError
@@ -4899,17 +5347,15 @@ function executeLadderLiveEvents(
     let partialCumulative = money(0);
     let partialAppliedThrough = -1;
     const partialRecoveryIds: string[] = [];
-    // Recovery payloads persisted this batch, retained so a LATER
-    // confirmed entry can refresh them (review 6314283780 #1): with
-    // chronological execution an earlier candle's close may already
-    // be recovery-persisted when a later candle's entry confirms;
-    // without a refresh, replaying that payload would replace the
-    // entry checkpoint and lose the stamp (re-sending the entry).
-    const partialRecoveryPayloads: {
-      id: string;
-      trade: LadderPaperTrade;
-      notificationId: string;
-    }[] = [];
+    // Each recovery payload is persisted ONCE, at its own close, with
+    // the partial state as of that trade's booked prefix (review
+    // 6314609318 #3/#8): later entries/closes in this batch never
+    // rewrite earlier payloads (no O(n^2) refresh, and no payload can
+    // account for a later unbooked exit). A later confirmed entry
+    // checkpoint is protected at replay time instead: replay merges
+    // the retained exit onto the current canonical state by rung
+    // lifetime (see mergeLadderRecoveryOntoCurrent), so an
+    // unrefreshed payload can never overwrite the newer checkpoint.
     let partialGeometryMerged = false;
     const partialStampedEntryKeys = new Set<string>();
     const ensurePartialGeometryMerged = (): void => {
@@ -5034,27 +5480,6 @@ function executeLadderLiveEvents(
           } as const;
         }
         return { saved: true } as const;
-      });
-    // Re-persist earlier recovery payloads after an entry stamp lands
-    // in partialW, so replaying them can never lose the stamp. Best
-    // effort: the entry checkpoint is the primary entry evidence and
-    // the earlier payload remains valid close evidence either way.
-    const refreshPersistedRecoveryPayloads = (
-      context: string,
-    ): Effect.Effect<void, never, never> =>
-      Effect.gen(function* () {
-        for (const payload of partialRecoveryPayloads) {
-          const refreshed = yield* persistRecoveryPayload(
-            payload.id,
-            payload.trade,
-            payload.notificationId,
-          );
-          if (!refreshed.saved) {
-            yield* Effect.logWarning(
-              `[ladder] confirmed-close recovery ${payload.id} refresh ${context} failed (${refreshed.reason}); earlier payload retained, entry checkpoint remains durable`,
-            );
-          }
-        }
       });
     // Review 6309269704 #6: a venue-confirmed exit whose recovery insert
     // FAILED is tracked separately from an unconfirmed close — neither
@@ -5233,7 +5658,6 @@ function executeLadderLiveEvents(
           );
         }
         partialRecoveryIds.push(recoveryId);
-        partialRecoveryPayloads.push({ id: recoveryId, trade, notificationId });
       });
     // Incremental per-rung ENTRY persistence (review 6310298142 #3):
     // each confirmed entry fill is stamped onto a snapshot-based
@@ -5324,31 +5748,13 @@ function executeLadderLiveEvents(
         }
         unretainedEntryRef.current = null;
         persistedEntryCount += 1;
-        // Chronological execution (review 6314283780 #1): an earlier
-        // candle's close may already be recovery-persisted when this
-        // later entry confirms. Stamp the entry into the partial
-        // state and refresh those payloads, so replaying an earlier
-        // payload can never replace this checkpoint and lose the
-        // stamp (which would re-send the entry). Inactive when no
-        // close preceded this entry in the batch.
-        if (partialRecoveryPayloads.length > 0) {
-          stampEntryIntoPartial(
-            {
-              side: fill.side,
-              rungIndex: fill.rungIndex,
-              fill: confirmed,
-              entryTimestamp: fill.entryTimestamp,
-              positionFraction: fill.positionFraction,
-              bracketPending: bracket !== undefined ? true : undefined,
-              bracketTakeProfit: bracket?.takeProfit,
-              bracketStopLoss: bracket?.stopLoss,
-            },
-            fill.fillPrice,
-          );
-          yield* refreshPersistedRecoveryPayloads(
-            `after confirmed entry ${confirmed.orderId}`,
-          );
-        }
+        // No recovery refresh here (review 6314609318 #3/#6/#8): the
+        // entry checkpoint just saved is the entry evidence, earlier
+        // recovery payloads keep their own prefixes, and replay
+        // merges a retained exit onto this checkpoint by rung
+        // lifetime instead of replacing it wholesale. Later closes
+        // in this batch still stamp this entry into partialW via
+        // onConfirmedExit before their own payloads persist.
       });
     // Venue accepted the bracket (6311103299 #4): clear the pending
     // marker in the entry checkpoint AND the post-bar working state,
@@ -5415,13 +5821,10 @@ function executeLadderLiveEvents(
             `[ladder] bracket marker update failed for confirmed entry ${confirmed.orderId}; fill retained and venue-protected, marker retry next iteration: ${saved.failure instanceof Error ? saved.failure.message : String(saved.failure)}`,
           );
         }
-        // Keep any earlier recovery payloads consistent with the
-        // cleared partial stamp (review 6314283780 #1 refresh).
-        if (partialRecoveryPayloads.length > 0) {
-          yield* refreshPersistedRecoveryPayloads(
-            `after bracket attach for entry ${confirmed.orderId}`,
-          );
-        }
+        // No recovery refresh (review 6314609318 #8): earlier payloads
+        // keep their own prefixes; the cleared partial stamp above
+        // rides into the NEXT close's payload, and replay merging
+        // preserves this checkpoint's cleared marker.
       });
     const outcome = yield* executeLadderBarLive(
       fills,
@@ -5445,6 +5848,7 @@ function executeLadderLiveEvents(
         outcome.success,
         snapshot.peak,
         snapshot.paused,
+        processedBarTimestamps,
       );
       // Drop excluded modeled closes from the caller's booking list
       // (review 6311806578 #2): unsent rungs book no trade.
@@ -6229,6 +6633,7 @@ function modelLadderBars(
       options,
       trendSeries,
       entriesBlockedForBar,
+      recoveredBar,
     );
     const trendValue =
       trendSeries !== null && trendSeries.length > i ? trendSeries[i]! : NaN;
@@ -6532,6 +6937,16 @@ export function runLadderPaperTradingIteration(
         !evaluatedBarTimestamps.has(ts),
     );
     const windowTruncated = fetchTruncated || hasUnprocessedPendingMarker;
+    // Every bar actually modeled in this batch (review 6314609318 #7):
+    // pause reconciliation counts the bars elapsed after a booked-loss
+    // close from this list, including bars that produced no closes.
+    const processedThroughIndex =
+      processedThrough === undefined
+        ? startIndex - 1
+        : candles.indexOf(processedThrough);
+    const processedBarTimestampsAll = candles
+      .slice(startIndex, Math.max(startIndex, processedThroughIndex + 1))
+      .map((c) => c.timestamp.getTime());
 
     const liveResult = yield* executeLadderLiveEvents(
       options,
@@ -6545,6 +6960,7 @@ export function runLadderPaperTradingIteration(
       services,
       processedThrough,
       windowTruncated,
+      processedBarTimestampsAll,
     );
     if (liveResult?.holdResult) return liveResult.holdResult;
     const liveRecoveryIds = liveResult?.recoveryIds ?? [];
