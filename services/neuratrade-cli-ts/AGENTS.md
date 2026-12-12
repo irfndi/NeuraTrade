@@ -2,9 +2,9 @@
 
 ## OVERVIEW
 
-`services/neuratrade-cli-ts/` is the TypeScript/Effect-TS port of `cmd/neuratrade-cli`. It is a process manager and control interface for the NeuraTrade platform, and the home of the futures scalping engine (signal composer, backtester, optimizer, paper trading) targeting Bitget USDT-M perpetuals.
+`services/neuratrade-cli-ts/` is the active TypeScript/Effect-TS gateway CLI. It is a process manager and control interface for the NeuraTrade platform, and the home of the futures scalping engine (signal composer, backtester, optimizer, paper trading) targeting Bitget USDT-M perpetuals. (The former Go CLI it replaced was deleted with the Go backend on 2026-08-10.)
 
-**The entire package runs on Effect v4** (`effect@4.0.0-beta.102`, pinned exactly) + `@effect/platform-bun@4.0.0-beta.102`. There is no `@effect/cli` and no `@effect/platform` (v3) — the CLI is a hand-rolled kit and platform services come from core `effect`.
+**The entire package runs on Effect v4** (`effect@4.1.0`, pinned exactly) + `@effect/platform-bun@4.1.0` — see `package.json`. There is no `@effect/cli` and no `@effect/platform` (v3) — the CLI is a hand-rolled kit and platform services come from core `effect`.
 
 ## STRUCTURE
 
@@ -40,7 +40,7 @@ services/neuratrade-cli-ts/
 | Config loading            | `src/services/config.ts`, `src/schemas/*.ts`                 | env → runtime.json → config.json → defaults                                      |
 | Market data commands      | `src/cli/market.ts`                                          | fetch-candles, fetch-funding-rates, fetch-universe                               |
 | Bitget futures client     | `src/services/bitget-client.ts`                              | HMAC REST, USDT/COIN futures, PAPTRADING demo mode (`BITGET_USE_SANDBOX`)        |
-| Market data persistence   | `src/market-data/repository.ts`                              | Schema-adaptive (slim CLI schema AND shared Go schema with display_name/ccxt_id) |
+| Market data persistence   | `src/market-data/repository.ts`                              | Schema-adaptive (slim CLI schema AND the wider shared schema with display_name/ccxt_id) |
 | Scalping engines          | `src/scalping/{composer,backtest,grid,exit-engine}.ts`       | Pure cores; Effect wrappers in `src/scalping/services.ts`                        |
 | Rule registry + specs     | `src/rules/{registry,spec,runtime,attribution}.ts`           | `neuratrade rules list/validate/run`; composer dispatches through registry       |
 | Readiness gates           | `src/scalping/readiness.ts`                                  | `evaluateReadiness` G1–G4 (frequency/economics/robustness/hold time)             |
@@ -103,7 +103,7 @@ Thresholds live in `src/scalping/readiness.ts` (`defaultReadinessThresholds`). T
 - Bitget live-order commands require `--force` to bypass the safety gate (`src/services/bitget-futures-safety.ts`); demo/paper mode uses `BITGET_USE_SANDBOX=true` (PAPTRADING=1 header).
 - Live risk defaults: `maxPositionSizePct=10`, `maxDailyLossPct=2`, `maxDrawdownPct=5`, `maxTradesPerDay=10`, `minCapital=100`; circuit breaker default 2% daily loss. Paper mode defaults are permissive.
 - Position-size and PnL math in `src/paper-trading/` uses `decimal.js` via `src/utils/money.ts`.
-- `scalp --live` is futures-only. Futures orders go through the Go backend risk and execution actors; the CLI rejects spot live mode rather than using the direct Binance adapter.
+- `scalp --live` is futures-only: live spot execution is disabled (`validateLiveExecutionMarket` in `src/cli/scalp/paper.ts` requires `--futures` for the risk-gated path).
 - Live futures signal mode fails closed when a close has no exchange fill, checks `minAtrPct` before placing an entry, and rejects scale-out until exchange-fill reconciliation is implemented. The current real-money candidate is the separately fill-aware grid path with `scaleOutPct=0`.
 
 ## CONVENTIONS
@@ -158,8 +158,8 @@ The composer supports an optional contrarian funding-rate component for perpetua
 
 ## ANTI-PATTERNS
 
-- Do not import from `cmd/neuratrade-cli` (Go module).
-- Do not use `float64` for money (use `decimal` equivalents in TS).
+- Do not resurrect the deleted Go backend — it was removed 2026-08-10.
+- Do not use float arithmetic for money (use `decimal.js` via `src/utils/money.ts`).
 - Do not suppress type errors with `as any` or `@ts-ignore`.
 - Do not hold locks across IO.
 - Do not leave stale PID files after process death.
@@ -170,7 +170,7 @@ The composer supports an optional contrarian funding-rate component for perpetua
 
 `alchemy.run.ts` + `src/cloudflare/` deploy part of the TS port to Cloudflare
 Workers via [alchemy](https://github.com/alchemy-run/alchemy) (Infrastructure-
-as-Effects, requires `effect >= 4.0.0` — this package is on 4.0.0-beta.102).
+as-Effects, requires `effect >= 4.0.0` — this package is on `effect@4.1.0`).
 
 - `bun run deploy:cf` / `dev:cf` / `destroy:cf` / `logs:cf` / `tail:cf`.
 - First deploy: interactive Cloudflare OAuth (no tokens needed); saved to
@@ -185,6 +185,6 @@ as-Effects, requires `effect >= 4.0.0` — this package is on 4.0.0-beta.102).
   `getCandles`) over the fetch-based `MarketDataGatewayLive`; the rest are
   loud stubs so nothing silently pretends to persist on the edge. A D1-backed
   implementation replaces it later without touching the scanner.
-- Does NOT migrate: local SQLite storage (D1 pending), the Bitget leverage
-  probe (needs creds; skip or bind as secrets), telegram-service (still on
-  effect 3 — upgrade to effect 4 before it can join an alchemy stack).
+- Does NOT migrate: local SQLite storage (Cloudflare D1 pending), the Bitget leverage
+  probe (needs creds; skip or bind as secrets), telegram-service (on
+  `effect@4.0.5` per its `package.json` — not part of this alchemy stack).

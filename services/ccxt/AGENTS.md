@@ -1,39 +1,28 @@
 # CCXT SERVICE KNOWLEDGE BASE
 
 ## OVERVIEW
-`services/ccxt/` is a minimal CCXT exchange bridge. It provides HTTP/gRPC interfaces for exchange API calls, wrapping CCXT library functionality.
 
-## STRUCTURE
-```text
-ccxt/
-├── dist/           # Compiled output
-├── node_modules/   # Dependencies
-├── .env            # Configuration (gitignored)
-└── README.md       # Service documentation
-```
+`services/ccxt/` is **docs-only**: this directory contains only this file. There is no code, `package.json`, build step, or running service here.
+
+Exchange integration lives in `services/neuratrade-cli-ts/`:
+
+- `src/exchange/` — exchange adapter port (`adapter.ts`, `futures-adapter.ts`, `adapters/`)
+- `src/market-data/gateways/` — fetch-based market-data gateways (bitget/binance/bybit)
 
 ## WHERE TO LOOK
-| Task | Location | Notes |
-|------|----------|-------|
-| Exchange API integration | Backend uses `internal/ccxt/` | CCXT client logic is in backend-api |
-| Protobuf definitions | `protos/` (root) | Shared gRPC contracts |
-| Build output | `dist/` | Compiled JavaScript |
 
-## COMMANDS
-```bash
-bun install
-bun run build
-```
+| Task | Location | Notes |
+| --- | --- | --- |
+| Exchange adapters | `services/neuratrade-cli-ts/src/exchange/` | Simulated + live adapters |
+| Market-data gateways | `services/neuratrade-cli-ts/src/market-data/` | Public-API fetch gateways, no creds |
+| Protobuf definitions | `protos/` (repo root) | `ccxt_service.proto`, `telegram_service.proto` |
 
 ## CONVENTIONS
-- This is a minimal service stub; primary CCXT integration lives in `services/backend-api/internal/ccxt/`
-- Exchange credentials are managed by backend-api, not this service
-- gRPC server handles exchange requests from backend
 
-## BACKLOG (bd CLI)
-
-**Stats:** 312 total | 64 open | 1 in progress | 14 blocked | 247 closed | 50 ready
+- Do not add features or code to this directory — it is a documentation stub by design.
+- Exchange credentials belong to the CLI/backend side, never to a standalone CCXT stub.
 
 ## ANTI-PATTERNS
+
 - Storing exchange API keys in this service.
-- Bypassing backend-api rate limiting by direct CCXT calls.
+- Recreating a standalone CCXT bridge here instead of using `neuratrade-cli-ts`.
