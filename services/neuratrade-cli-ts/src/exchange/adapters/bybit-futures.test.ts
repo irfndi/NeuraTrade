@@ -695,6 +695,100 @@ describe("BybitFuturesExchangeAdapter", () => {
     // No order reached the exchange.
     expect(calls.join("\n")).not.toContain("placeOrder:BTCUSDT");
   });
+
+  // Review 6313499252 #1/#2: only a PROVEN venue rejection — a
+  // BybitApiError carrying the business retCode from a decoded
+  // envelope — is definite. Body-read/decode failures (no code) and
+  // a retCode-0 ack with a missing orderId stay AMBIGUOUS so the
+  // ladder takes its rollback/recovery path instead of suppressing
+  // a possibly-live entry.
+  it("tags only retCode-carrying venue rejections as definite pre-submission", async () => {
+    const placeWith = async (client: BybitClientImpl) =>
+      Effect.runPromise(
+        Effect.gen(function* () {
+          const adapter = yield* FuturesExchangeAdapter;
+          return yield* adapter
+            .placeOrder({
+              symbol: "BTC/USDT:USDT",
+              side: "buy",
+              type: "market",
+              size: money(0.001),
+              productType: "USDT-FUTURES",
+              marginMode: "crossed",
+              leverage: 10,
+            })
+            .pipe(
+              Effect.map((fill) => ({ ok: true as const, fill })),
+              Effect.catch((err) =>
+                Effect.succeed({
+                  ok: false as const,
+                  reason: err.reason,
+                  rejectionKind: err.rejectionKind,
+                }),
+              ),
+            );
+        }).pipe(
+          Effect.provide(
+            Layer.succeed(
+              FuturesExchangeAdapter,
+              makeBybitFuturesAdapter(client, stubGateway),
+            ),
+          ),
+        ),
+      );
+
+    const base = makeStubClient();
+    const rejected = await placeWith({
+      ...base,
+      placeOrder: () =>
+        Effect.fail(
+          new BybitApiError({
+            status: 200,
+            body: "110007: insufficient balance",
+            endpoint: "/v5/order/create",
+            code: "110007",
+          }),
+        ),
+    });
+    expect(rejected.ok).toBe(false);
+    if (!rejected.ok) {
+      expect(rejected.rejectionKind).toBe("definite-pre-submission");
+    }
+
+    // Empty-body read failure and HTTP 500 carry no retCode: the
+    // venue may have accepted the order, so both stay ambiguous.
+    for (const apiError of [
+      new BybitApiError({
+        status: 200,
+        body: "",
+        endpoint: "/v5/order/create",
+      }),
+      new BybitApiError({
+        status: 500,
+        body: "Bad Gateway",
+        endpoint: "/v5/order/create",
+      }),
+    ]) {
+      const ambiguous = await placeWith({
+        ...base,
+        placeOrder: () => Effect.fail(apiError),
+      });
+      expect(ambiguous.ok).toBe(false);
+      if (!ambiguous.ok) {
+        expect(ambiguous.rejectionKind).toBeUndefined();
+      }
+    }
+
+    const missingId = await placeWith({
+      ...base,
+      placeOrder: () => Effect.succeed({ orderId: "", clientOrderId: "" }),
+    });
+    expect(missingId.ok).toBe(false);
+    if (!missingId.ok) {
+      expect(missingId.rejectionKind).toBeUndefined();
+      expect(missingId.reason).toContain("without order id");
+    }
+  });
 });
 
 describe("Bybit position mode sync (cyt)", () => {

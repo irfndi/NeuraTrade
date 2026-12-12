@@ -5975,21 +5975,36 @@ describe("live 2-candle rolling window — target exits", () => {
         updatedAt: series[0]!.timestamp,
       }),
     );
+    // The fixture honors the requested bounds with BYBIT end-cursor
+    // semantics (review 6313499252 #4 + nitpick): a targeted request
+    // returns only candles at/before its cursor, newest `limit` —
+    // a cursor that excludes T1 must leave marker and cursor intact.
     let targetedFetches = 0;
+    let targetedCursorMs: number | undefined;
+    let excludeTargeted = true;
     const gateway = {
       ...rig.gateway,
       fetchOHLCV: (
         _exchange: string,
         _symbol: string,
         _timeframe: string,
-        _limit: number,
+        limit: number,
         startTime?: Date,
       ) => {
-        if (startTime !== undefined) targetedFetches += 1;
+        if (startTime !== undefined) {
+          targetedFetches += 1;
+          targetedCursorMs = startTime.getTime();
+        }
+        if (startTime === undefined) {
+          return Effect.succeed(series.slice(2) as Candle[]);
+        }
+        if (excludeTargeted) {
+          return Effect.succeed(series.slice(2) as Candle[]);
+        }
         return Effect.succeed(
-          (startTime === undefined
-            ? series.slice(2)
-            : series.slice(1)) as Candle[],
+          series
+            .filter((c) => c.timestamp.getTime() <= startTime.getTime())
+            .slice(-limit) as Candle[],
         );
       },
     };
@@ -6011,24 +6026,158 @@ describe("live 2-candle rolling window — target exits", () => {
         });
       },
     };
-    const result = await Effect.runPromise(
-      runLadderPaperTradingIteration(opts).pipe(
-        Effect.provideService(PaperTradingRepository, rig.repo),
-        Effect.provideService(MarketDataGateway, gateway),
-        Effect.provideService(RiskGuard, rig.riskGuard),
-        Effect.provideService(FuturesExchangeAdapter, adapter),
-      ),
-    );
+    const runIteration = () =>
+      Effect.runPromise(
+        runLadderPaperTradingIteration(opts).pipe(
+          Effect.provideService(PaperTradingRepository, rig.repo),
+          Effect.provideService(MarketDataGateway, gateway),
+          Effect.provideService(RiskGuard, rig.riskGuard),
+          Effect.provideService(FuturesExchangeAdapter, adapter),
+        ),
+      );
+    // A targeted response that EXCLUDES T1 leaves the marker and the
+    // cursor exactly as saved (hold stands, no close attempted).
+    const held = await runIteration();
     expect(targetedFetches).toBe(1);
+    expect(closeCalls).toBe(0);
+    expect(held.closedThisIteration).toBe(0);
+    const heldState = await Effect.runPromise(
+      rig.repo.getLadderState(opts.exchange, opts.symbol, opts.timeframe),
+    );
+    expect(heldState?.lastTimestamp?.getTime()).toBe(
+      series[0]!.timestamp.getTime(),
+    );
+    expect(heldState?.exitOnlyCandles).toEqual([
+      series[1]!.timestamp.getTime(),
+    ]);
+    // The Bybit end-cursor boundary is T1 + 1 bar; honoring it, the
+    // targeted window supplies T1, its stop executes, and the commit
+    // reaches the last candle inside that window (T2).
+    excludeTargeted = false;
+    const result = await runIteration();
+    expect(targetedFetches).toBe(2);
+    expect(targetedCursorMs).toBe(
+      series[1]!.timestamp.getTime() + 15 * 60 * 1000,
+    );
     expect(closeCalls).toBe(1);
     expect(result.closedThisIteration).toBe(1);
     const finalState = await Effect.runPromise(
       rig.repo.getLadderState(opts.exchange, opts.symbol, opts.timeframe),
     );
     expect(finalState?.lastTimestamp?.getTime()).toBe(
-      series[3]!.timestamp.getTime(),
+      series[2]!.timestamp.getTime(),
     );
     expect(finalState?.exitOnlyCandles).toBeUndefined();
+    rig.db.close();
+  });
+
+  // Review 6313499252 #5: with markers at T1 and T2, a targeted
+  // response containing T1+T3 but not T2 must commit ONLY the
+  // processed prefix (cursor T1) — advancing to T3 would strand the
+  // T2 marker behind the cursor and its stop would never retry.
+  // When T2 later arrives, its exit-only stop executes.
+  it("does not advance the cursor past a missing exit-only candle", async () => {
+    const series = [
+      candle(100, 100, 100, 100, 0),
+      candle(100, 100, 100, 100, 1),
+      candle(100, 100, 92, 99, 2),
+      candle(100, 100, 100, 100, 3),
+    ];
+    const rig = await ladderLiveRig(series);
+    const opts: LadderPaperTradingOptions = {
+      ...baseOptions({ rungs: 2 }),
+      maxPositionPct: 50,
+    };
+    await Effect.runPromise(rig.repo.ensureTables());
+    await Effect.runPromise(
+      rig.repo.saveLadderState({
+        ...freshLadderState(opts),
+        capital: money(100),
+        peakCapital: money(100),
+        longBase: 100,
+        longRungs: [
+          {
+            rungIndex: 1,
+            side: "long",
+            level: 99,
+            step: 1,
+            filled: true,
+            entryPrice: 99,
+            entryBar: 0,
+            entryTimestamp: 0,
+            filledQty: 0.1,
+            entryFillSource: "live" as const,
+            entryOrderId: "seed-missing-marker-long",
+            positionFraction: 0.5,
+          },
+        ],
+        shortBase: 100,
+        shortRungs: [
+          {
+            rungIndex: 1,
+            side: "short",
+            level: 101,
+            step: 1,
+            filled: false,
+            entryPrice: 0,
+            entryBar: 0,
+            entryTimestamp: 0,
+          },
+        ],
+        lastTimestamp: series[0]!.timestamp,
+        exitOnlyCandles: [
+          series[1]!.timestamp.getTime(),
+          series[2]!.timestamp.getTime(),
+        ],
+        updatedAt: series[0]!.timestamp,
+      }),
+    );
+    let gapResponse = true;
+    const gateway = {
+      ...rig.gateway,
+      fetchOHLCV: (
+        _exchange: string,
+        _symbol: string,
+        _timeframe: string,
+        _limit: number,
+        startTime?: Date,
+      ) =>
+        Effect.succeed(
+          (gapResponse
+            ? startTime === undefined
+              ? [series[2]!, series[3]!]
+              : [series[1]!, series[3]!]
+            : series) as Candle[],
+        ),
+    };
+    const runIteration = () =>
+      Effect.runPromise(
+        runLadderPaperTradingIteration(opts).pipe(
+          Effect.provideService(PaperTradingRepository, rig.repo),
+          Effect.provideService(MarketDataGateway, gateway),
+        ),
+      );
+    const first = await runIteration();
+    expect(first.closedThisIteration).toBe(0);
+    const afterGap = await Effect.runPromise(
+      rig.repo.getLadderState(opts.exchange, opts.symbol, opts.timeframe),
+    );
+    expect(afterGap?.lastTimestamp?.getTime()).toBe(
+      series[1]!.timestamp.getTime(),
+    );
+    expect(afterGap?.exitOnlyCandles).toEqual([series[2]!.timestamp.getTime()]);
+    expect(afterGap?.longRungs[0]?.filled).toBe(true);
+    // T2 arrives: its exit-only stop finally executes and commits.
+    gapResponse = false;
+    const second = await runIteration();
+    expect(second.closedThisIteration).toBe(1);
+    const afterStop = await Effect.runPromise(
+      rig.repo.getLadderState(opts.exchange, opts.symbol, opts.timeframe),
+    );
+    expect(afterStop?.lastTimestamp?.getTime()).toBe(
+      series[3]!.timestamp.getTime(),
+    );
+    expect(afterStop?.exitOnlyCandles).toBeUndefined();
     rig.db.close();
   });
 

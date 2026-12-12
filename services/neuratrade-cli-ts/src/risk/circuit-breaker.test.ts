@@ -3,7 +3,13 @@ import { Effect } from "effect";
 import { Database } from "bun:sqlite";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { existsSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import {
+  existsSync,
+  mkdtempSync,
+  readFileSync,
+  rmSync,
+  writeFileSync,
+} from "node:fs";
 import { createRequire } from "node:module";
 import { money } from "../utils/money.js";
 import {
@@ -844,6 +850,49 @@ describe("CircuitBreakerService", () => {
     }
   });
 
+  // Review 6313499252 #9: a money-mode result must never build the
+  // expanded BigInt fraction — a Decimal exponent of -9e15 made
+  // decimalToFraction throw RangeError and roll back the whole
+  // accumulation. Money mode accumulates by Decimal cross-
+  // multiplication alone (fraction columns stay NULL), and a later
+  // baseline change re-derives the prior ratio under the bounded
+  // exponent clamp instead of throwing.
+  it("records an extreme-exponent money-mode loss without a BigInt fraction", async () => {
+    setSystemTime(new Date("2026-08-20T12:00:00.000Z"));
+    try {
+      const db = freshDb();
+      const cb = makeCircuitBreakerService(db, 2);
+      const tiny = await Effect.runPromise(
+        cb
+          .recordTradeResult(money("-1e-9000000000000000"), 1)
+          .pipe(Effect.result),
+      );
+      expect(tiny._tag).toBe("Success");
+      expect(await Effect.runPromise(cb.isOpen())).toBe(false);
+      const row = db
+        .query(
+          "SELECT daily_pnl_pct_num, daily_pnl_pct_den FROM risk_circuit_breaker WHERE pool = ''",
+        )
+        .get() as {
+        daily_pnl_pct_num: string | null;
+        daily_pnl_pct_den: string | null;
+      } | null;
+      expect(row?.daily_pnl_pct_num).toBeNull();
+      expect(row?.daily_pnl_pct_den).toBeNull();
+      // Baseline change enters mixed mode: prior ratio re-derived
+      // from stored money/baseline under the clamp — -5 on 1000 is
+      // -0.5% (plus ~0), so the breaker stays closed, no RangeError.
+      const mixed = await Effect.runPromise(
+        cb.recordTradeResult(-5, 1000).pipe(Effect.result),
+      );
+      expect(mixed._tag).toBe("Success");
+      expect(await Effect.runPromise(cb.isOpen())).toBe(false);
+      db.close();
+    } finally {
+      setSystemTime();
+    }
+  });
+
   // Review 6312368739 #14: a vanished previously-observed open row must
   // NOT be recreated closed by the next break-even close — the apply
   // fails closed and the notification claim rolls back with it.
@@ -896,8 +945,10 @@ describe("CircuitBreakerService", () => {
     const cbDb = new Database(path);
     const procs: Array<ReturnType<typeof Bun.spawn>> = [];
     try {
-      // Parent service constructed BEFORE any contention exists.
-      const cb = makeCircuitBreakerService(cbDb, 2);
+      // Parent service constructed BEFORE any contention exists
+      // (seeds schema + today's row; the latch assert below reads the
+      // persisted row directly, never this instance's today-view).
+      makeCircuitBreakerService(cbDb, 2);
       const effectPath = createRequire(import.meta.url).resolve("effect");
       const breakerModulePath = join(import.meta.dir, "circuit-breaker.ts");
       const waitForFile = async (file: string): Promise<void> => {
@@ -936,8 +987,15 @@ describe("CircuitBreakerService", () => {
       // Phase 1: an IMMEDIATE write transaction waits out the lock.
       // The writer constructs its service first (no lock held), then
       // signals readiness; only then does the holder lock. The
-      // holder releases solely on the writer's attempt signal, so
-      // contention provably spans recordTradeResult.
+      // holder releases solely after the writer's attempt signal AND
+      // proof the writer is still blocked on its BEGIN IMMEDIATE
+      // while the lock is held (review 6313499252 #8 contention
+      // refinement) — so contention provably spans recordTradeResult
+      // itself, not just the moments before/after it. The child
+      // records under ONE explicit UTC date and the parent asserts
+      // the persisted latch for that same date, so a UTC midnight
+      // between child write and parent read cannot flake the test.
+      const explicitDate = new Date().toISOString().slice(0, 10);
       const constructedPath = join(dir, "constructed");
       const goPath = join(dir, "go");
       const attemptPath = join(dir, "attempted");
@@ -945,7 +1003,7 @@ describe("CircuitBreakerService", () => {
       const writerScriptPath = join(dir, "write.ts");
       writeFileSync(
         writerScriptPath,
-        `import { Database } from "bun:sqlite";\nimport { existsSync, writeFileSync } from "node:fs";\nconst { makeCircuitBreakerService } = await import(${JSON.stringify(breakerModulePath)});\nconst { Effect } = await import(${JSON.stringify(effectPath)});\nconst db = new Database(${JSON.stringify(path)});\nconst cb = makeCircuitBreakerService(db, 2);\nwriteFileSync(${JSON.stringify(constructedPath)}, "ready");\nfor (let i = 0; i < 1000 && !existsSync(${JSON.stringify(goPath)}); i++) await Bun.sleep(10);\nwriteFileSync(${JSON.stringify(attemptPath)}, "attempting");\nawait Effect.runPromise(cb.recordTradeResult(-30, 1000));\ndb.close();\n`,
+        `import { Database } from "bun:sqlite";\nimport { existsSync, writeFileSync } from "node:fs";\nconst { makeCircuitBreakerService } = await import(${JSON.stringify(breakerModulePath)});\nconst { Effect } = await import(${JSON.stringify(effectPath)});\nconst db = new Database(${JSON.stringify(path)});\nconst cb = makeCircuitBreakerService(db, 2);\nwriteFileSync(${JSON.stringify(constructedPath)}, "ready");\nfor (let i = 0; i < 1000 && !existsSync(${JSON.stringify(goPath)}); i++) await Bun.sleep(10);\nwriteFileSync(${JSON.stringify(attemptPath)}, "attempting");\nawait Effect.runPromise(cb.recordTradeResult(-30, 1000, undefined, ${JSON.stringify(explicitDate)}));\ndb.close();\n`,
       );
       const writer = Bun.spawn(["bun", writerScriptPath], {
         stdout: "inherit",
@@ -956,20 +1014,43 @@ describe("CircuitBreakerService", () => {
       const holder = await spawnHolder(releasePath);
       writeFileSync(goPath, "go");
       await waitForFile(attemptPath);
+      // The holder still locks throughout: an implementation whose
+      // transaction failed fast on contention would have exited
+      // (nonzero) by now, long before the release below.
+      await Bun.sleep(500);
+      const writerExitedEarly = await Promise.race([
+        writer.exited.then(() => true),
+        Bun.sleep(0).then(() => false),
+      ]);
+      expect(writerExitedEarly).toBe(false);
       writeFileSync(releasePath, "go");
       expect(await writer.exited).toBe(0);
-      expect(await Effect.runPromise(cb.isOpen())).toBe(true);
+      // Persisted latch for the child's explicit date — never a
+      // fresh-today read the midnight boundary could invalidate.
+      const latch = cbDb
+        .query(
+          "SELECT open FROM risk_circuit_breaker WHERE date = ? AND pool = ''",
+        )
+        .get(explicitDate) as { open: number } | null;
+      expect(latch?.open).toBe(1);
       await holder.exited;
 
       // Phase 2 (negative control): a DEFERRED read-then-write under
-      // the same contention FAILS — proving phase 1's success comes
-      // from BEGIN IMMEDIATE, not from a lock that was already gone.
+      // the same contention FAILS with SQLITE_BUSY — proving phase 1's
+      // success comes from BEGIN IMMEDIATE, not from a lock that was
+      // already gone. Same synchronization as phase 1: the deferred
+      // child signals only AFTER its BEGIN+SELECT (shared lock held),
+      // then attempts the upgrade while the holder STILL locks; the
+      // parent releases the holder only after the child's own
+      // SQLITE_BUSY evidence lands, so the failure provably happens
+      // under contention.
       const deferredAttemptPath = join(dir, "deferred-attempted");
+      const deferredBusyPath = join(dir, "deferred-busy");
       const deferredReleasePath = join(dir, "deferred-release");
       const deferredScriptPath = join(dir, "deferred.ts");
       writeFileSync(
         deferredScriptPath,
-        `import { Database } from "bun:sqlite";\nimport { writeFileSync } from "node:fs";\nconst db = new Database(${JSON.stringify(path)});\ndb.exec("PRAGMA busy_timeout = 200");\nwriteFileSync(${JSON.stringify(deferredAttemptPath)}, "attempting");\ndb.exec("BEGIN");\ndb.query("SELECT COUNT(*) AS c FROM risk_circuit_breaker").get();\nawait Bun.sleep(300);\ndb.exec("UPDATE risk_circuit_breaker SET reason = reason");\ndb.exec("COMMIT");\ndb.close();\n`,
+        `import { Database } from "bun:sqlite";\nimport { writeFileSync } from "node:fs";\nconst db = new Database(${JSON.stringify(path)});\ndb.exec("PRAGMA busy_timeout = 200");\ndb.exec("BEGIN");\ndb.query("SELECT COUNT(*) AS c FROM risk_circuit_breaker").get();\nwriteFileSync(${JSON.stringify(deferredAttemptPath)}, "attempting");\nawait Bun.sleep(300);\ntry {\n  db.exec("UPDATE risk_circuit_breaker SET reason = reason");\n} catch (err) {\n  const code = err && typeof err === "object" && "code" in err ? String(err.code) + " " : "";\n  writeFileSync(${JSON.stringify(deferredBusyPath)}, code + (err instanceof Error ? err.message : String(err)));\n  db.close();\n  process.exit(1);\n}\ndb.exec("COMMIT");\ndb.close();\n`,
       );
       const deferredHolder = await spawnHolder(deferredReleasePath);
       const deferred = Bun.spawn(["bun", deferredScriptPath], {
@@ -978,6 +1059,8 @@ describe("CircuitBreakerService", () => {
       });
       procs.push(deferred);
       await waitForFile(deferredAttemptPath);
+      await waitForFile(deferredBusyPath);
+      expect(readFileSync(deferredBusyPath, "utf8")).toContain("SQLITE_BUSY");
       expect(await deferred.exited).not.toBe(0);
       writeFileSync(deferredReleasePath, "go");
       await deferredHolder.exited;

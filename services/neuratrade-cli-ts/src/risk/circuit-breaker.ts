@@ -343,6 +343,15 @@ function normalizeFraction(n: bigint, d: bigint): ExactFraction {
   return den < 0n ? { n: -num, d: -den } : { n: num, d: den };
 }
 
+/** Largest |exponent| expanded into a BigInt fraction (review
+ *  6313499252 #9): finite Decimals can carry exponents like
+ *  1e-9000000000000000 whose expanded 10**exp10 throws a RangeError.
+ *  Beyond the bound the value is either far below any realistic
+ *  baseline/limit ratio or far above it, so clamping the exponent
+ *  preserves every trip decision at bounded cost — this path only
+ *  serves mixed/percentage mode; money mode never builds a fraction. */
+const MAX_FRACTION_EXP10 = 10000;
+
 /** Exact fraction for a finite Decimal (decimal string -> rational). */
 function decimalToFraction(value: Decimal): ExactFraction {
   const m = /^([+-]?)(\d*)(?:\.(\d*))?(?:[eE]([+-]?\d+))?$/.exec(
@@ -352,7 +361,11 @@ function decimalToFraction(value: Decimal): ExactFraction {
   const intPart = m[2] ?? "";
   const fracPart = m[3] ?? "";
   const digits = `${intPart}${fracPart}`.replace(/^0+(?=\d)/, "");
-  const exp10 = (m[4] ? Number(m[4]) : 0) - fracPart.length;
+  const rawExp10 = (m[4] ? Number(m[4]) : 0) - fracPart.length;
+  const exp10 = Math.max(
+    -MAX_FRACTION_EXP10,
+    Math.min(MAX_FRACTION_EXP10, rawExp10),
+  );
   let n = digits === "" ? 0n : BigInt(digits);
   if (m[1] === "-") n = -n;
   let d = 1n;
@@ -370,6 +383,15 @@ function pnlPctFraction(pnl: Decimal, baseline: Decimal): ExactFraction {
   const p = decimalToFraction(pnl);
   const b = decimalToFraction(baseline);
   return normalizeFraction(p.n * 100n * b.d, p.d * b.n);
+}
+
+/** Stored TEXT column for one fraction leg; NULL when money mode
+ *  built no fraction (review 6313499252 #9). */
+function fractionTextColumn(
+  f: ExactFraction | null,
+  leg: "n" | "d",
+): string | null {
+  return f === null ? null : f[leg].toString();
 }
 
 function fractionToDecimal(f: ExactFraction): Decimal {
@@ -467,26 +489,35 @@ function breakerAccumTotals(
   // Exact ratio sum (review 6313160180 #12): mixed-baseline mode sums
   // per-call pnl/baseline ratios as an exact fraction and compares
   // loss >= limit cross-multiplied — no rounded per-call percentages.
-  const pctFraction = baseline.isZero()
-    ? priorPctFraction(row, storedBaselineOf(row))
-    : addFractions(
-        priorPctFraction(row, storedBaselineOf(row)),
-        pnlPctFraction(pnlMoney, baseline),
-      );
+  // Money mode NEVER builds the fraction (review 6313499252 #9): an
+  // extreme-exponent Decimal (1e-9000000000000000) must accumulate by
+  // Decimal cross-multiplication alone, and the stored fraction
+  // columns stay NULL so a later baseline change re-derives the prior
+  // ratio from the exact money total + stored baseline (bounded by
+  // decimalToFraction's exponent clamp) instead of a stale fraction.
+  let pctFraction: ExactFraction | null = null;
+  let pctTrips = false;
+  if (!moneyMode) {
+    pctFraction = baseline.isZero()
+      ? priorPctFraction(row, storedBaselineOf(row))
+      : addFractions(
+          priorPctFraction(row, storedBaselineOf(row)),
+          pnlPctFraction(pnlMoney, baseline),
+        );
+    const limitFraction = decimalToFraction(limit);
+    pctTrips =
+      pctFraction.n < 0n &&
+      -pctFraction.n * limitFraction.d >= limitFraction.n * pctFraction.d;
+  }
   const pctTotal = moneyMode
     ? baseline.isZero()
       ? priorPct
       : moneyTotal.times(100).div(baseline)
-    : fractionToDecimal(pctFraction);
+    : fractionToDecimal(pctFraction ?? { n: 0n, d: 1n });
   const moneyTrips =
     moneyMode &&
     moneyTotal.lessThan(0) &&
     moneyTotal.negated().times(100).greaterThanOrEqualTo(baseline.times(limit));
-  const limitFraction = decimalToFraction(limit);
-  const pctTrips =
-    !moneyMode &&
-    pctFraction.n < 0n &&
-    -pctFraction.n * limitFraction.d >= limitFraction.n * pctFraction.d;
   return { pctTotal, pctFraction, moneyTotal, trips: moneyTrips || pctTrips };
 }
 
@@ -600,8 +631,11 @@ class CircuitBreakerSQLite implements CircuitBreakerService {
         moneyMode ? moneyTotal.toString() : null,
         moneyMode ? (storedBaseline ?? baseline).toString() : null,
         mixedBaseline ? 1 : 0,
-        pctFraction.n.toString(),
-        pctFraction.d.toString(),
+        // NULL in money mode (review 6313499252 #9): never built there;
+        // a later baseline change re-derives the prior ratio from the
+        // stored money + baseline instead.
+        fractionTextColumn(pctFraction, "n"),
+        fractionTextColumn(pctFraction, "d"),
         open ? 1 : 0,
         reason,
       );

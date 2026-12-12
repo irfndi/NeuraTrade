@@ -51,6 +51,22 @@ function oscillatorSeries(): CandleLike[] {
   ];
 }
 
+/**
+ * Two-sided pause case (review 6313499252 #3): 1% steps fill BOTH
+ * sides on bar 1; bar 2 stops only the long (loss -> pause); bar 3
+ * spikes to 104 and stops the held short WHILE paused. Both engines
+ * must evaluate that held exit during the pause (entries blocked).
+ */
+function pausedTwoSidedSeries(): CandleLike[] {
+  return [
+    candle(100, 100, 100, 100, 0),
+    candle(100, 102, 98, 100, 1),
+    candle(100, 102, 96.5, 98, 2),
+    candle(98, 104, 98, 103, 3),
+    candle(103, 103, 103, 103, 4),
+  ];
+}
+
 /** Downtrend then bounce: fills the short ladder, stops one side out. */
 function stopOutSeries(): CandleLike[] {
   return [
@@ -164,6 +180,15 @@ describe("execution parity: backtest vs incremental engine (golden)", () => {
         "taker exit fees",
         stopOutSeries(),
         baseOptions({ takerExitFeePct: 0.06 }),
+      ],
+      [
+        "held short stops during long-loss pause",
+        pausedTwoSidedSeries(),
+        baseOptions({
+          stopRatio: 2,
+          targetRatio: 10,
+          gridPauseAfterLossBars: 3,
+        }),
       ],
     ];
 

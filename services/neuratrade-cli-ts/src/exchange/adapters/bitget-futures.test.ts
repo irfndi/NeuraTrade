@@ -223,6 +223,47 @@ describe("BitgetFuturesExchangeAdapter", () => {
     expect(calls).toContain("placeFuturesOrder:BTCUSDT:buy:no");
   });
 
+  // Review 6313499252 #10 (outside-diff): a margin-mode safety denial
+  // runs BEFORE placeFuturesOrder, so it is a definite pre-submission
+  // rejection — the ladder suppresses the entry and continues to
+  // held-rung exits instead of rolling the bar back.
+  it("tags margin-mode safety denials as definite pre-submission", async () => {
+    const outcome = await run(
+      Effect.gen(function* () {
+        const adapter = yield* FuturesExchangeAdapter;
+        return yield* adapter
+          .placeOrder({
+            symbol: "BTC/USDT:USDT",
+            side: "buy",
+            type: "market",
+            size: money(0.1),
+            productType: "USDT-FUTURES",
+            // Stub holds a CROSSED long position: isolated conflicts.
+            marginMode: "isolated",
+            leverage: 10,
+          })
+          .pipe(
+            Effect.map((fill) => ({ ok: true as const, fill })),
+            Effect.catch((err) =>
+              Effect.succeed({
+                ok: false as const,
+                reason: err.reason,
+                rejectionKind: err.rejectionKind,
+              }),
+            ),
+          );
+      }),
+    );
+
+    expect(outcome.ok).toBe(false);
+    if (!outcome.ok) {
+      expect(outcome.reason).toContain("futures safety rejected");
+      expect(outcome.reason).toContain("marginMode isolated conflicts");
+      expect(outcome.rejectionKind).toBe("definite-pre-submission");
+    }
+    expect(calls.join("\n")).not.toContain("placeFuturesOrder");
+  });
+
   it("reads a position", async () => {
     const position = await run(
       Effect.gen(function* () {

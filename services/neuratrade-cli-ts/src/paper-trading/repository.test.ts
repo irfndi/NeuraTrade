@@ -4895,7 +4895,144 @@ describe("PaperTradingRepositorySQLite", () => {
     const day2Anchor = byId.get("ladder:day2-loss")!.startOfDayCapital;
     // Day2 opening carries the day1 loss even though the reseed (day3)
     // precedes resolution: both anchor dates precede the reseed.
-    expect(day2Anchor.toString()).toBe(day1Anchor.minus(200).toString());
+    // Independent literals (review 6313499252 nitpick): a compensating
+    // pair (1100/900) must not pass — day1 opens at the 1000 pool
+    // capital and day2 at 1000 - 200 = 800.
+    expect(day1Anchor.toString()).toBe("1000");
+    expect(day2Anchor.toString()).toBe("800");
+    db.close();
+  });
+
+  // Review 6313499252 #6: a trade BOOKED under a later generation
+  // with a replayed pre-reseed closed_at must not enter the
+  // historical derivation interval. Same shape as the #9 test above,
+  // plus a generation-1 replay gain (+100, closed_at day1) booked
+  // after the day-3 reseed: day2 still opens at 800, not 900.
+  it("excludes later-generation replay trades from historical openings", async () => {
+    const db = new Database(":memory:");
+    const repository = new PaperTradingRepositorySQLite(db);
+    await Effect.runPromise(repository.ensureTables());
+    const pool =
+      "ladder-wl:ladder:bybit-futures:15m:1000:bybit-futures:BTC/USDT:USDT:15m,bybit-futures:ETH/USDT:USDT:15m";
+    const optsFor = (symbol: string) => ({
+      exchange: "bybit-futures",
+      symbol,
+      timeframe: "15m",
+      rungs: 2,
+      gridStepPct: 1,
+      gridMaxGrids: 5,
+      gridPauseAfterLossBars: 0,
+      feePct: 0.05,
+      slippageBps: 0,
+      initialCapital: 500,
+      trendFilterPeriod: 0,
+      leverage: 1,
+    });
+    const mkTrade = (
+      id: string,
+      closedAt: Date,
+      capitalBefore: string,
+      capitalAfter: string,
+      pnl: string,
+    ): LadderPaperTrade => ({
+      id,
+      exchange: "bybit-futures",
+      symbol: "BTC/USDT:USDT",
+      timeframe: "15m",
+      side: "long",
+      rungIndex: 1,
+      entryPrice: money("100"),
+      exitPrice: money("95"),
+      capitalBefore: money(capitalBefore),
+      capitalAfter: money(capitalAfter),
+      pnl: money(pnl),
+      pnlPct: money("-2.4"),
+      exitReason: "stop",
+      openedAt: closedAt,
+      closedAt,
+    });
+    const day1 = new Date("2026-08-20T12:00:00.000Z");
+    const day2 = new Date("2026-08-21T12:00:00.000Z");
+    await Effect.runPromise(
+      repository.recordLadderClose(
+        {
+          ...freshLadderState(optsFor("BTC/USDT:USDT")),
+          capital: money("300"),
+          lastTimestamp: day1,
+          updatedAt: day1,
+        },
+        [mkTrade("day1-loss", day1, "500", "300", "-200")],
+        money("-200"),
+        "ladder:day1-loss",
+        undefined,
+        undefined,
+        pool,
+      ),
+    );
+    await Effect.runPromise(
+      repository.recordLadderClose(
+        {
+          ...freshLadderState(optsFor("BTC/USDT:USDT")),
+          capital: money("283"),
+          lastTimestamp: day2,
+          updatedAt: day2,
+        },
+        [mkTrade("day2-loss", day2, "300", "283", "-17")],
+        money("-17"),
+        "ladder:day2-loss",
+        undefined,
+        undefined,
+        pool,
+      ),
+    );
+    // Day3: BTC flat-reseeds to fresh capital under generation 1...
+    const reseededAt = new Date("2026-08-23T01:00:00.000Z");
+    const gen1State = {
+      ...freshLadderState(optsFor("BTC/USDT:USDT")),
+      capital: money("500"),
+      peakCapital: money("500"),
+      stateGeneration: 1,
+      generationStartedAt: reseededAt.toISOString(),
+      lastTimestamp: day2,
+      updatedAt: reseededAt,
+    };
+    await Effect.runPromise(repository.saveLadderState(gen1State));
+    // ...then a generation-1 replay books a +100 gain stamped day1.
+    await Effect.runPromise(
+      repository.recordLadderClose(
+        {
+          ...gen1State,
+          capital: money("600"),
+          peakCapital: money("600"),
+          updatedAt: reseededAt,
+        },
+        [mkTrade("day1-replay-gain", day1, "500", "600", "100")],
+        money("100"),
+        "ladder:day1-replay-gain",
+        undefined,
+        undefined,
+        pool,
+      ),
+    );
+    await Effect.runPromise(
+      repository.saveLadderState({
+        ...freshLadderState(optsFor("ETH/USDT:USDT")),
+        lastTimestamp: day2,
+        updatedAt: reseededAt,
+      }),
+    );
+    const resolved = await Effect.runPromise(
+      repository.resolveDeferredBreakerNotifications(pool),
+    );
+    const byId = new Map(resolved.map((n) => [n.id, n]));
+    expect(byId.get("ladder:day1-loss")?.startOfDayCapital.toString()).toBe(
+      "1000",
+    );
+    // The replay gain is excluded by BOOKING generation: day2 opens
+    // at 1000 - 200 = 800 (not 900), so a -17 loss measures 2.125%.
+    expect(byId.get("ladder:day2-loss")?.startOfDayCapital.toString()).toBe(
+      "800",
+    );
     db.close();
   });
 
@@ -4916,6 +5053,20 @@ describe("PaperTradingRepositorySQLite", () => {
       repository.countTradesForDate(new Date(), malformed).pipe(Effect.result),
     );
     expect(count._tag).toBe("Failure");
+    // Review 6313499252 #7: extra RAW ":" separators are rejected
+    // before decode — "flow:bybit:futures:BTC/USDT:USDT" would
+    // otherwise decode as exchange "bybit", symbol
+    // "futures:BTC/USDT:USDT". Percent-encoded %3A keys stay valid
+    // (asserted below via flowPoolKey) and bare "flow" aggregates.
+    const rawColon = "flow:bybit:futures:BTC/USDT:USDT";
+    const rawPnl = await Effect.runPromise(
+      repository.getTodayRealizedPnl(new Date(), rawColon).pipe(Effect.result),
+    );
+    expect(rawPnl._tag).toBe("Failure");
+    const rawCount = await Effect.runPromise(
+      repository.countTradesForDate(new Date(), rawColon).pipe(Effect.result),
+    );
+    expect(rawCount._tag).toBe("Failure");
     const okPnl = await Effect.runPromise(
       repository.getTodayRealizedPnl(
         new Date(),

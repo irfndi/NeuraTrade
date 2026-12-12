@@ -2743,9 +2743,16 @@ function resolveLadderStartIndex(
 /** Initial candle fetch plus the retained-candle targeted fetch
  *  (review 6313160180 #2): when the pending exit-only candle falls
  *  outside the latest window, fetch a window covering it plus its
- *  indicator warmup through the latest candle already seen. If the
- *  targeted fetch cannot supply it, the hold stands — never advance
- *  past it. */
+ *  indicator warmup through the latest candle already seen. Cursor
+ *  semantics differ per gateway (review 6313499252 #4): Binance and
+ *  Bitget treat `startTime` as an inclusive window START, while the
+ *  Bybit gateway sends it as `end` (a BACKWARD cursor paging older
+ *  bars) — so a fetchStart before T1 can never contain T1 on Bybit.
+ *  For Bybit the cursor is therefore T1 + 1 bar (the end boundary
+ *  that includes T1) with a limit spanning the warmup before it;
+ *  Binance/Bitget keep the start-based fetch through the latest bar.
+ *  If the targeted fetch cannot supply T1, the hold stands — never
+ *  advance past it. */
 function fetchLadderCandlesAndStart(
   state: LadderPaperState,
   options: LadderPaperTradingOptions,
@@ -2775,16 +2782,29 @@ function fetchLadderCandlesAndStart(
         const warmupBars = ladderWarmupBars(options) + 1;
         const fetchStart = new Date(pendingTs - warmupBars * tfMs);
         const lastTs = candles[candles.length - 1]!.timestamp.getTime();
+        // Bybit's gateway cursor is an END boundary (see the doc
+        // above): end = T1 + 1 bar includes T1, and the limit spans
+        // warmupBars + 2 bars ending there. Start-cursor gateways
+        // (Binance/Bitget) fetch forward from fetchStart through the
+        // latest bar instead.
+        const bybitEndCursor = options.exchange
+          .toLowerCase()
+          .startsWith("bybit");
+        const targetedCursor = bybitEndCursor
+          ? new Date(pendingTs + tfMs)
+          : fetchStart;
         const targetedLimit = Math.max(
           2,
-          Math.ceil((lastTs - fetchStart.getTime()) / tfMs) + 2,
+          bybitEndCursor
+            ? warmupBars + 2
+            : Math.ceil((lastTs - fetchStart.getTime()) / tfMs) + 2,
         );
         const targeted = yield* gateway.fetchOHLCV(
           options.exchange,
           options.symbol,
           options.timeframe,
           targetedLimit,
-          fetchStart,
+          targetedCursor,
         );
         if (targeted.some((c) => c.timestamp.getTime() === pendingTs)) {
           candles = targeted;
@@ -5711,7 +5731,10 @@ function isRecoveredBar(
  *  exit-only marker must survive and the cursor must not advance
  *  past it), and the last fully processed candle. Paused bars DO
  *  evaluate exits — see advanceLadderBar. Stops before an
- *  unevaluable recovered candle. */
+ *  unevaluable recovered candle, and before the first candle past
+ *  a pending marker absent from the window (review 6313499252 #5):
+ *  only the processed prefix commits, so the missing marker stays
+ *  ahead of the cursor and eligible for the next fetch. */
 function modelLadderBars(
   w: WorkingState,
   candles: ReadonlyArray<CandleLike>,
@@ -5720,14 +5743,40 @@ function modelLadderBars(
   trendSeries: readonly number[] | null,
   breakerOpen: boolean,
   recoveredBarSet: ReadonlySet<number>,
+  cursorBeforeTs?: number,
 ) {
   const fills: LadderFillEvent[] = [];
   const closes: LadderCloseEvent[] = [];
   const evaluatedBarTimestamps = new Set<number>();
   let processedThrough: CandleLike | undefined;
   const trendPeriod = Math.max(0, options.trendFilterPeriod ?? 0);
+  // Pending exit-only markers ahead of the pre-iteration cursor,
+  // oldest first (review 6313499252 #5): modeling must stop BEFORE
+  // the first candle past a missing marker, committing only the
+  // processed prefix — otherwise the cursor advances past the
+  // missing candle and its marker falls behind the cursor, never
+  // to be retried even when the candle later becomes available.
+  const pendingMarkers = [...recoveredBarSet]
+    .filter(
+      (ts) =>
+        Number.isFinite(ts) &&
+        (cursorBeforeTs === undefined || ts > cursorBeforeTs),
+    )
+    .sort((a, b) => a - b);
+  let nextMarkerIndex = 0;
   for (let i = startIndex; i < candles.length; i++) {
     const candle = candles[i]!;
+    const candleTs = candle.timestamp.getTime();
+    if (
+      nextMarkerIndex < pendingMarkers.length &&
+      pendingMarkers[nextMarkerIndex]! < candleTs
+    ) {
+      // The earliest pending candle is absent from this window (a
+      // present marker would have been consumed at its own bar, in
+      // chronological order): stop here and keep it eligible.
+      break;
+    }
+    if (pendingMarkers[nextMarkerIndex] === candleTs) nextMarkerIndex += 1;
     const recoveredBar = isRecoveredBar(recoveredBarSet, candle);
     const entriesBlockedForBar = breakerOpen || recoveredBar;
     const barEvents = advanceLadderBar(
@@ -6022,6 +6071,7 @@ export function runLadderPaperTradingIteration(
       trendSeries,
       breakerOpen,
       recoveredBarSet,
+      state.lastTimestamp?.getTime(),
     );
     const iterationFills = modeled.fills;
     const iterationCloses = modeled.closes;

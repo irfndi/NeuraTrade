@@ -196,9 +196,11 @@ export function makeBitgetFuturesAdapter(
           ? String(finalOrder.leverage)
           : undefined,
       }).pipe(
-        Effect.mapError(
-          (err) =>
-            new ExchangeError(`futures safety rejected: ${err.reason}`, err),
+        Effect.mapError((err) =>
+          definitePreSubmissionRejection(
+            `futures safety rejected: ${err.reason}`,
+            err,
+          ),
         ),
       );
 

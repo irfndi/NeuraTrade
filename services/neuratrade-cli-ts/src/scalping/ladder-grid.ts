@@ -721,11 +721,14 @@ export function runLadderGridBacktest(
     slippage: number,
     bar: number,
     previousPaused: number,
+    allowFills: boolean = true,
   ): LadderSideResult => {
     if (state.rungs.length === 0) {
       return { ...state, paused: previousPaused };
     }
-    fillSideRungs(side, state, candle, bar, slippage);
+    // Entries-blocked bars (pause) evaluate held exits only, mirroring
+    // manageLadderSide's entriesBlocked branch in ladder-engine.ts.
+    if (allowFills) fillSideRungs(side, state, candle, bar, slippage);
     const filled = state.rungs.filter((r) => r.filled);
     if (filled.length === 0) return { ...state, paused: previousPaused };
     const boundaryExit = settleBoundaryExit(
@@ -784,14 +787,49 @@ export function runLadderGridBacktest(
     };
     const ddBlocked = drawdownSeedBlock();
 
-    if (paused > 0) {
-      paused--;
-      continue;
-    }
-
     const mid = c.open;
     const step = mid * (opts.gridStepPct / 100);
     const slippage = 1 + opts.slippageBps / 10000;
+
+    const settlePausedHeldExits = (
+      barStep: number,
+      barSlippage: number,
+    ): number => {
+      paused--;
+      const heldLong = manageSide(
+        "long",
+        { rungs: longRungs, base: longBase },
+        c,
+        barStep,
+        barSlippage,
+        i,
+        paused,
+        false,
+      );
+      longRungs = heldLong.rungs;
+      longBase = heldLong.base;
+      const heldShort = manageSide(
+        "short",
+        { rungs: shortRungs, base: shortBase },
+        c,
+        barStep,
+        barSlippage,
+        i,
+        heldLong.paused,
+        false,
+      );
+      shortRungs = heldShort.rungs;
+      shortBase = heldShort.base;
+      return heldShort.paused;
+    };
+
+    if (paused > 0) {
+      // Paused bars block ENTRIES only (review 6313499252 #3, mirroring
+      // advanceLadderBar): held-rung exits still evaluate so a pause
+      // cannot skip a later candle's stop for the opposite side.
+      paused = settlePausedHeldExits(step, slippage);
+      continue;
+    }
 
     const chopGateActive =
       statsProvider !== null && statsProvider(i).adx14 >= chopGateAdxThreshold;

@@ -1536,22 +1536,35 @@ export function makeBybitFuturesAdapter(
       };
       if (request.type === "limit") order.price = price.toString();
       if (request.reduceOnly === true) order.reduceOnly = true;
-      // A venue API rejection of the submission itself proves no order
-      // executed (review 6313160180 #1); transport failures stay
-      // ambiguous, and so do the post-ack status lookups in
+      // A proven negative acknowledgement proves no order executed
+      // (reviews 6313160180 #1, 6313499252 #1): only a BybitApiError
+      // carrying a business retCode — set solely where a decoded
+      // envelope reported retCode != 0 — is definite. Response-body
+      // read failures (empty body), envelope/result decode failures
+      // and HTTP errors carry no code and stay AMBIGUOUS, as do
+      // transport failures and the post-ack status lookups in
       // pollBybitOrderFill — their error text is never classified.
       const ack = yield* withError(client.placeOrder(order)).pipe(
-        Effect.mapError((err) =>
-          (err.cause as { readonly _tag?: string } | undefined)?._tag ===
-          "BybitApiError"
+        Effect.mapError((err) => {
+          const cause = err.cause as
+            | { readonly _tag?: string; readonly code?: string }
+            | undefined;
+          return cause?._tag === "BybitApiError" &&
+            cause.code !== undefined &&
+            cause.code !== "" &&
+            cause.code !== "0"
             ? definitePreSubmissionRejection(err.reason, err.cause)
-            : err,
-        ),
+            : err;
+        }),
       );
       if (!ack.orderId) {
+        // RetCode 0 with a missing orderId does not prove rejection
+        // (review 6313499252 #2): the tolerant ack decoder defaults a
+        // missing field to "", and the venue may have accepted the
+        // order. Stay ambiguous so the caller takes its recovery path.
         return yield* Effect.fail(
-          definitePreSubmissionRejection(
-            `futures order rejected for ${symbol}`,
+          new ExchangeError(
+            `futures order acknowledgement without order id for ${symbol}`,
           ),
         );
       }

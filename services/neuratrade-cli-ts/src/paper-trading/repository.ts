@@ -50,8 +50,17 @@ function flowPoolAccount(
   // every producer uses flowPoolKey (percent-encoded), so a key that
   // does not decode exactly is a bug — never a raw account name, and
   // never a fall-through to the whole-ledger aggregate. The exact
-  // bare "flow" key above stays the intentional aggregate.
-  if (sep <= 0 || sep === rest.length - 1) {
+  // bare "flow" key above stays the intentional aggregate. Extra RAW
+  // ":" separators are rejected too (review 6313499252 #7): the first
+  // separator splits exchange from symbol, so a second raw colon
+  // means an unencoded component (e.g. "flow:bybit:futures:BTC/USDT:
+  // USDT" would otherwise decode symbol "futures:BTC/USDT:USDT").
+  // Percent-encoded colons (%3A) carry no raw separator and stay valid.
+  if (
+    sep <= 0 ||
+    sep === rest.length - 1 ||
+    rest.indexOf(":", sep + 1) !== -1
+  ) {
     throw new Error(`malformed flow pool key: ${pool}`);
   }
   const rawExchange = rest.slice(0, sep);
@@ -3376,17 +3385,27 @@ export class PaperTradingRepositorySQLite implements PaperTradingRepositoryServi
       for (const { member, generation, startedAt } of generations) {
         const filter = ladderMemberFilter(pool, [member]);
         // Generation filtering is relative to the DERIVATION interval
-        // (review 6313160180 #9): an interval that ends at/before the
-        // reseed predates the current generation, so its PnL belongs
-        // to the prior generation and must be retained whole (day-1
-        // anchor derivation after a day-3 reseed keeps the day-1
-        // loss). Current-cash reconstruction (interval extending past
-        // the reseed) keeps the generation filter.
+        // (reviews 6313160180 #9, 6313499252 #6): an interval ending
+        // at/before the latest reseed belongs to an earlier
+        // generation, so it keeps that era's trades — but trades
+        // BOOKED under the current (later) generation whose
+        // closed_at was replayed into the interval must be excluded
+        // by their booking generation, never by closed_at alone.
+        // Day-1 anchor derivation after a day-3 reseed therefore
+        // retains the original generation-0 loss while dropping a
+        // generation-1 replay gain stamped with a day-1 closed_at.
+        // Untagged legacy rows (generation NULL) predate tagging and
+        // belong to their closed_at era, so they stay included.
+        // Current-cash reconstruction (interval extending past the
+        // reseed) keeps the current-generation clause.
         const genClause =
-          generation > 0 &&
-          startedAt !== undefined &&
-          startedAt < `${toDateKey}T00:00:00.000Z`
-            ? this.ladderGenerationClause(generation, startedAt)
+          generation > 0 && startedAt !== undefined
+            ? startedAt < `${toDateKey}T00:00:00.000Z`
+              ? this.ladderGenerationClause(generation, startedAt)
+              : {
+                  clause: "(generation IS NULL OR generation < ?)",
+                  params: [generation],
+                }
             : undefined;
         const rows = this.db
           .query(
