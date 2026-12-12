@@ -150,6 +150,8 @@ interface LadderRungJson {
   readonly entryOrderId?: string;
   /** Confirmed venue fee, persisted as a decimal string. */
   readonly entryFee?: string;
+  /** Venue bracket not yet confirmed for this retained fill. */
+  readonly bracketPending?: boolean;
 }
 
 /**
@@ -446,6 +448,14 @@ export interface BreakerNotificationPending {
    * (rows written before the pool column existed).
    */
   readonly pool?: string;
+  /**
+   * Anchor not yet established (review 6311103299): the close booked but
+   * its breaker percent cannot be computed until the pool's opening
+   * balance for `date` is finalized from the ledger. The row is RETAINED
+   * (pnl + pool + date) and resolved in commit order — never delivered
+   * with a placeholder capital, and never skipped for a later row.
+   */
+  readonly anchorPending?: boolean;
 }
 
 /**
@@ -777,6 +787,19 @@ export interface PaperTradingRepositoryService {
   readonly deleteBreakerNotification: (
     id: string,
   ) => Effect.Effect<void, PaperTradingRepositoryError, never>;
+  /**
+   * Finalize deferred (anchor-pending) breaker notifications whose pool
+   * day anchor is now derivable from the ledger and whose members have
+   * all settled that day (review 6311103299). Rows are updated in place
+   * (same id, commit order) and returned for delivery. Optional on the
+   * interface so in-memory fakes stay valid; engines treat a missing
+   * method as "still pending" and block entries behind the row.
+   */
+  readonly resolveDeferredBreakerNotifications?: () => Effect.Effect<
+    readonly BreakerNotificationPending[],
+    PaperTradingRepositoryError,
+    never
+  >;
 
   /**
    * Durable recovery for a venue-confirmed close whose local commit failed
@@ -1006,6 +1029,7 @@ CREATE TABLE IF NOT EXISTS breaker_notifications_pending (
   start_of_day_capital_decimal TEXT NOT NULL,
   date TEXT NOT NULL,
   pool TEXT,
+  anchor_pending INTEGER NOT NULL DEFAULT 0,
   created_at DATETIME NOT NULL
 );
 
@@ -1414,6 +1438,9 @@ export class PaperTradingRepositorySQLite implements PaperTradingRepositoryServi
         );
         addColumn(
           "ALTER TABLE paper_positions ADD COLUMN scale_out_price REAL NOT NULL DEFAULT 0",
+        );
+        addColumn(
+          "ALTER TABLE breaker_notifications_pending ADD COLUMN anchor_pending INTEGER NOT NULL DEFAULT 0",
         );
         for (const tableColumn of [
           "grid_paper_state entry_order_id TEXT",
@@ -2595,6 +2622,7 @@ export class PaperTradingRepositorySQLite implements PaperTradingRepositoryServi
             entryFillSource: r.entryFillSource,
             entryOrderId: r.entryOrderId,
             entryFee: r.entryFee === undefined ? undefined : money(r.entryFee),
+            bracketPending: r.bracketPending,
           })),
           shortRungs: parsed.shortRungs.map((r) => ({
             rungIndex: r.rungIndex,
@@ -2609,6 +2637,7 @@ export class PaperTradingRepositorySQLite implements PaperTradingRepositoryServi
             entryFillSource: r.entryFillSource,
             entryOrderId: r.entryOrderId,
             entryFee: r.entryFee === undefined ? undefined : money(r.entryFee),
+            bracketPending: r.bracketPending,
           })),
           longBase: parsed.longBase,
           shortBase: parsed.shortBase,
@@ -2999,43 +3028,194 @@ export class PaperTradingRepositorySQLite implements PaperTradingRepositoryServi
     );
   }
 
+  /** Latest stored day anchor strictly before `dateKey` for a pool. */
+  private latestLadderAnchorBefore(
+    pool: string,
+    dateKey: string,
+  ): { dateKey: string; value: Decimal } | null {
+    const row = this.db
+      .query(
+        `SELECT date, COALESCE(start_capital_decimal, CAST(start_capital AS TEXT)) AS start_capital_value
+         FROM paper_start_of_day_capital
+         WHERE pool = ? AND date < ?
+         ORDER BY date DESC LIMIT 1`,
+      )
+      .get(normalizeCapitalPool(pool) ?? pool, dateKey) as {
+      date: string;
+      start_capital_value: string;
+    } | null;
+    return row === null
+      ? null
+      : { dateKey: row.date, value: new Decimal(row.start_capital_value) };
+  }
+
   /**
-   * Resolve one day group's anchor value (review 6310298142 #6, corrected
-   * by review 6310696230): a LATER day in a batch derives its opening
-   * from the previous day's anchor plus the pool PnL booked since —
-   * a dated override for that day must NOT win, because the caller's
-   * snapshot predates the batch (it cannot include the earlier-day
-   * closes booked moments ago in this same transaction). The dated /
-   * scalar overrides apply to the FIRST day only. Returns undefined
-   * when a watchlist pool has neither a verified opening balance nor a
-   * stored anchor: the close still books, but its breaker calculation
-   * defers (no anchor row, no notification) instead of anchoring the
-   * whole watchlist at one partition's capitalBefore. Single-partition
-   * pools keep the partition fallback (the partition IS the account).
+   * Opening balance for `dateKey` derived purely from stored anchors +
+   * the booked ledger (review 6311103299 #1/#2): the latest earlier
+   * anchor plus ALL pool PnL booked in [that day, dateKey) at CALL time.
+   * Callers invoke this inside the close transaction AFTER inserting the
+   * batch, so sibling catch-up closes booked moments earlier (or in this
+   * batch) are included — a provider snapshot captured before them is
+   * never consulted here.
+   */
+  private deriveLadderAnchor(
+    pool: string,
+    dateKey: string,
+  ): Decimal | undefined {
+    const stored = this.startOfDayCapitalValue(dateKey, pool);
+    if (stored !== null) return stored;
+    const prev = this.latestLadderAnchorBefore(pool, dateKey);
+    if (prev === null) return undefined;
+    return prev.value.plus(
+      this.ladderPoolPnlBetween(pool, prev.dateKey, dateKey),
+    );
+  }
+
+  /**
+   * True when every member of a watchlist pool has settled `dateKey`:
+   * its persisted ladder state has advanced to a candle on/after that
+   * UTC day (review 6311103299 #2). A member with no state row (never
+   * booked) or a fresh null cursor has no earlier-day close that could
+   * still land, so it does not block finalization. Unparseable state
+   * fails closed (not settled). Non-watchlist pools settle trivially.
+   */
+  private ladderMembersSettled(pool: string, dateKey: string): boolean {
+    const members = ladderPoolMembers(pool);
+    if (members === undefined) return true;
+    const dayStart = `${dateKey}T00:00:00.000Z`;
+    for (const member of members) {
+      const row = this.db
+        .query(
+          `SELECT state_json FROM ladder_paper_state
+           WHERE exchange = ? AND symbol = ? AND timeframe = ?`,
+        )
+        .get(member.exchange, member.symbol, member.timeframe) as {
+        state_json: string;
+      } | null;
+      if (row === null) continue;
+      let lastTimestamp: string | null;
+      try {
+        lastTimestamp =
+          (JSON.parse(row.state_json) as { lastTimestamp?: string | null })
+            .lastTimestamp ?? null;
+      } catch {
+        return false;
+      }
+      if (lastTimestamp === null) continue;
+      if (lastTimestamp < dayStart) return false;
+    }
+    return true;
+  }
+
+  /**
+   * Finalize anchor-pending notifications for one pool inside the
+   * caller's transaction (review 6311103299 #2/#3): for each pending
+   * pool+date (commit order), when the anchor is ledger-derivable AND
+   * all members have settled the day, write the anchor and stamp the
+   * rows with it (same ids, order preserved). Returns the resolved rows
+   * in queue order; unresolved rows stay pending and block later
+   * delivery at drain time.
+   */
+  private resolveDeferredForPoolInTx(
+    pool: string,
+  ): BreakerNotificationPending[] {
+    const resolved: BreakerNotificationPending[] = [];
+    const pending = this.db
+      .query(
+        `SELECT DISTINCT date FROM breaker_notifications_pending
+         WHERE anchor_pending = 1 AND pool = ?
+         ORDER BY date`,
+      )
+      .all(pool) as Array<{ date: string }>;
+    for (const { date } of pending) {
+      if (!this.ladderMembersSettled(pool, date)) continue;
+      const anchor = this.deriveLadderAnchor(pool, date);
+      if (anchor === undefined) continue;
+      this.ensureStartOfDayCapital(date, anchor, pool);
+      this.db
+        .query(
+          `UPDATE breaker_notifications_pending
+           SET start_of_day_capital_decimal = ?, anchor_pending = 0
+           WHERE pool = ? AND date = ? AND anchor_pending = 1`,
+        )
+        .run(anchor.toString(), pool, date);
+      const rows = this.db
+        .query(
+          `SELECT id FROM breaker_notifications_pending
+           WHERE pool = ? AND date = ?
+           ORDER BY rowid`,
+        )
+        .all(pool, date) as Array<{ id: string }>;
+      for (const row of rows) {
+        const notification = this.breakerNotificationById(row.id);
+        if (notification !== null && notification.anchorPending !== true) {
+          resolved.push(notification);
+        }
+      }
+    }
+    return resolved;
+  }
+
+  /**
+   * Resolve one day group's anchor value (review 6311103299 #1, refining
+   * 6310298142 #6 / 6310696230). Precedence, all evaluated INSIDE the
+   * close transaction after the batch rows are inserted:
+   *  1. a stored anchor for the day (finalized earlier — first write was
+   *     gated on member settlement, see recordLadderClose);
+   *  2. in-batch chain: previous group's anchor + pool PnL booked since;
+   *  3. ledger derivation: latest earlier stored anchor + ALL pool PnL
+   *     booked before this day — beats every provider override, because
+   *     a provider snapshot predates catch-up bookings in this batch;
+   *  4. FIRST group only: a dated override verified for this exact date,
+   *     else the scalar snapshot CORRECTED to an opening balance
+   *     (scalar − PnL already booked on/after this date before the
+   *     batch). The scalar is current booked cash, NEVER an undated
+   *     baseline: it must not anchor an earlier day at today's balance,
+   *     nor a day at post-loss cash after an unanchored close booked.
+   *     Later groups never take overrides (their snapshot predates this
+   *     batch's earlier-day closes) — an unresolved chain defers them.
+   *  5. watchlist pools: undefined (defer — the caller RETAINS the PnL
+   *     as an anchor-pending notification instead of discarding it);
+   *  6. single-partition pools: the partition's first capitalBefore
+   *     (the partition IS the account).
    */
   private resolveLadderDayAnchorValue(
     group: {
       readonly dateKey: string;
       readonly firstCapitalBefore: Decimal;
+      readonly pnl: Decimal;
     },
     prevAnchor: Decimal | undefined,
     prevDateKey: string | undefined,
     baselineCapital: Decimal | undefined,
     baselineByDate: ReadonlyMap<string, Decimal> | undefined,
     pool: string,
+    isFirstGroup: boolean,
+    batchPnlAtOrAfter: Decimal,
   ): Decimal | undefined {
+    const stored = this.startOfDayCapitalValue(group.dateKey, pool);
+    if (stored !== null) return stored;
     if (prevAnchor !== undefined && prevDateKey !== undefined) {
       return prevAnchor.plus(
         this.ladderPoolPnlBetween(pool, prevDateKey, group.dateKey),
       );
     }
-    const byDate = baselineByDate?.get(group.dateKey);
-    if (byDate !== undefined) return byDate;
-    if (baselineCapital !== undefined) return baselineCapital;
-    if (
-      pool.startsWith("ladder-wl:") &&
-      this.startOfDayCapitalValue(group.dateKey, pool) === null
-    ) {
+    const derived = this.deriveLadderAnchor(pool, group.dateKey);
+    if (derived !== undefined) return derived;
+    if (isFirstGroup) {
+      const byDate = baselineByDate?.get(group.dateKey);
+      if (byDate !== undefined) return byDate;
+      if (baselineCapital !== undefined) {
+        const bookedAtOrAfter = this.ladderPoolPnlBetween(
+          pool,
+          group.dateKey,
+          "9999-12-31",
+        );
+        const bookedBeforeBatch = bookedAtOrAfter.minus(batchPnlAtOrAfter);
+        return baselineCapital.minus(bookedBeforeBatch);
+      }
+    }
+    if (pool.startsWith("ladder-wl:")) {
       return undefined;
     }
     return group.firstCapitalBefore;
@@ -3058,7 +3238,7 @@ export class PaperTradingRepositorySQLite implements PaperTradingRepositoryServi
   ): BreakerNotificationPending | null {
     const row = this.db
       .query(
-        `SELECT id, realized_pnl_decimal, start_of_day_capital_decimal, date, pool
+        `SELECT id, realized_pnl_decimal, start_of_day_capital_decimal, date, pool, anchor_pending
          FROM breaker_notifications_pending WHERE id = ?`,
       )
       .get(id) as {
@@ -3067,6 +3247,7 @@ export class PaperTradingRepositorySQLite implements PaperTradingRepositoryServi
       start_of_day_capital_decimal: string;
       date: string;
       pool: string | null;
+      anchor_pending: number | null;
     } | null;
     if (row === null) return null;
     return {
@@ -3075,6 +3256,7 @@ export class PaperTradingRepositorySQLite implements PaperTradingRepositoryServi
       startOfDayCapital: new Decimal(row.start_of_day_capital_decimal),
       date: row.date,
       pool: row.pool === null || row.pool === "" ? undefined : row.pool,
+      anchorPending: row.anchor_pending === 1,
     };
   }
 
@@ -3102,6 +3284,119 @@ export class PaperTradingRepositorySQLite implements PaperTradingRepositoryServi
           err,
         ),
     });
+  }
+
+  /**
+   * Anchor + notify every UTC day group of a ladder close batch inside
+   * the caller's transaction (review 6311103299): resolves retained
+   * deferred rows first (this batch's inserts/state are already in the
+   * ledger), then per group finalizes or retains anchor-pending rows.
+   * Extracted from recordLadderClose for complexity.
+   */
+  private anchorLadderCloseGroupsInTx(
+    groups: readonly {
+      readonly dateKey: string;
+      readonly firstCapitalBefore: Decimal;
+      readonly pnl: Decimal;
+    }[],
+    breakerPnl: Decimal,
+    notificationId: string,
+    baselineCapital: Decimal | undefined,
+    baselineByDate: ReadonlyMap<string, Decimal> | undefined,
+    pool: string,
+    committed: BreakerNotificationPending[],
+  ): void {
+    // One anchor + notification per represented UTC day (finding
+    // 4): a midnight-spanning catch-up must not leave day 2's
+    // baseline at its post-close capital. Single-day batches keep
+    // the caller's notificationId and breakerPnl verbatim.
+    // Resolve RETAINED deferred notifications for this pool first
+    // (review 6311103299 #2/#3): this batch's trades are inserted
+    // and its state upserted above, so a settling sibling's
+    // catch-up (e.g. yesterday's −200) is already in the ledger
+    // when the anchor derivation runs — serialized here, inside
+    // the close transaction. Resolved rows precede this batch's
+    // rows in `committed` (queue order).
+    for (const row of this.resolveDeferredForPoolInTx(pool)) {
+      if (!committed.some((c) => c.id === row.id)) committed.push(row);
+    }
+    let prevAnchor: Decimal | undefined;
+    let prevDateKey: string | undefined;
+    for (let groupIndex = 0; groupIndex < groups.length; groupIndex++) {
+      const group = groups[groupIndex]!;
+      // Per-watchlist pool (review 6309770193 #1): the anchor and
+      // the breaker notification baseline are scoped to THIS
+      // watchlist's pool, never the shared "ladder" pool.
+      //
+      // Per-day opening balance (review 6311103299 #1): see
+      // resolveLadderDayAnchorValue — stored/derived ledger
+      // anchors beat provider overrides; overrides apply to the
+      // first day only and the scalar is corrected to an opening
+      // balance instead of anchoring a day at current cash.
+      const storedBefore = this.startOfDayCapitalValue(group.dateKey, pool);
+      const batchPnlAtOrAfter = groups
+        .filter((g) => g.dateKey >= group.dateKey)
+        .reduce((total, g) => total.plus(g.pnl), money(0));
+      const anchorValue = this.resolveLadderDayAnchorValue(
+        group,
+        prevAnchor,
+        prevDateKey,
+        baselineCapital,
+        baselineByDate,
+        pool,
+        groupIndex === 0,
+        batchPnlAtOrAfter,
+      );
+      const id =
+        groups.length === 1
+          ? notificationId
+          : `${notificationId}#${group.dateKey}`;
+      const groupPnl = groups.length === 1 ? breakerPnl : group.pnl;
+      // Finalize only when every watchlist member has settled
+      // this day (review 6311103299 #2): a sibling still catching
+      // up yesterday must not leave today's anchor fixed at a
+      // pre-catch-up balance. While unsettled (or unresolvable,
+      // #1) the PnL is RETAINED as an anchor-pending notification
+      // — booked exit, deferred breaker percent (#3) — and the
+      // chain keeps the provisional value for later groups.
+      const settled =
+        storedBefore !== null ||
+        !pool.startsWith("ladder-wl:") ||
+        this.ladderMembersSettled(pool, group.dateKey);
+      if (anchorValue === undefined || !settled) {
+        this.insertBreakerNotification(
+          id,
+          groupPnl,
+          money(0),
+          group.dateKey,
+          pool,
+          true,
+        );
+        prevAnchor = anchorValue;
+        prevDateKey = group.dateKey;
+        continue;
+      }
+      this.ensureStartOfDayCapital(group.dateKey, anchorValue, pool);
+      const baseline =
+        this.startOfDayCapitalValue(group.dateKey, pool) ?? anchorValue;
+      prevAnchor = baseline;
+      prevDateKey = group.dateKey;
+      this.insertBreakerNotification(
+        id,
+        groupPnl,
+        baseline,
+        group.dateKey,
+        pool,
+      );
+      const row = this.breakerNotificationById(id);
+      if (row !== null) committed.push(row);
+    }
+    // A group anchored above may have made an earlier deferred
+    // row for the same pool+date resolvable (stored anchor now
+    // exists); stamp it in this transaction too.
+    for (const row of this.resolveDeferredForPoolInTx(pool)) {
+      if (!committed.some((c) => c.id === row.id)) committed.push(row);
+    }
   }
 
   /**
@@ -3166,65 +3461,18 @@ export class PaperTradingRepositorySQLite implements PaperTradingRepositoryServi
           // stays for delivery.
           if (alreadyBooked) return;
           if (trades.length > 0) {
-            // One anchor + notification per represented UTC day (finding
-            // 4): a midnight-spanning catch-up must not leave day 2's
-            // baseline at its post-close capital. Single-day batches keep
-            // the caller's notificationId and breakerPnl verbatim.
             const groups = [...this.groupLadderTradesByDay(trades)].sort(
               (a, b) => a.dateKey.localeCompare(b.dateKey),
             );
-            let prevAnchor: Decimal | undefined;
-            let prevDateKey: string | undefined;
-            for (const group of groups) {
-              // Per-watchlist pool (review 6309770193 #1): the anchor and
-              // the breaker notification baseline are scoped to THIS
-              // watchlist's pool, never the shared "ladder" pool.
-              //
-              // Per-day opening balance (review 6310298142 #6, corrected
-              // by 6310696230): dated/scalar overrides apply to the
-              // first (earliest) day only — a caller snapshot labeled
-              // with a later day's date predates this batch and cannot
-              // include its earlier-day closes. Later days derive
-              // their opening from the previous day's anchor plus the
-              // pool PnL booked since.
-              const anchorValue = this.resolveLadderDayAnchorValue(
-                group,
-                prevAnchor,
-                prevDateKey,
-                baselineCapital,
-                baselineByDate,
-                pool,
-              );
-              if (anchorValue === undefined) {
-                // Watchlist close with no verified combined opening and
-                // no stored anchor (review 6310696230): the trade rows
-                // and state above stay booked, but no anchor is written
-                // and no breaker notification is queued — its loss
-                // percent is deferred until the opening balance is
-                // verified, instead of latching against one partition.
-                prevAnchor = undefined;
-                prevDateKey = group.dateKey;
-                continue;
-              }
-              this.ensureStartOfDayCapital(group.dateKey, anchorValue, pool);
-              const baseline =
-                this.startOfDayCapitalValue(group.dateKey, pool) ?? anchorValue;
-              prevAnchor = baseline;
-              prevDateKey = group.dateKey;
-              const id =
-                groups.length === 1
-                  ? notificationId
-                  : `${notificationId}#${group.dateKey}`;
-              this.insertBreakerNotification(
-                id,
-                groups.length === 1 ? breakerPnl : group.pnl,
-                baseline,
-                group.dateKey,
-                pool,
-              );
-              const row = this.breakerNotificationById(id);
-              if (row !== null) committed.push(row);
-            }
+            this.anchorLadderCloseGroupsInTx(
+              groups,
+              breakerPnl,
+              notificationId,
+              baselineCapital,
+              baselineByDate,
+              pool,
+              committed,
+            );
           }
         })();
         return committed;
@@ -3246,7 +3494,7 @@ export class PaperTradingRepositorySQLite implements PaperTradingRepositoryServi
       try: () => {
         const rows = this.db
           .query(
-            `SELECT id, realized_pnl_decimal, start_of_day_capital_decimal, date, pool
+            `SELECT id, realized_pnl_decimal, start_of_day_capital_decimal, date, pool, anchor_pending
              FROM breaker_notifications_pending
              ORDER BY rowid`,
           )
@@ -3256,6 +3504,7 @@ export class PaperTradingRepositorySQLite implements PaperTradingRepositoryServi
           start_of_day_capital_decimal: string;
           date: string;
           pool: string | null;
+          anchor_pending: number | null;
         }>;
         return rows.map((r) => ({
           id: r.id,
@@ -3263,6 +3512,7 @@ export class PaperTradingRepositorySQLite implements PaperTradingRepositoryServi
           startOfDayCapital: new Decimal(r.start_of_day_capital_decimal),
           date: r.date,
           pool: r.pool === null || r.pool === "" ? undefined : r.pool,
+          anchorPending: r.anchor_pending === 1,
         }));
       },
       catch: (err) =>
@@ -3285,6 +3535,35 @@ export class PaperTradingRepositorySQLite implements PaperTradingRepositoryServi
       catch: (err) =>
         new PaperTradingRepositoryError(
           `Failed to delete breaker notification ${id}: ${err instanceof Error ? err.message : String(err)}`,
+          err,
+        ),
+    });
+  }
+
+  resolveDeferredBreakerNotifications(): Effect.Effect<
+    readonly BreakerNotificationPending[],
+    PaperTradingRepositoryError,
+    never
+  > {
+    return Effect.try({
+      try: () => {
+        const resolved: BreakerNotificationPending[] = [];
+        this.db.transaction(() => {
+          const pools = this.db
+            .query(
+              `SELECT DISTINCT pool FROM breaker_notifications_pending
+               WHERE anchor_pending = 1 AND pool IS NOT NULL`,
+            )
+            .all() as Array<{ pool: string }>;
+          for (const { pool } of pools) {
+            resolved.push(...this.resolveDeferredForPoolInTx(pool));
+          }
+        })();
+        return resolved;
+      },
+      catch: (err) =>
+        new PaperTradingRepositoryError(
+          `Failed to resolve deferred breaker notifications: ${err instanceof Error ? err.message : String(err)}`,
           err,
         ),
     });
@@ -3582,12 +3861,13 @@ export class PaperTradingRepositorySQLite implements PaperTradingRepositoryServi
     startOfDayCapital: Decimal,
     dateKey: string,
     pool?: string,
+    anchorPending = false,
   ): void {
     this.db
       .query(
         `INSERT OR IGNORE INTO breaker_notifications_pending
-         (id, realized_pnl_decimal, start_of_day_capital_decimal, date, pool, created_at)
-         VALUES (?, ?, ?, ?, ?, ?)`,
+         (id, realized_pnl_decimal, start_of_day_capital_decimal, date, pool, anchor_pending, created_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?)`,
       )
       .run(
         id,
@@ -3595,6 +3875,7 @@ export class PaperTradingRepositorySQLite implements PaperTradingRepositoryServi
         startOfDayCapital.toString(),
         dateKey,
         pool ?? null,
+        anchorPending ? 1 : 0,
         new Date().toISOString(),
       );
   }

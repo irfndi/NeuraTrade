@@ -239,9 +239,11 @@ describe("ladder shared portfolio", () => {
     markLadderBookedCapitalUnavailable(unavailable, "A");
     expect(booked.get("A")?.toString()).toBe("500");
     expect(unavailable.has("A")).toBe(true);
-    clearLadderBookedCapital(booked, unavailable, "B");
-    expect(booked.has("B")).toBe(false);
-    expect(unavailable.has("B")).toBe(false);
+    // Clear the member that was MARKED UNAVAILABLE (review 6311103299):
+    // both its cached balance AND its unavailable marker must be removed.
+    clearLadderBookedCapital(booked, unavailable, "A");
+    expect(booked.has("A")).toBe(false);
+    expect(unavailable.has("A")).toBe(false);
   });
 
   it("rebalance respects explicit weights", () => {

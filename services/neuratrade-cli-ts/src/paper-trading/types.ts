@@ -284,6 +284,14 @@ export interface LadderPaperRungState {
   readonly entryFillSource?: "live";
   readonly entryOrderId?: string;
   readonly entryFee?: Money;
+  /**
+   * Venue bracket (TP/SL via setTradingStop) not yet confirmed for this
+   * retained fill (review 6311103299): set when the confirmed entry is
+   * persisted BEFORE bracket attachment, cleared only after the venue
+   * accepts setTradingStop. A restart retries attachment for the
+   * still-held rung instead of skipping it as already-filled.
+   */
+  readonly bracketPending?: boolean;
 }
 
 /**

@@ -179,7 +179,12 @@ export function migrateCircuitBreakerSchema(db: Database): void {
     // grid-engine included — read and tripped the one shared latch,
     // so a halt latched before the upgrade must keep blocking grid
     // entries that day; the copy happens once here, in the existing
-    // swap, with no ongoing '' fallback read afterwards.
+    // swap. Ladder pools are NOT copied row-by-row: a watchlist pool
+    // name is only derivable from live membership, and pools created
+    // after the upgrade never existed at migration time. Instead the
+    // READ path falls back to the legacy '' latch for ladder pools
+    // (review 6311103299 #7) — same-day only, because the fallback
+    // reads TODAY's '' row.
     if (!breakerCols.has("pool")) {
       db.exec(`
           CREATE TABLE risk_circuit_breaker_new (
@@ -352,6 +357,34 @@ class CircuitBreakerSQLite implements CircuitBreakerService {
     return this.observedRowKeys.has(`${todayKey()}|${pool}`);
   }
 
+  /**
+   * Read today's row for `pool`, with the legacy upgrade fallback
+   * (review 6311103299 #7): before the pool-scoping migration every
+   * engine — ladder included — read and tripped the one date-only
+   * latch, which the migration copied to '' (and "grid") but cannot
+   * copy to ladder pools that did not exist at cutover (watchlist ids
+   * are membership-derived; new pools are minted after). So a ladder
+   * pool with NO scoped row today reads the legacy '' row: a same-day
+   * upgrade keeps halting ladder entries, and the halt never carries
+   * into a future day because the fallback reads today's '' row only.
+   * Once the pool books its first scoped row the fallback no longer
+   * applies. A vanished scoped row still fails closed (throws)
+   * instead of silently falling back.
+   */
+  private readRowEffective(pool: string = ""): DailyBreakerRow | null {
+    const scoped = this.readRow(pool);
+    if (scoped !== null) return scoped;
+    if (this.rowVanished(pool)) {
+      throw new Error(
+        "today's circuit-breaker row was observed earlier and has vanished; failing closed",
+      );
+    }
+    if (pool.startsWith("ladder:") || pool.startsWith("ladder-wl:")) {
+      return this.readRow("");
+    }
+    return null;
+  }
+
   recordTradeResult(
     realizedPnl: number,
     startOfDayCapital: number,
@@ -427,12 +460,7 @@ class CircuitBreakerSQLite implements CircuitBreakerService {
   isOpen(pool?: string): Effect.Effect<boolean, CircuitBreakerError, never> {
     return Effect.try({
       try: () => {
-        const existing = this.readRow(pool ?? "");
-        if (existing === null && this.rowVanished(pool ?? "")) {
-          throw new Error(
-            "today's circuit-breaker row was observed earlier and has vanished; failing closed",
-          );
-        }
+        const existing = this.readRowEffective(pool ?? "");
         return existing?.open ?? false;
       },
       catch: (err) =>
@@ -446,12 +474,7 @@ class CircuitBreakerSQLite implements CircuitBreakerService {
   getReason(pool?: string): Effect.Effect<string, CircuitBreakerError, never> {
     return Effect.try({
       try: () => {
-        const existing = this.readRow(pool ?? "");
-        if (existing === null && this.rowVanished(pool ?? "")) {
-          throw new Error(
-            "today's circuit-breaker row was observed earlier and has vanished; failing closed",
-          );
-        }
+        const existing = this.readRowEffective(pool ?? "");
         return existing?.reason ?? "";
       },
       catch: (err) =>
@@ -467,12 +490,7 @@ class CircuitBreakerSQLite implements CircuitBreakerService {
   ): Effect.Effect<number, CircuitBreakerError, never> {
     return Effect.try({
       try: () => {
-        const existing = this.readRow(pool ?? "");
-        if (existing === null && this.rowVanished(pool ?? "")) {
-          throw new Error(
-            "today's circuit-breaker row was observed earlier and has vanished; failing closed",
-          );
-        }
+        const existing = this.readRowEffective(pool ?? "");
         return Math.abs(Math.min(existing?.dailyPnl ?? 0, 0));
       },
       catch: (err) =>
@@ -489,58 +507,96 @@ class CircuitBreakerSQLite implements CircuitBreakerService {
     return Effect.try({
       try: () => {
         const pool = options?.pool ?? "";
-        const existing = this.readRow(pool);
-        if (existing === null) {
-          if (this.rowVanished(pool)) {
-            // Today's row was observed in this process and has vanished:
-            // unknown state, not a fresh day.
+        // One UTC date for the whole reset (review 6311103299 #10): the
+        // read, authorization, archive and clear must never straddle a
+        // midnight boundary or a concurrent loss. Everything below runs
+        // under ONE BEGIN IMMEDIATE write lock; the clearing UPDATE is
+        // conditional on the exact row state that was authorized
+        // (open flag + accumulated decimal PnL rechecked in WHERE,
+        // RETURNING the cleared row), so a loss recorded by another
+        // connection between an earlier unlocked check and this reset
+        // can neither be silently cleared nor audited as the wrong row.
+        const date = todayKey();
+        this.db.exec("BEGIN IMMEDIATE");
+        try {
+          const existing = this.readRow(pool);
+          if (existing === null) {
+            if (this.rowVanished(pool)) {
+              // Today's row was observed in this process and has vanished:
+              // unknown state, not a fresh day.
+              throw new Error(
+                "today's circuit-breaker row is missing; refusing to reset unknown state",
+              );
+            }
+            // A scoped pool with no row today has nothing accumulated and
+            // no latch to clear (the '' row is seeded at construction, so
+            // the legacy path above still refuses unknown state).
+            this.db.exec("COMMIT");
+            return;
+          }
+          if (existing.open && options?.authorized !== true) {
             throw new Error(
-              "today's circuit-breaker row is missing; refusing to reset unknown state",
+              "breaker is open; a mid-day reset requires authorized: true so the halt stays auditable",
             );
           }
-          // A scoped pool with no row today has nothing accumulated and
-          // no latch to clear (the '' row is seeded at construction, so
-          // the legacy path above still refuses unknown state).
-          return;
+          if (!existing.open && existing.dailyPnlDecimal.isZero()) {
+            this.db.exec("COMMIT");
+            return; // Nothing accumulated today; leave no audit noise.
+          }
+          // Single conditional UPDATE: recheck latch + PnL in WHERE and
+          // return the row actually cleared. KEEP daily_pnl: resetting
+          // must not hand back a fresh loss budget inside the same day.
+          const cleared = this.db
+            .query(
+              `UPDATE risk_circuit_breaker
+               SET open = 0, reason = '', updated_at = datetime('now')
+               WHERE date = ? AND pool = ?
+                 AND open = ?
+                 AND COALESCE(daily_pnl_decimal, CAST(daily_pnl AS TEXT)) = ?
+               RETURNING date, pool,
+                 COALESCE(daily_pnl_decimal, CAST(daily_pnl AS TEXT)) AS total_value`,
+            )
+            .get(
+              date,
+              pool,
+              existing.open ? 1 : 0,
+              existing.dailyPnlDecimal.toString(),
+            ) as { date: string; pool: string; total_value: string } | null;
+          if (cleared === null) {
+            throw new Error(
+              "circuit-breaker row changed concurrently; refusing to reset a latch that was not the authorized row",
+            );
+          }
+          // Archive from the RETURNING row (the latch actually cleared):
+          // PnL is retained on the breaker row and survives here.
+          this.db
+            .query(
+              `INSERT INTO risk_circuit_breaker_resets
+                 (date, pool, daily_pnl, was_open, reason, cleared_at, cleared_by)
+               VALUES (?, ?, ?, ?, ?, datetime('now'), ?)`,
+            )
+            .run(
+              cleared.date,
+              cleared.pool,
+              new Decimal(cleared.total_value).toNumber(),
+              existing.open ? 1 : 0,
+              existing.reason,
+              options?.by ?? "",
+            );
+          this.observedRowKeys.add(`${date}|${pool}`);
+          this.db.exec("COMMIT");
+        } catch (err) {
+          try {
+            this.db.exec("ROLLBACK");
+          } catch {
+            // No transaction was active; surface the original failure.
+          }
+          throw err;
         }
-        if (existing.open && options?.authorized !== true) {
-          throw new Error(
-            "breaker is open; a mid-day reset requires authorized: true so the halt stays auditable",
-          );
-        }
-        if (!existing.open && existing.dailyPnlDecimal.isZero()) {
-          return; // Nothing accumulated today; leave no audit noise.
-        }
-        // Archive the halt before clearing the latch: the daily PnL, reason
-        // and operator survive the reset for audit.
-        this.db
-          .query(
-            `INSERT INTO risk_circuit_breaker_resets
-               (date, pool, daily_pnl, was_open, reason, cleared_at, cleared_by)
-             VALUES (?, ?, ?, ?, ?, datetime('now'), ?)`,
-          )
-          .run(
-            todayKey(),
-            pool,
-            existing.dailyPnl,
-            existing.open ? 1 : 0,
-            existing.reason,
-            options?.by ?? "",
-          );
-        // Clear the latch but KEEP daily_pnl: resetting must not hand back a
-        // fresh loss budget inside the same UTC day.
-        this.db
-          .query(
-            `UPDATE risk_circuit_breaker
-             SET open = 0, reason = '', updated_at = datetime('now')
-             WHERE date = ? AND pool = ?`,
-          )
-          .run(todayKey(), pool);
-        this.observedRowKeys.add(`${todayKey()}|${pool}`);
         // Audit trail: a reset re-enables trading, so it must be visible in
         // logs even though the breaker itself has no logger dependency.
         console.warn(
-          `[risk] circuit breaker RESET for ${todayKey()} (daily PnL ${existing.dailyPnl.toFixed(2)}% retained, trading re-enabled)`,
+          `[risk] circuit breaker RESET for ${date} pool=${pool} (daily PnL retained, trading re-enabled)`,
         );
       },
       catch: (err) =>

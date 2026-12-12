@@ -1,7 +1,8 @@
-import { describe, expect, it } from "bun:test";
+import { describe, expect, it, setSystemTime } from "bun:test";
 import { Database } from "bun:sqlite";
 import { Effect } from "effect";
 import { money } from "../utils/money.js";
+import { makeCircuitBreakerService } from "../risk/circuit-breaker.js";
 import { PaperTradingRepositorySQLite } from "./repository.js";
 import type {
   PaperTradingRepositoryService,
@@ -3542,18 +3543,27 @@ describe("PaperTradingRepositorySQLite", () => {
         repository.getAnchoredStartOfDayCapital?.(closedAt, pool),
       ),
     ).toBeNull();
-    expect(
-      await Effect.runPromise(repository.listPendingBreakerNotifications()),
-    ).toHaveLength(0);
+    // Review 6311103299 #3: the loss is RETAINED (pool+date+exact PnL,
+    // anchor-pending) instead of discarded — it must reach the breaker
+    // once the opening is verified, ahead of later rows.
+    const retained = await Effect.runPromise(
+      repository.listPendingBreakerNotifications(),
+    );
+    expect(retained).toHaveLength(1);
+    expect(retained[0]?.anchorPending).toBe(true);
+    expect(retained[0]?.realizedPnl.toString()).toBe("-12");
+    expect(retained[0]?.pool).toBe(pool);
+    expect(retained[0]?.date).toBe("2026-08-21");
     // The trade itself booked (exit never blocked by accounting).
     expect(
       (
         await Effect.runPromise(repository.getTodayRealizedPnl(closedAt, pool))
       ).toString(),
     ).toBe("-12");
-    // Verified combined opening (800) arrives: the NEXT close anchors
-    // the day correctly at 800 — the deferred partition anchor never
-    // latched.
+    // Verified combined opening (800, dated for this day) arrives: the
+    // NEXT close anchors the day correctly at 800 — the deferred
+    // partition anchor never latched — and the retained −12 resolves
+    // against the same anchor in the same transaction.
     const verified = await Effect.runPromise(
       repository.recordLadderClose(
         state,
@@ -3561,12 +3571,514 @@ describe("PaperTradingRepositorySQLite", () => {
         money("-1"),
         "ladder:wl-verified-loss",
         undefined,
-        money("800"),
+        undefined,
+        pool,
+        new Map([["2026-08-21", money("800")]]),
+      ),
+    );
+    expect(verified).toHaveLength(2);
+    expect(verified.map((n) => n.startOfDayCapital.toString())).toEqual([
+      "800",
+      "800",
+    ]);
+    expect(verified.some((n) => n.id === "ladder:wl-unverified-loss")).toBe(
+      true,
+    );
+    // Queue order preserved: the retained row stays ahead of the new one.
+    const queued = await Effect.runPromise(
+      repository.listPendingBreakerNotifications(),
+    );
+    expect(queued.map((n) => n.id)).toEqual([
+      "ladder:wl-unverified-loss",
+      "ladder:wl-verified-loss",
+    ]);
+    expect(queued.every((n) => n.anchorPending !== true)).toBe(true);
+    db.close();
+  });
+  // Review 6311103299 #1: the scalar baseline is CURRENT booked cash, never
+  // an undated opening. A sibling's +100 booked today must not anchor
+  // yesterday at 1100; the scalar is corrected by PnL already booked
+  // on/after that day (1100 - 100 = the true 1000 opening).
+  it("does not anchor an earlier day at today's scalar cash", async () => {
+    const db = new Database(":memory:");
+    const repository = new PaperTradingRepositorySQLite(db);
+    await Effect.runPromise(repository.ensureTables());
+    const pool =
+      "ladder-wl:ladder:bybit-futures:15m:1000:bybit-futures:BTC/USDT:USDT:15m,bybit-futures:ETH/USDT:USDT:15m";
+    const optsFor = (symbol: string) => ({
+      exchange: "bybit-futures",
+      symbol,
+      timeframe: "15m",
+      rungs: 2,
+      gridStepPct: 1,
+      gridMaxGrids: 5,
+      gridPauseAfterLossBars: 0,
+      feePct: 0.05,
+      slippageBps: 0,
+      initialCapital: 500,
+      trendFilterPeriod: 0,
+      leverage: 1,
+    });
+    const mk = (
+      id: string,
+      symbol: string,
+      closedAt: string,
+      pnl: string,
+    ): LadderPaperTrade => ({
+      id,
+      exchange: "bybit-futures",
+      symbol,
+      timeframe: "15m",
+      side: "long",
+      rungIndex: 1,
+      entryPrice: money("100"),
+      exitPrice: money("95"),
+      capitalBefore: money("500"),
+      capitalAfter: money(money("500").plus(pnl).toString()),
+      pnl: money(pnl),
+      pnlPct: money("0"),
+      exitReason: "stop",
+      openedAt: new Date("2026-08-20T00:00:00.000Z"),
+      closedAt: new Date(closedAt),
+    });
+    const stateAt = (symbol: string, ts: string) => ({
+      ...freshLadderState(optsFor(symbol)),
+      lastTimestamp: new Date(ts),
+      updatedAt: new Date(ts),
+    });
+    // Today: sibling books +100 against today's verified 1000 opening.
+    await Effect.runPromise(
+      repository.recordLadderClose(
+        stateAt("BTC/USDT:USDT", "2026-08-21T00:15:00.000Z"),
+        [mk("today-gain", "BTC/USDT:USDT", "2026-08-21T00:15:00.000Z", "100")],
+        money("100"),
+        "ladder:today-gain",
+        undefined,
+        money("1000"),
+        pool,
+        new Map([["2026-08-21", money("1000")]]),
+      ),
+    );
+    // Yesterday's first close arrives late with scalar = today's cash
+    // (1100) and a dated entry only for today. Yesterday must anchor at
+    // its true 1000 opening, not 1100.
+    await Effect.runPromise(
+      repository.recordLadderClose(
+        stateAt("ETH/USDT:USDT", "2026-08-20T23:45:00.000Z"),
+        [
+          mk(
+            "yesterday-loss",
+            "ETH/USDT:USDT",
+            "2026-08-20T23:45:00.000Z",
+            "-5",
+          ),
+        ],
+        money("-5"),
+        "ladder:yesterday-loss",
+        undefined,
+        money("1100"),
+        pool,
+        new Map([["2026-08-21", money("1100")]]),
+      ),
+    );
+    expect(
+      (
+        await Effect.runPromise(
+          repository.getAnchoredStartOfDayCapital?.(
+            new Date("2026-08-20T12:00:00.000Z"),
+            pool,
+          ),
+        )
+      )?.toString(),
+    ).toBe("1000");
+    db.close();
+  });
+
+  // Review 6311103299 #1 (post-loss): after an unanchored loss booked
+  // today, a recovered provider scalar is POST-loss cash (980.30). The
+  // anchor must come from the ledger derivation (yesterday's stored
+  // 1000 + PnL before today), never from that scalar.
+  it("derives todays anchor from the ledger after an unanchored loss, not post-loss cash", async () => {
+    const db = new Database(":memory:");
+    const repository = new PaperTradingRepositorySQLite(db);
+    await Effect.runPromise(repository.ensureTables());
+    const pool =
+      "ladder-wl:ladder:bybit-futures:15m:1000:bybit-futures:BTC/USDT:USDT:15m,bybit-futures:ETH/USDT:USDT:15m";
+    const optsFor = (symbol: string) => ({
+      exchange: "bybit-futures",
+      symbol,
+      timeframe: "15m",
+      rungs: 2,
+      gridStepPct: 1,
+      gridMaxGrids: 5,
+      gridPauseAfterLossBars: 0,
+      feePct: 0.05,
+      slippageBps: 0,
+      initialCapital: 500,
+      trendFilterPeriod: 0,
+      leverage: 1,
+    });
+    const mk = (
+      id: string,
+      symbol: string,
+      closedAt: string,
+      pnl: string,
+    ): LadderPaperTrade => ({
+      id,
+      exchange: "bybit-futures",
+      symbol,
+      timeframe: "15m",
+      side: "long",
+      rungIndex: 1,
+      entryPrice: money("100"),
+      exitPrice: money("95"),
+      capitalBefore: money("500"),
+      capitalAfter: money(money("500").plus(pnl).toString()),
+      pnl: money(pnl),
+      pnlPct: money("0"),
+      exitReason: "stop",
+      openedAt: new Date("2026-08-20T00:00:00.000Z"),
+      closedAt: new Date(closedAt),
+    });
+    const stateAt = (symbol: string, ts: string) => ({
+      ...freshLadderState(optsFor(symbol)),
+      lastTimestamp: new Date(ts),
+      updatedAt: new Date(ts),
+    });
+    // Yesterday anchors at 1000 (break-even).
+    await Effect.runPromise(
+      repository.recordLadderClose(
+        stateAt("BTC/USDT:USDT", "2026-08-20T23:45:00.000Z"),
+        [mk("yday-even", "BTC/USDT:USDT", "2026-08-20T23:45:00.000Z", "0")],
+        money("0"),
+        "ladder:yday-even",
+        undefined,
+        undefined,
+        pool,
+        new Map([["2026-08-20", money("1000")]]),
+      ),
+    );
+    // Today: no provider baseline at all (-19.70 books). Yesterday's
+    // stored anchor makes today's opening ledger-derivable (1000 + PnL
+    // before today), so it anchors correctly WITHOUT any provider value
+    // instead of deferring — and never at post-loss cash.
+    const deferred = await Effect.runPromise(
+      repository.recordLadderClose(
+        stateAt("BTC/USDT:USDT", "2026-08-21T00:15:00.000Z"),
+        [
+          mk(
+            "today-unanchored",
+            "BTC/USDT:USDT",
+            "2026-08-21T00:15:00.000Z",
+            "-19.70",
+          ),
+        ],
+        money("-19.70"),
+        "ladder:today-unanchored",
+        undefined,
+        undefined,
         pool,
       ),
     );
-    expect(verified).toHaveLength(1);
-    expect(verified[0]?.startOfDayCapital.toString()).toBe("800");
+    expect(deferred).toHaveLength(1);
+    expect(deferred[0]?.startOfDayCapital.toString()).toBe("1000");
+    expect(
+      (
+        await Effect.runPromise(
+          repository.getAnchoredStartOfDayCapital?.(
+            new Date("2026-08-21T12:00:00.000Z"),
+            pool,
+          ),
+        )
+      )?.toString(),
+    ).toBe("1000");
+    // Recovery: provider now reads post-loss cash 980.30 as scalar AND
+    // dated value. The next close must anchor today at the ledger
+    // derivation 1000 and resolve the retained row against it.
+    const committed = await Effect.runPromise(
+      repository.recordLadderClose(
+        stateAt("ETH/USDT:USDT", "2026-08-21T00:30:00.000Z"),
+        [
+          mk(
+            "today-recovered",
+            "ETH/USDT:USDT",
+            "2026-08-21T00:30:00.000Z",
+            "-1",
+          ),
+        ],
+        money("-1"),
+        "ladder:today-recovered",
+        undefined,
+        money("980.30"),
+        pool,
+        new Map([["2026-08-21", money("980.30")]]),
+      ),
+    );
+    expect(
+      (
+        await Effect.runPromise(
+          repository.getAnchoredStartOfDayCapital?.(
+            new Date("2026-08-21T12:00:00.000Z"),
+            pool,
+          ),
+        )
+      )?.toString(),
+    ).toBe("1000");
+    // The recovery close measures against the same ledger-derived 1000.
+    const recovered = committed.find((n) => n.id === "ladder:today-recovered");
+    expect(recovered?.startOfDayCapital.toString()).toBe("1000");
     db.close();
+  });
+
+  // Review 6311103299 #2: member A must not finalize today's anchor at
+  // 1000 while member B is still catching up yesterday's -200. A's
+  // break-even close is retained; when B settles (in its own close tx,
+  // derivation serialized there), today anchors at 800 and A's retained
+  // row resolves against 800 ahead of B's own -17 (2.125%).
+  it("defers todays anchor until a sibling settles yesterday catch-up", async () => {
+    const db = new Database(":memory:");
+    const repository = new PaperTradingRepositorySQLite(db);
+    await Effect.runPromise(repository.ensureTables());
+    const pool =
+      "ladder-wl:ladder:bybit-futures:15m:1000:bybit-futures:BTC/USDT:USDT:15m,bybit-futures:ETH/USDT:USDT:15m";
+    const optsFor = (symbol: string) => ({
+      exchange: "bybit-futures",
+      symbol,
+      timeframe: "15m",
+      rungs: 2,
+      gridStepPct: 1,
+      gridMaxGrids: 5,
+      gridPauseAfterLossBars: 0,
+      feePct: 0.05,
+      slippageBps: 0,
+      initialCapital: 500,
+      trendFilterPeriod: 0,
+      leverage: 1,
+    });
+    const mk = (
+      id: string,
+      symbol: string,
+      closedAt: string,
+      pnl: string,
+    ): LadderPaperTrade => ({
+      id,
+      exchange: "bybit-futures",
+      symbol,
+      timeframe: "15m",
+      side: "long",
+      rungIndex: 1,
+      entryPrice: money("100"),
+      exitPrice: money("95"),
+      capitalBefore: money("500"),
+      capitalAfter: money(money("500").plus(pnl).toString()),
+      pnl: money(pnl),
+      pnlPct: money("0"),
+      exitReason: "stop",
+      openedAt: new Date("2026-08-20T00:00:00.000Z"),
+      closedAt: new Date(closedAt),
+    });
+    const stateAt = (symbol: string, ts: string) => ({
+      ...freshLadderState(optsFor(symbol)),
+      lastTimestamp: new Date(ts),
+      updatedAt: new Date(ts),
+    });
+    // Yesterday anchors at 1000 (BTC break-even, dated verified).
+    await Effect.runPromise(
+      repository.recordLadderClose(
+        stateAt("BTC/USDT:USDT", "2026-08-20T23:45:00.000Z"),
+        [mk("yday-even", "BTC/USDT:USDT", "2026-08-20T23:45:00.000Z", "0")],
+        money("0"),
+        "ladder:yday-even",
+        undefined,
+        undefined,
+        pool,
+        new Map([["2026-08-20", money("1000")]]),
+      ),
+    );
+    // B (ETH) state still sits yesterday: it has not settled today.
+    await Effect.runPromise(
+      repository.saveLadderState(
+        stateAt("ETH/USDT:USDT", "2026-08-20T23:45:00.000Z"),
+      ),
+    );
+    // A (BTC) closes break-even today. Today must NOT finalize at 1000.
+    const aCommitted = await Effect.runPromise(
+      repository.recordLadderClose(
+        stateAt("BTC/USDT:USDT", "2026-08-21T00:15:00.000Z"),
+        [mk("today-even-a", "BTC/USDT:USDT", "2026-08-21T00:15:00.000Z", "0")],
+        money("0"),
+        "ladder:today-even-a",
+        undefined,
+        money("1000"),
+        pool,
+      ),
+    );
+    expect(aCommitted).toHaveLength(0);
+    expect(
+      await Effect.runPromise(
+        repository.getAnchoredStartOfDayCapital?.(
+          new Date("2026-08-21T12:00:00.000Z"),
+          pool,
+        ),
+      ),
+    ).toBeNull();
+    const pendingA = await Effect.runPromise(
+      repository.listPendingBreakerNotifications(),
+    );
+    expect(
+      pendingA.some(
+        (n) => n.id === "ladder:today-even-a" && n.anchorPending === true,
+      ),
+    ).toBe(true);
+    // B settles: yesterday -200 and today -17 in one catch-up batch.
+    const bCommitted = await Effect.runPromise(
+      repository.recordLadderClose(
+        stateAt("ETH/USDT:USDT", "2026-08-21T00:15:00.000Z"),
+        [
+          mk(
+            "catchup-yday",
+            "ETH/USDT:USDT",
+            "2026-08-20T23:45:00.000Z",
+            "-200",
+          ),
+          mk(
+            "catchup-today",
+            "ETH/USDT:USDT",
+            "2026-08-21T00:15:00.000Z",
+            "-17",
+          ),
+        ],
+        money("-217"),
+        "ladder:catchup-b",
+        undefined,
+        money("1000"),
+        pool,
+        new Map([["2026-08-21", money("1000")]]),
+      ),
+    );
+    // Today anchored at the ledger derivation 800 — not A's premature
+    // 1000 — and A's retained row resolved against 800 in queue order.
+    expect(
+      (
+        await Effect.runPromise(
+          repository.getAnchoredStartOfDayCapital?.(
+            new Date("2026-08-21T12:00:00.000Z"),
+            pool,
+          ),
+        )
+      )?.toString(),
+    ).toBe("800");
+    const aResolved = bCommitted.find((n) => n.id === "ladder:today-even-a");
+    expect(aResolved?.startOfDayCapital.toString()).toBe("800");
+    const bToday = bCommitted.find(
+      (n) => n.date === "2026-08-21" && n.id !== "ladder:today-even-a",
+    );
+    expect(bToday?.startOfDayCapital.toString()).toBe("800");
+    expect(bToday?.realizedPnl.toString()).toBe("-17");
+    db.close();
+  });
+
+  // Review 6311103299 #3: deferred -30 retained, then a verified anchor
+  // arrives with a further -1: draining the queue in order into a real
+  // breaker records -3.1% total and trips a 2% limit — the subsequent
+  // loss is never delivered ahead of the deferred one.
+  it("delivers retained deferred losses to the breaker in order once anchored", async () => {
+    setSystemTime(new Date("2026-08-21T12:00:00.000Z"));
+    try {
+      const db = new Database(":memory:");
+      const repository = new PaperTradingRepositorySQLite(db);
+      await Effect.runPromise(repository.ensureTables());
+      const pool =
+        "ladder-wl:ladder:bybit-futures:15m:1000:bybit-futures:BTC/USDT:USDT:15m,bybit-futures:ETH/USDT:USDT:15m";
+      const closedAt = new Date("2026-08-21T00:15:00.000Z");
+      const state = {
+        ...freshLadderState({
+          exchange: "bybit-futures",
+          symbol: "BTC/USDT:USDT",
+          timeframe: "15m",
+          rungs: 2,
+          gridStepPct: 1,
+          gridMaxGrids: 5,
+          gridPauseAfterLossBars: 0,
+          feePct: 0.05,
+          slippageBps: 0,
+          initialCapital: 500,
+          trendFilterPeriod: 0,
+          leverage: 1,
+        }),
+        lastTimestamp: closedAt,
+        updatedAt: closedAt,
+      };
+      const mk = (id: string, pnl: string): LadderPaperTrade => ({
+        id,
+        exchange: "bybit-futures",
+        symbol: "BTC/USDT:USDT",
+        timeframe: "15m",
+        side: "long",
+        rungIndex: 1,
+        entryPrice: money("100"),
+        exitPrice: money("95"),
+        capitalBefore: money("500"),
+        capitalAfter: money(money("500").plus(pnl).toString()),
+        pnl: money(pnl),
+        pnlPct: money("0"),
+        exitReason: "stop",
+        openedAt: new Date("2026-08-21T00:00:00.000Z"),
+        closedAt,
+      });
+      // Sibling read fails: -30 books with NO baseline -> retained.
+      await Effect.runPromise(
+        repository.recordLadderClose(
+          state,
+          [mk("deferred-30", "-30")],
+          money("-30"),
+          "ladder:deferred-30",
+          undefined,
+          undefined,
+          pool,
+        ),
+      );
+      // Verified anchor 1000 arrives with the next close (-1).
+      await Effect.runPromise(
+        repository.recordLadderClose(
+          state,
+          [mk("verified-1", "-1")],
+          money("-1"),
+          "ladder:verified-1",
+          undefined,
+          undefined,
+          pool,
+          new Map([["2026-08-21", money("1000")]]),
+        ),
+      );
+      const cb = makeCircuitBreakerService(db, 2);
+      const queued = await Effect.runPromise(
+        repository.listPendingBreakerNotifications(),
+      );
+      expect(queued.map((n) => n.id)).toEqual([
+        "ladder:deferred-30",
+        "ladder:verified-1",
+      ]);
+      expect(queued.every((n) => n.anchorPending !== true)).toBe(true);
+      for (const n of queued) {
+        await Effect.runPromise(
+          cb.recordTradeResult(
+            n.realizedPnl.toNumber(),
+            n.startOfDayCapital.toNumber(),
+            n.id,
+            n.date,
+            n.pool,
+          ),
+        );
+      }
+      expect(await Effect.runPromise(cb.isOpen(pool))).toBe(true);
+      expect(await Effect.runPromise(cb.currentDailyLossPct(pool))).toBeCloseTo(
+        3.1,
+        10,
+      );
+      db.close();
+    } finally {
+      setSystemTime();
+    }
   });
 });

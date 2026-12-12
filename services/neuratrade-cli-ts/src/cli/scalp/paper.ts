@@ -2248,16 +2248,25 @@ function paperTradeProgram(args: PaperTradeArgs) {
       return options as GridPaperTradingOptions;
     };
 
-    // Combined-baseline resolver (review 6310696230): re-reads every
-    // member's BOOKED state from the repository at close-commit time,
-    // so a sibling recovery replayed during this concurrent sweep is
-    // reflected even before that sibling's post-iteration cache refresh.
-    // A failed member read fails the WHOLE baseline closed (undefined —
-    // never a substituted allocation); a successful no-state member
-    // falls back to its allocation. Verified reads also refresh the
-    // cache; failed reads mark the member unavailable, keeping its last
-    // value for diagnostics only. Values stay Decimal end-to-end (the
-    // repository persists the exact decimal string).
+    // Combined-baseline resolver (review 6310696230, corrected by
+    // 6311103299): re-reads every member's BOOKED state from the
+    // repository at close-commit time, so a sibling recovery replayed
+    // during this concurrent sweep is reflected even before that
+    // sibling's post-iteration cache refresh. A failed member read
+    // fails the WHOLE baseline closed (undefined — never a substituted
+    // allocation); a successful no-state member falls back to its
+    // allocation. Verified reads also refresh the cache; failed reads
+    // mark the member unavailable, keeping its last value for
+    // diagnostics only. Values stay Decimal end-to-end.
+    //
+    // The returned pair is a SNAPSHOT, not an opening balance:
+    // `capital` is current booked cash across members, and the dated
+    // entry is that cash MINUS today's already-booked pool PnL from the
+    // ledger — i.e. today's opening. Passing current cash as today's
+    // opening anchored a day at post-loss cash after an unanchored
+    // close (or at a sibling's today-gain balance) on the repository
+    // side; it now re-derives/corrects from the ledger instead. A
+    // failed ledger read fails the baseline closed like a member read.
     const resolveWatchlistCombinedBaseline = (): Effect.Effect<
       LadderCombinedBaseline | undefined,
       never,
@@ -2302,9 +2311,22 @@ function paperTradeProgram(args: PaperTradeArgs) {
             total = total.plus(memberResult.success.capital);
           }
         }
+        const today = new Date();
+        const todayKey = today.toISOString().slice(0, 10);
+        const bookedToday = yield* paperRepo
+          .getTodayRealizedPnl(
+            today,
+            ladderPortfolioId !== undefined
+              ? `ladder-wl:${ladderPortfolioId}`
+              : undefined,
+          )
+          .pipe(Effect.result);
+        if (bookedToday._tag === "Failure") {
+          return undefined;
+        }
         return {
           capital: total,
-          byDate: new Map([[new Date().toISOString().slice(0, 10), total]]),
+          byDate: new Map([[todayKey, total.minus(bookedToday.success)]]),
         };
       });
 

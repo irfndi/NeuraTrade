@@ -342,33 +342,39 @@ describe("CircuitBreakerService", () => {
   // SCOPED latch (grid/ladder), retaining that pool's accumulated PnL;
   // the legacy unscoped reset keeps working for legacy callers.
   it("resets a scoped pool latch when authorized, retaining its PnL", async () => {
-    const db = freshDb();
-    const cb = makeCircuitBreakerService(db, 2);
-    await Effect.runPromise(
-      cb.recordTradeResult(-12, 500, "grid-loss", undefined, "grid"),
-    );
-    expect(await Effect.runPromise(cb.isOpen("grid"))).toBe(true);
-    // Unauthorized scoped reset still refuses.
-    await expect(
-      Effect.runPromise(cb.reset({ pool: "grid" })),
-    ).rejects.toBeInstanceOf(CircuitBreakerError);
-    expect(await Effect.runPromise(cb.isOpen("grid"))).toBe(true);
-    await Effect.runPromise(
-      cb.reset({ authorized: true, pool: "grid", by: "ops-test" }),
-    );
-    expect(await Effect.runPromise(cb.isOpen("grid"))).toBe(false);
-    expect(await Effect.runPromise(cb.currentDailyLossPct("grid"))).toBeCloseTo(
-      2.4,
-      10,
-    );
-    const audits = db
-      .query(
-        "SELECT pool, cleared_by FROM risk_circuit_breaker_resets WHERE pool = 'grid'",
-      )
-      .all() as Array<{ pool: string; cleared_by: string }>;
-    expect(audits).toHaveLength(1);
-    expect(audits[0]?.cleared_by).toBe("ops-test");
-    db.close();
+    // Pin the UTC clock (review 6311103299): a midnight crossing between
+    // the scoped loss and isOpen would land reads on the next day.
+    setSystemTime(new Date("2026-08-20T12:00:00.000Z"));
+    try {
+      const db = freshDb();
+      const cb = makeCircuitBreakerService(db, 2);
+      await Effect.runPromise(
+        cb.recordTradeResult(-12, 500, "grid-loss", undefined, "grid"),
+      );
+      expect(await Effect.runPromise(cb.isOpen("grid"))).toBe(true);
+      // Unauthorized scoped reset still refuses.
+      await expect(
+        Effect.runPromise(cb.reset({ pool: "grid" })),
+      ).rejects.toBeInstanceOf(CircuitBreakerError);
+      expect(await Effect.runPromise(cb.isOpen("grid"))).toBe(true);
+      await Effect.runPromise(
+        cb.reset({ authorized: true, pool: "grid", by: "ops-test" }),
+      );
+      expect(await Effect.runPromise(cb.isOpen("grid"))).toBe(false);
+      expect(
+        await Effect.runPromise(cb.currentDailyLossPct("grid")),
+      ).toBeCloseTo(2.4, 10);
+      const audits = db
+        .query(
+          "SELECT pool, cleared_by FROM risk_circuit_breaker_resets WHERE pool = 'grid'",
+        )
+        .all() as Array<{ pool: string; cleared_by: string }>;
+      expect(audits).toHaveLength(1);
+      expect(audits[0]?.cleared_by).toBe("ops-test");
+      db.close();
+    } finally {
+      setSystemTime();
+    }
   });
 
   // Review 6310696230 (two-connection migration race): after the first
@@ -379,12 +385,17 @@ describe("CircuitBreakerService", () => {
   // the legacy carry-over: pre-upgrade rows (the shared latch every
   // engine read) land in BOTH '' and "grid".
   it("second-connection migration preserves scoped rows and legacy latch", async () => {
-    const path = join(
-      tmpdir(),
-      `cb-migration-race-${process.pid}-${Date.now()}.db`,
-    );
-    const conn1 = new Database(path);
-    conn1.exec(`
+    // Pin the UTC clock (review 6311103299): the legacy row is written
+    // for "today"; a midnight crossing before isOpen would correctly
+    // report the new day closed and flake the carry-over assertions.
+    setSystemTime(new Date("2026-08-20T12:00:00.000Z"));
+    try {
+      const path = join(
+        tmpdir(),
+        `cb-migration-race-${process.pid}-${Date.now()}.db`,
+      );
+      const conn1 = new Database(path);
+      conn1.exec(`
       CREATE TABLE risk_circuit_breaker (
         date TEXT NOT NULL PRIMARY KEY,
         daily_pnl REAL NOT NULL DEFAULT 0,
@@ -393,30 +404,33 @@ describe("CircuitBreakerService", () => {
         updated_at DATETIME NOT NULL
       );
     `);
-    const today = new Date().toISOString().slice(0, 10);
-    conn1
-      .query(
-        "INSERT INTO risk_circuit_breaker (date, daily_pnl, open, reason, updated_at) VALUES (?, -1, 1, 'legacy trip', datetime('now'))",
-      )
-      .run(today);
-    migrateCircuitBreakerSchema(conn1);
-    const cb1 = makeCircuitBreakerService(conn1, 2);
-    // Legacy open latch carried into both buckets by the swap.
-    expect(await Effect.runPromise(cb1.isOpen())).toBe(true);
-    expect(await Effect.runPromise(cb1.isOpen("grid"))).toBe(true);
-    // Second connection migrates AFTER a fresh scoped grid loss lands.
-    await Effect.runPromise(
-      cb1.recordTradeResult(-12, 500, "grid-scoped-loss", undefined, "grid"),
-    );
-    const conn2 = new Database(path);
-    migrateCircuitBreakerSchema(conn2);
-    const cb2 = makeCircuitBreakerService(conn2, 2);
-    expect(await Effect.runPromise(cb2.isOpen("grid"))).toBe(true);
-    expect(
-      await Effect.runPromise(cb2.currentDailyLossPct("grid")),
-    ).toBeGreaterThanOrEqual(2);
-    conn2.close();
-    conn1.close();
+      const today = new Date().toISOString().slice(0, 10);
+      conn1
+        .query(
+          "INSERT INTO risk_circuit_breaker (date, daily_pnl, open, reason, updated_at) VALUES (?, -1, 1, 'legacy trip', datetime('now'))",
+        )
+        .run(today);
+      migrateCircuitBreakerSchema(conn1);
+      const cb1 = makeCircuitBreakerService(conn1, 2);
+      // Legacy open latch carried into both buckets by the swap.
+      expect(await Effect.runPromise(cb1.isOpen())).toBe(true);
+      expect(await Effect.runPromise(cb1.isOpen("grid"))).toBe(true);
+      // Second connection migrates AFTER a fresh scoped grid loss lands.
+      await Effect.runPromise(
+        cb1.recordTradeResult(-12, 500, "grid-scoped-loss", undefined, "grid"),
+      );
+      const conn2 = new Database(path);
+      migrateCircuitBreakerSchema(conn2);
+      const cb2 = makeCircuitBreakerService(conn2, 2);
+      expect(await Effect.runPromise(cb2.isOpen("grid"))).toBe(true);
+      expect(
+        await Effect.runPromise(cb2.currentDailyLossPct("grid")),
+      ).toBeGreaterThanOrEqual(2);
+      conn2.close();
+      conn1.close();
+    } finally {
+      setSystemTime();
+    }
   });
 
   it("stays open after a loss-then-profit recovery (latch semantics)", async () => {
@@ -426,5 +440,97 @@ describe("CircuitBreakerService", () => {
     await Effect.runPromise(cb.recordTradeResult(2, 100)); // recovers above threshold
     const open = await Effect.runPromise(cb.isOpen());
     expect(open).toBe(true);
+  });
+  // Review 6311103299 #7: a same-day upgrade must keep halting Ladder
+  // pools. The legacy date-only latch is copied to '' (and grid) by the
+  // migration but cannot be copied to ladder pools minted later, so
+  // ladder reads fall back to today's legacy '' row — and never carry
+  // the halt into the next UTC day.
+  it("carries a legacy open latch to ladder pools on the upgrade day only", async () => {
+    setSystemTime(new Date("2026-08-20T12:00:00.000Z"));
+    try {
+      const db = freshDb();
+      db.exec(`
+        CREATE TABLE risk_circuit_breaker (
+          date TEXT NOT NULL PRIMARY KEY,
+          daily_pnl REAL NOT NULL DEFAULT 0,
+          open BOOLEAN NOT NULL DEFAULT 0,
+          reason TEXT NOT NULL DEFAULT '',
+          updated_at DATETIME NOT NULL
+        );
+      `);
+      db.query(
+        "INSERT INTO risk_circuit_breaker (date, daily_pnl, open, reason, updated_at) VALUES ('2026-08-20', -2.4, 1, 'legacy trip', datetime('now'))",
+      ).run();
+      const cb = makeCircuitBreakerService(db, 2);
+      const wl =
+        "ladder-wl:ladder:bybit-futures:15m:1000:bybit-futures:BTC/USDT:USDT:15m";
+      const single = "ladder:bybit-futures:BTC/USDT:USDT:15m";
+      expect(await Effect.runPromise(cb.isOpen(wl))).toBe(true);
+      expect(await Effect.runPromise(cb.isOpen(single))).toBe(true);
+      expect(await Effect.runPromise(cb.getReason(wl))).toBe("legacy trip");
+      // A disjoint non-ladder pool does NOT inherit via the fallback.
+      expect(await Effect.runPromise(cb.isOpen("grid"))).toBe(true);
+      // Next UTC day: the legacy halt must not carry over.
+      setSystemTime(new Date("2026-08-21T00:00:01.000Z"));
+      expect(await Effect.runPromise(cb.isOpen(wl))).toBe(false);
+      expect(await Effect.runPromise(cb.isOpen(single))).toBe(false);
+      db.close();
+    } finally {
+      setSystemTime();
+    }
+  });
+
+  // Review 6311103299 #10: an authorized scoped reset clears exactly the
+  // latch it authorized (single conditional UPDATE under one write
+  // transaction, audited from the RETURNING row) and retains the pool's
+  // accumulated PnL. A second connection's tripping loss booked before
+  // the reset is the row audited — not a stale earlier read.
+  it("resets atomically against the authorized row, retaining PnL", async () => {
+    setSystemTime(new Date("2026-08-20T12:00:00.000Z"));
+    try {
+      const path = join(
+        tmpdir(),
+        `cb-atomic-reset-${process.pid}-${Date.now()}.db`,
+      );
+      const conn1 = new Database(path);
+      const cb1 = makeCircuitBreakerService(conn1, 2);
+      await Effect.runPromise(
+        cb1.recordTradeResult(-1, 100, "first-loss", undefined, "grid"),
+      );
+      expect(await Effect.runPromise(cb1.isOpen("grid"))).toBe(false);
+      // A second connection trips the SAME pool before the reset.
+      const conn2 = new Database(path);
+      const cb2 = makeCircuitBreakerService(conn2, 2);
+      await Effect.runPromise(
+        cb2.recordTradeResult(-1.5, 100, "second-loss", undefined, "grid"),
+      );
+      expect(await Effect.runPromise(cb1.isOpen("grid"))).toBe(true);
+      await Effect.runPromise(
+        cb1.reset({ authorized: true, pool: "grid", by: "atomic-test" }),
+      );
+      expect(await Effect.runPromise(cb1.isOpen("grid"))).toBe(false);
+      // PnL retained: -1% + -1.5% = -2.5% still on the books.
+      expect(
+        await Effect.runPromise(cb1.currentDailyLossPct("grid")),
+      ).toBeCloseTo(2.5, 10);
+      const audits = conn1
+        .query(
+          "SELECT daily_pnl, was_open, cleared_by FROM risk_circuit_breaker_resets WHERE pool = 'grid'",
+        )
+        .all() as Array<{
+        daily_pnl: number;
+        was_open: number;
+        cleared_by: string;
+      }>;
+      expect(audits).toHaveLength(1);
+      expect(audits[0]?.daily_pnl).toBeCloseTo(-2.5, 10);
+      expect(audits[0]?.was_open).toBe(1);
+      expect(audits[0]?.cleared_by).toBe("atomic-test");
+      conn2.close();
+      conn1.close();
+    } finally {
+      setSystemTime();
+    }
   });
 });
