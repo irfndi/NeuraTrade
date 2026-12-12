@@ -358,6 +358,15 @@ export interface LadderPaperState {
   readonly stateGeneration?: number;
   /** ISO timestamp when the current generation was seeded. */
   readonly generationStartedAt?: string;
+  /**
+   * Monotonic checkpoint revision (review 6314892115 #5/#6): assigned by
+   * the repository on every upsert (stored revision + 1), never from the
+   * wall clock. Recovery merges compare revisions — not `updatedAt` — so
+   * same-millisecond writes cannot drop a later confirmed entry, and a
+   * replay write preserves the checkpoint revision it merged onto.
+   * Absent on legacy rows (= 0).
+   */
+  readonly checkpointRevision?: number;
   /** Exit-only restrictions for recovered candles (reviews 6312368739
    *  #7, 6312860851 #6): epoch-ms timestamps of EVERY candle partially
    *  consumed by a confirmed-close replay whose cursor stayed

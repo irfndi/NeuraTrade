@@ -245,6 +245,9 @@ interface LadderStateJson {
   /** Reseed generation (review 6312080197 #8); absent on legacy rows. */
   readonly stateGeneration?: number;
   readonly generationStartedAt?: string;
+  /** Monotonic checkpoint revision assigned per upsert (review
+   *  6314892115 #5/#6); absent on legacy rows. */
+  readonly checkpointRevision?: number;
   /** Exit-only restrictions for recovered candles (reviews 6312368739
    *  #7, 6312860851 #6): epoch-ms of EVERY candle whose confirmed closes
    *  were replayed while its cursor stayed pre-candle. Persisted so the
@@ -264,6 +267,39 @@ function mergeExitOnlyCandles(
     if (Number.isFinite(ts)) set.add(ts);
   }
   return set.size === 0 ? undefined : [...set].sort((a, b) => a - b);
+}
+
+/**
+ * Whether the stored row is a newer checkpoint than the incoming
+ * recovery state (review 6314892115 #5): revision first (legacy rows
+ * fall back to wall clock), and only when the incoming cursor has
+ * not advanced past the stored one — a normal batch commit's
+ * advanced cursor legitimately follows its own entry checkpoint.
+ */
+function ladderStoredRowIsNewerCheckpoint(
+  stored: LadderStateJson,
+  storedRevision: number,
+  state: LadderPaperState,
+): boolean {
+  const incomingRevision = state.checkpointRevision ?? 0;
+  const revisionNewer = storedRevision > incomingRevision;
+  const legacyNewer =
+    storedRevision === 0 &&
+    incomingRevision === 0 &&
+    new Date(stored.updatedAt).getTime() > state.updatedAt.getTime();
+  if (!(revisionNewer || legacyNewer)) return false;
+  const incomingCursor = state.lastTimestamp?.getTime() ?? -1;
+  const storedCursorTs = stored.lastTimestamp
+    ? new Date(stored.lastTimestamp).getTime()
+    : -1;
+  return incomingCursor <= storedCursorTs;
+}
+
+/** The later of two ladder cursors (null loses to any timestamp). */
+function ladderLaterCursor(a: Date | null, b: Date | null): Date | null {
+  if (b === null) return a;
+  if (a === null || b.getTime() > a.getTime()) return b;
+  return a;
 }
 
 /** Decoded generation fields of a persisted ladder state row. */
@@ -2862,6 +2898,7 @@ export class PaperTradingRepositorySQLite implements PaperTradingRepositoryServi
           updatedAt: new Date(parsed.updatedAt),
           stateGeneration: parsed.stateGeneration,
           generationStartedAt: parsed.generationStartedAt,
+          checkpointRevision: parsed.checkpointRevision,
           exitOnlyCandles: mergeExitOnlyCandles(parsed.exitOnlyCandles),
         };
       },
@@ -2874,17 +2911,27 @@ export class PaperTradingRepositorySQLite implements PaperTradingRepositoryServi
   }
 
   /**
-   * Recovery-write guard (review 6314609318 #6): a replayed close
-   * snapshot must never replace a NEWER canonical state row (by
-   * updatedAt — e.g. a confirmed-entry checkpoint committed after
-   * the recovery payload was persisted). When the stored row is
-   * newer, overlay every stored rung not closed by this booking's
-   * trades onto the passed state by rung lifetime (same slot newer
-   * version wins; a different lifetime in the slot replaces), take
-   * that side's base, the later cursor, the union of exit-only
-   * markers, and the longer pause. Caller supplies the transaction
-   * boundary; the passed state wins everywhere else (its booked
-   * trades' capital/counters are authoritative).
+   * Recovery-write guard (reviews 6314609318 #6, 6314892115 #5/#6): a
+   * replayed close snapshot must never replace a NEWER canonical state
+   * row (e.g. a confirmed-entry checkpoint committed after the recovery
+   * payload was persisted). Newness is the monotonic checkpoint
+   * REVISION assigned per upsert — never wall-clock `updatedAt`, whose
+   * millisecond ties silently dropped same-ms confirmed entries, and
+   * never a replay write's stale snapshot timestamp (the upsert keeps
+   * max(stored, incoming) + 1, so the revision a replay merged onto
+   * survives every subsequent replay). Legacy rows without revisions
+   * fall back to `updatedAt`. The cursor guard keeps a normal batch
+   * commit (whose advanced cursor legitimately follows its entry
+   * checkpoint at the same timestamp/revision base) from being
+   * overlaid by that checkpoint: only a stored row at-or-ahead of the
+   * incoming cursor can be the unmerged checkpoint. When the stored
+   * row is newer, overlay every stored rung not closed by this
+   * booking's trades onto the passed state by rung lifetime (same
+   * slot newer version wins; a different lifetime in the slot
+   * replaces), take that side's base, the later cursor, the union of
+   * exit-only markers, and the longer pause. Caller supplies the
+   * transaction boundary; the passed state wins everywhere else (its
+   * booked trades' capital/counters are authoritative).
    */
   private ladderStateForRecoveryWrite(
     state: LadderPaperState,
@@ -2903,7 +2950,8 @@ export class PaperTradingRepositorySQLite implements PaperTradingRepositoryServi
       row.state_json,
       "ladder_paper_state.state_json",
     );
-    if (!(new Date(stored.updatedAt).getTime() > state.updatedAt.getTime())) {
+    const storedRevision = stored.checkpointRevision ?? 0;
+    if (!ladderStoredRowIsNewerCheckpoint(stored, storedRevision, state)) {
       return state;
     }
     const toRung = (r: LadderRungJson): LadderPaperRungState => ({
@@ -2985,15 +3033,10 @@ export class PaperTradingRepositorySQLite implements PaperTradingRepositoryServi
         else shortBase = stored.shortBase;
       }
     }
-    const storedCursor = stored.lastTimestamp
-      ? new Date(stored.lastTimestamp)
-      : null;
-    const lastTimestamp =
-      storedCursor !== null &&
-      (state.lastTimestamp === null ||
-        storedCursor.getTime() > state.lastTimestamp.getTime())
-        ? storedCursor
-        : state.lastTimestamp;
+    const lastTimestamp = ladderLaterCursor(
+      state.lastTimestamp,
+      stored.lastTimestamp ? new Date(stored.lastTimestamp) : null,
+    );
     return {
       ...state,
       longRungs,
@@ -3001,6 +3044,7 @@ export class PaperTradingRepositorySQLite implements PaperTradingRepositoryServi
       longBase,
       shortBase,
       lastTimestamp,
+      checkpointRevision: storedRevision,
       paused: Math.max(state.paused, stored.paused),
       exitOnlyCandles: mergeExitOnlyCandles([
         ...(state.exitOnlyCandles ?? []),
@@ -3009,8 +3053,40 @@ export class PaperTradingRepositorySQLite implements PaperTradingRepositoryServi
     };
   }
 
-  /** Upsert the ladder state row. Caller supplies the transaction boundary. */
+  /** Upsert the ladder state row. Caller supplies the transaction boundary.
+   *  The checkpoint revision is monotonic per row (review 6314892115
+   *  #5/#6): every upsert stores max(stored, incoming) + 1 inside the
+   *  JSON, so wall-clock ties can never make a later write look older
+   *  and a replay-merging write preserves the checkpoint revision it
+   *  carried. `updated_at` still mirrors the state's own timestamp. */
   private upsertLadderStateRow(state: LadderPaperState): void {
+    const existing = this.db
+      .query(
+        `SELECT state_json FROM ladder_paper_state
+         WHERE exchange = ? AND symbol = ? AND timeframe = ?`,
+      )
+      .get(state.exchange, state.symbol, state.timeframe) as {
+      state_json: string;
+    } | null;
+    let storedRevision = 0;
+    if (existing !== null) {
+      try {
+        const parsed = parseJsonColumn<LadderStateJson>(
+          existing.state_json,
+          "ladder_paper_state.state_json",
+        );
+        if (
+          parsed.checkpointRevision !== undefined &&
+          Number.isFinite(parsed.checkpointRevision)
+        ) {
+          storedRevision = parsed.checkpointRevision;
+        }
+      } catch {
+        storedRevision = 0;
+      }
+    }
+    const nextRevision =
+      Math.max(storedRevision, state.checkpointRevision ?? 0) + 1;
     this.db
       .query(
         `INSERT INTO ladder_paper_state (exchange, symbol, timeframe, state_json, updated_at)
@@ -3023,7 +3099,7 @@ export class PaperTradingRepositorySQLite implements PaperTradingRepositoryServi
         state.exchange,
         state.symbol,
         state.timeframe,
-        JSON.stringify(state),
+        JSON.stringify({ ...state, checkpointRevision: nextRevision }),
         state.updatedAt.toISOString(),
       );
   }
