@@ -28,20 +28,30 @@ export interface CircuitBreakerService {
    * drained after must not move the new day's PnL: yesterday's loss halting
    * today (or yesterday's profit offsetting today's losses) was the
    * replay-day bug (PR #490 re-review finding 5). Omitted = today.
+   *
+   * `pool` scopes accumulation and the latch to the capital pool that
+   * booked the close (review 6310298142 #7): disjoint watchlists sharing
+   * one SQLite file must not halt each other. The grid engine passes
+   * "grid"; ladder passes its per-watchlist pool; paper/futures/flow
+   * omit it (legacy unscoped bucket). The operator kill switch stays
+   * global and separate.
    */
   readonly recordTradeResult: (
     realizedPnl: number,
     startOfDayCapital: number,
     notificationId?: string,
     dateKey?: string,
+    pool?: string,
   ) => Effect.Effect<void, CircuitBreakerError, never>;
-  readonly isOpen: () => Effect.Effect<boolean, CircuitBreakerError, never>;
-  readonly getReason: () => Effect.Effect<string, CircuitBreakerError, never>;
-  readonly currentDailyLossPct: () => Effect.Effect<
-    number,
-    CircuitBreakerError,
-    never
-  >;
+  readonly isOpen: (
+    pool?: string,
+  ) => Effect.Effect<boolean, CircuitBreakerError, never>;
+  readonly getReason: (
+    pool?: string,
+  ) => Effect.Effect<string, CircuitBreakerError, never>;
+  readonly currentDailyLossPct: (
+    pool?: string,
+  ) => Effect.Effect<number, CircuitBreakerError, never>;
   /** Clear the open latch for the current UTC day.
    *
    *  Refuses (fails) while the breaker is open unless `authorized` is set.
@@ -65,12 +75,14 @@ export const CircuitBreaker =
 
 const ensureTableSQL = `
 CREATE TABLE IF NOT EXISTS risk_circuit_breaker (
-  date TEXT PRIMARY KEY,
+  date TEXT NOT NULL,
+  pool TEXT NOT NULL DEFAULT '',
   daily_pnl REAL NOT NULL DEFAULT 0,
   daily_pnl_decimal TEXT,
   open BOOLEAN NOT NULL DEFAULT 0,
   reason TEXT NOT NULL DEFAULT '',
-  updated_at DATETIME NOT NULL
+  updated_at DATETIME NOT NULL,
+  PRIMARY KEY (date, pool)
 );
 `;
 
@@ -107,7 +119,8 @@ CREATE TABLE IF NOT EXISTS risk_circuit_breaker_applied (
 const ensureResetTableSQL = `
 CREATE TABLE IF NOT EXISTS risk_circuit_breaker_resets (
   date TEXT NOT NULL,
-  daily_pnl REAL NOT NULL,
+  pool TEXT NOT NULL DEFAULT '',
+  daily_pnl REAL NOT NULL DEFAULT 0,
   was_open BOOLEAN NOT NULL,
   reason TEXT NOT NULL DEFAULT '',
   cleared_at DATETIME NOT NULL,
@@ -116,9 +129,9 @@ CREATE TABLE IF NOT EXISTS risk_circuit_breaker_resets (
 `;
 
 const ensureTodayRowSQL = `
-INSERT INTO risk_circuit_breaker (date, daily_pnl, daily_pnl_decimal, open, reason, updated_at)
-VALUES (?, 0, '0', 0, '', datetime('now'))
-ON CONFLICT(date) DO NOTHING;
+INSERT INTO risk_circuit_breaker (date, pool, daily_pnl, daily_pnl_decimal, open, reason, updated_at)
+VALUES (?, '', 0, '0', 0, '', datetime('now'))
+ON CONFLICT(date, pool) DO NOTHING;
 `;
 interface DailyBreakerRow {
   dailyPnl: number;
@@ -149,18 +162,66 @@ class CircuitBreakerSQLite implements CircuitBreakerService {
         "ALTER TABLE risk_circuit_breaker ADD COLUMN daily_pnl_decimal TEXT",
       );
     }
+    // Additive pool migration (review 6310298142 #7): older files keyed
+    // the latch by date alone. SQLite cannot alter a PK in place, so
+    // swap to PK(date, pool) atomically, carrying legacy rows under the
+    // unscoped '' pool (the bucket every pre-pool caller read).
+    if (!breakerCols.has("pool")) {
+      try {
+        this.db.exec(`
+          BEGIN IMMEDIATE;
+          CREATE TABLE risk_circuit_breaker_new (
+            date TEXT NOT NULL,
+            pool TEXT NOT NULL DEFAULT '',
+            daily_pnl REAL NOT NULL DEFAULT 0,
+            daily_pnl_decimal TEXT,
+            open BOOLEAN NOT NULL DEFAULT 0,
+            reason TEXT NOT NULL DEFAULT '',
+            updated_at DATETIME NOT NULL,
+            PRIMARY KEY (date, pool)
+          );
+          INSERT OR IGNORE INTO risk_circuit_breaker_new
+            (date, pool, daily_pnl, daily_pnl_decimal, open, reason, updated_at)
+          SELECT date, '', daily_pnl, daily_pnl_decimal, open, reason, updated_at
+          FROM risk_circuit_breaker;
+          DROP TABLE risk_circuit_breaker;
+          ALTER TABLE risk_circuit_breaker_new RENAME TO risk_circuit_breaker;
+          COMMIT;
+        `);
+      } catch (err) {
+        try {
+          this.db.exec("ROLLBACK");
+        } catch {
+          // No transaction was active; surface the original failure.
+        }
+        throw err;
+      }
+    }
     this.db.exec(ensureResetTableSQL);
+    const resetCols = new Set(
+      (
+        this.db
+          .query("PRAGMA table_info(risk_circuit_breaker_resets)")
+          .all() as Array<{ name: string }>
+      ).map((c) => c.name),
+    );
+    if (!resetCols.has("pool")) {
+      this.db.exec(
+        "ALTER TABLE risk_circuit_breaker_resets ADD COLUMN pool TEXT NOT NULL DEFAULT ''",
+      );
+    }
     this.db.exec(ensureAppliedTableSQL);
     // Anchor today's row so a missing row is genuine unknown state (see the
     // fail-closed contract above), not an ambiguity about the day boundary.
     this.db.query(ensureTodayRowSQL).run(todayKey());
-    this.observedRowDate = todayKey();
+    this.observedRowKeys.add(`${todayKey()}|`);
   }
 
-  /** Date key whose row was last present in this process. A missing row on a
-   *  different (or never-observed) date is a legitimate fresh day; a missing
-   *  row on the observed date is vanished state and reads fail closed. */
-  private observedRowDate: string | null = null;
+  /** `${date}|${pool}` keys whose row was present in this process. A
+   *  missing row on a different (or never-observed) key is a legitimate
+   *  fresh day; a missing row on an observed key is vanished state and
+   *  reads fail closed. */
+  private readonly observedRowKeys = new Set<string>();
 
   /** Exact Decimal accumulation, inside the claim transaction: reads the
    *  stored decimal total, adds this trade's exact pnl %, trips iff the
@@ -172,13 +233,14 @@ class CircuitBreakerSQLite implements CircuitBreakerService {
     pnlPct: Decimal,
     wasOpen: boolean,
     priorReason: string,
+    pool: string = "",
   ): void {
     const row = this.db
       .query(
         `SELECT COALESCE(daily_pnl_decimal, CAST(daily_pnl AS TEXT)) AS total_value, open, reason
-         FROM risk_circuit_breaker WHERE date = ?`,
+         FROM risk_circuit_breaker WHERE date = ? AND pool = ?`,
       )
-      .get(targetDate) as {
+      .get(targetDate, pool) as {
       total_value: string;
       open: number;
       reason: string;
@@ -197,9 +259,9 @@ class CircuitBreakerSQLite implements CircuitBreakerService {
           : "";
     this.db
       .query(
-        `INSERT INTO risk_circuit_breaker (date, daily_pnl, daily_pnl_decimal, open, reason, updated_at)
-         VALUES (?, ?, ?, ?, ?, datetime('now'))
-         ON CONFLICT(date) DO UPDATE SET
+        `INSERT INTO risk_circuit_breaker (date, pool, daily_pnl, daily_pnl_decimal, open, reason, updated_at)
+         VALUES (?, ?, ?, ?, ?, ?, datetime('now'))
+         ON CONFLICT(date, pool) DO UPDATE SET
            daily_pnl = excluded.daily_pnl,
            daily_pnl_decimal = excluded.daily_pnl_decimal,
            open = excluded.open,
@@ -208,6 +270,7 @@ class CircuitBreakerSQLite implements CircuitBreakerService {
       )
       .run(
         targetDate,
+        pool,
         total.toNumber(),
         total.toString(),
         open ? 1 : 0,
@@ -215,36 +278,42 @@ class CircuitBreakerSQLite implements CircuitBreakerService {
       );
   }
 
-  private openBreaker(reason: string, dateKey: string = todayKey()): void {
+  private openBreaker(
+    reason: string,
+    dateKey: string = todayKey(),
+    pool: string = "",
+  ): void {
     // Preserves the accumulated daily_pnl while forcing the breaker open.
     this.db
       .query(
-        `INSERT INTO risk_circuit_breaker (date, daily_pnl, daily_pnl_decimal, open, reason, updated_at)
-         VALUES (?, 0, '0', 1, ?, datetime('now'))
-         ON CONFLICT(date) DO UPDATE SET
+        `INSERT INTO risk_circuit_breaker (date, pool, daily_pnl, daily_pnl_decimal, open, reason, updated_at)
+         VALUES (?, ?, 0, '0', 1, ?, datetime('now'))
+         ON CONFLICT(date, pool) DO UPDATE SET
            open = 1,
            reason = CASE
              WHEN risk_circuit_breaker.open = 1 THEN risk_circuit_breaker.reason
              ELSE excluded.reason END,
            updated_at = excluded.updated_at`,
       )
-      .run(dateKey, reason);
-    if (dateKey === todayKey()) this.observedRowDate = dateKey;
+      .run(dateKey, pool, reason);
+    if (dateKey === todayKey()) {
+      this.observedRowKeys.add(`${dateKey}|${pool}`);
+    }
   }
 
-  private readRow(): DailyBreakerRow | null {
+  private readRow(pool: string = ""): DailyBreakerRow | null {
     const row = this.db
       .query(
         `SELECT COALESCE(daily_pnl_decimal, CAST(daily_pnl AS TEXT)) AS total_value, open, reason
-         FROM risk_circuit_breaker WHERE date = ?`,
+         FROM risk_circuit_breaker WHERE date = ? AND pool = ?`,
       )
-      .get(todayKey()) as {
+      .get(todayKey(), pool) as {
       total_value: string;
       open: number;
       reason: string;
     } | null;
     if (!row) return null;
-    this.observedRowDate = todayKey();
+    this.observedRowKeys.add(`${todayKey()}|${pool}`);
     const dailyPnlDecimal = new Decimal(row.total_value);
     return {
       dailyPnl: dailyPnlDecimal.toNumber(),
@@ -255,8 +324,8 @@ class CircuitBreakerSQLite implements CircuitBreakerService {
   }
 
   /** True when today's row existed in this process and has since vanished. */
-  private rowVanished(): boolean {
-    return this.observedRowDate === todayKey();
+  private rowVanished(pool: string = ""): boolean {
+    return this.observedRowKeys.has(`${todayKey()}|${pool}`);
   }
 
   recordTradeResult(
@@ -264,6 +333,7 @@ class CircuitBreakerSQLite implements CircuitBreakerService {
     startOfDayCapital: number,
     notificationId?: string,
     dateKey?: string,
+    pool?: string,
   ): Effect.Effect<void, CircuitBreakerError, never> {
     return Effect.try({
       try: () => {
@@ -273,6 +343,7 @@ class CircuitBreakerSQLite implements CircuitBreakerService {
             `invalid breaker date key ${JSON.stringify(targetDate)}; expected YYYY-MM-DD`,
           );
         }
+        const poolKey = pool ?? "";
         const apply = () => {
           // Idempotent replay guard: claim the notification id first, inside
           // the same transaction as the accumulation, so a replay after a
@@ -298,6 +369,7 @@ class CircuitBreakerSQLite implements CircuitBreakerService {
             this.openBreaker(
               `Start-of-day capital ${startOfDayCapital} is not positive; trading halted`,
               targetDate,
+              poolKey,
             );
             return;
           }
@@ -310,11 +382,13 @@ class CircuitBreakerSQLite implements CircuitBreakerService {
             .div(new Decimal(String(startOfDayCapital)))
             .times(100);
           if (!claim(pnlPctDec.toNumber())) return;
-          this.accumulateDecimal(targetDate, pnlPctDec, false, "");
+          this.accumulateDecimal(targetDate, pnlPctDec, false, "", poolKey);
           // The UPSERT guarantees the target day's row exists; remember
           // TODAY's row only, so a later disappearance is detected as
           // vanished state by the read paths (which only read today).
-          if (targetDate === todayKey()) this.observedRowDate = targetDate;
+          if (targetDate === todayKey()) {
+            this.observedRowKeys.add(`${targetDate}|${poolKey}`);
+          }
         };
         this.db.transaction(apply)();
       },
@@ -326,11 +400,11 @@ class CircuitBreakerSQLite implements CircuitBreakerService {
     });
   }
 
-  isOpen(): Effect.Effect<boolean, CircuitBreakerError, never> {
+  isOpen(pool?: string): Effect.Effect<boolean, CircuitBreakerError, never> {
     return Effect.try({
       try: () => {
-        const existing = this.readRow();
-        if (existing === null && this.rowVanished()) {
+        const existing = this.readRow(pool ?? "");
+        if (existing === null && this.rowVanished(pool ?? "")) {
           throw new Error(
             "today's circuit-breaker row was observed earlier and has vanished; failing closed",
           );
@@ -345,11 +419,11 @@ class CircuitBreakerSQLite implements CircuitBreakerService {
     });
   }
 
-  getReason(): Effect.Effect<string, CircuitBreakerError, never> {
+  getReason(pool?: string): Effect.Effect<string, CircuitBreakerError, never> {
     return Effect.try({
       try: () => {
-        const existing = this.readRow();
-        if (existing === null && this.rowVanished()) {
+        const existing = this.readRow(pool ?? "");
+        if (existing === null && this.rowVanished(pool ?? "")) {
           throw new Error(
             "today's circuit-breaker row was observed earlier and has vanished; failing closed",
           );
@@ -364,11 +438,13 @@ class CircuitBreakerSQLite implements CircuitBreakerService {
     });
   }
 
-  currentDailyLossPct(): Effect.Effect<number, CircuitBreakerError, never> {
+  currentDailyLossPct(
+    pool?: string,
+  ): Effect.Effect<number, CircuitBreakerError, never> {
     return Effect.try({
       try: () => {
-        const existing = this.readRow();
-        if (existing === null && this.rowVanished()) {
+        const existing = this.readRow(pool ?? "");
+        if (existing === null && this.rowVanished(pool ?? "")) {
           throw new Error(
             "today's circuit-breaker row was observed earlier and has vanished; failing closed",
           );
@@ -425,10 +501,10 @@ class CircuitBreakerSQLite implements CircuitBreakerService {
           .query(
             `UPDATE risk_circuit_breaker
              SET open = 0, reason = '', updated_at = datetime('now')
-             WHERE date = ?`,
+             WHERE date = ? AND pool = ''`,
           )
           .run(todayKey());
-        this.observedRowDate = todayKey();
+        this.observedRowKeys.add(`${todayKey()}|`);
         // Audit trail: a reset re-enables trading, so it must be visible in
         // logs even though the breaker itself has no logger dependency.
         console.warn(

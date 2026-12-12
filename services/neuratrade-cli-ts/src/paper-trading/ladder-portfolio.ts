@@ -17,10 +17,32 @@ export interface LadderPortfolioEntry {
  * symbols gets two $25 partitions, never two independent $50 ledgers. The
  * allocation is conservative when a legacy watchlist has no weights.
  */
+/**
+ * Reject duplicate partition keys loudly (review 6310298142 #4): an
+ * explicit watchlist repeating one ladder row would otherwise count the
+ * same booked balance twice in the combined baseline while the ledger
+ * OR-filter counts its losses once, and both rows would dispatch the
+ * same partition.
+ */
+function assertNoDuplicateLadderKeys(keys: readonly string[]): void {
+  const seen = new Set<string>();
+  const duplicates = new Set<string>();
+  for (const key of keys) {
+    if (seen.has(key)) duplicates.add(key);
+    seen.add(key);
+  }
+  if (duplicates.size > 0) {
+    throw new Error(
+      `duplicate ladder partition key(s): ${[...duplicates].join(", ")} — each partition may appear only once in a watchlist`,
+    );
+  }
+}
+
 export function allocateLadderPortfolioCapital(
   entries: readonly LadderPortfolioEntry[],
   totalCapital: number | string | Decimal,
 ): ReadonlyMap<string, Decimal> {
+  assertNoDuplicateLadderKeys(entries.map((entry) => entry.key));
   const capital = money(totalCapital);
   if (entries.length === 0 || capital.lessThanOrEqualTo(0)) return new Map();
 
@@ -66,6 +88,7 @@ export function planLadderPortfolioRebalance(
   entries: readonly LadderPortfolioEntry[],
   liveCapital: ReadonlyMap<string, Decimal | number>,
 ): ReadonlyMap<string, LadderRebalancePlan> {
+  assertNoDuplicateLadderKeys(entries.map((entry) => entry.key));
   if (entries.length === 0) return new Map();
   const covered = entries.every((entry) => liveCapital.has(entry.key));
   if (!covered) return new Map();
@@ -113,7 +136,26 @@ export function missingLadderBookedMembers(
   expectedKeys: readonly string[],
   bookedKeys: ReadonlySet<string>,
 ): string[] {
-  return expectedKeys.filter((key) => !bookedKeys.has(key));
+  return [...new Set(expectedKeys)].filter((key) => !bookedKeys.has(key));
+}
+
+/**
+ * Refresh one member's cached booked balance from a VERIFIED repository
+ * reload (review 6310298142 #2): returns true only when `reloaded` is a
+ * real balance, in which case the cache updates and any unavailable
+ * marker for the key clears. A null/undefined reload (read failed or no
+ * state) keeps the previous verified value untouched.
+ */
+export function refreshLadderBookedCapital(
+  bookedCapital: Map<string, Decimal>,
+  unavailableKeys: Set<string>,
+  key: string,
+  reloaded: Decimal | null | undefined,
+): boolean {
+  if (reloaded === null || reloaded === undefined) return false;
+  bookedCapital.set(key, money(reloaded));
+  unavailableKeys.delete(key);
+  return true;
 }
 
 /**
@@ -129,10 +171,26 @@ export function ladderCombinedOpeningCash(
   expectedKeys: readonly string[],
   bookedCapital: ReadonlyMap<string, Decimal | number>,
   allocations: ReadonlyMap<string, Decimal>,
+  /**
+   * Members whose booked-balance READ failed (review 6310298142 #1):
+   * their real balance is unknown, so substituting the allocation would
+   * silently anchor the day at the wrong combined cash. Any unavailable
+   * expected key fails the whole computation closed (undefined) until a
+   * verified balance replaces it. The allocation fallback remains only
+   * for members that simply have no booked state yet.
+   */
+  unavailableKeys?: ReadonlySet<string>,
 ): Decimal | undefined {
-  if (expectedKeys.length === 0) return undefined;
+  const keys = [...new Set(expectedKeys)];
+  if (keys.length === 0) return undefined;
+  if (
+    unavailableKeys !== undefined &&
+    keys.some((key) => unavailableKeys.has(key))
+  ) {
+    return undefined;
+  }
   let total = money(0);
-  for (const key of expectedKeys) {
+  for (const key of keys) {
     const booked = bookedCapital.get(key);
     total = total.plus(
       booked !== undefined ? money(booked) : (allocations.get(key) ?? money(0)),

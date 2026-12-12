@@ -893,12 +893,12 @@ function reconcileGridLiveState(
     // day's loss limit had just flagged was held open with no exit path
     // (state-machines.md RISK-02). Flat is the only state that opens a
     // position, so this still blocks every new entry.
-    if (state.side === null && (yield* circuitBreaker.isOpen())) {
+    if (state.side === null && (yield* circuitBreaker.isOpen("grid"))) {
       return {
         state,
         earlyResult: gridHoldResult(
           state,
-          `CIRCUIT BREAKER OPEN: ${yield* circuitBreaker.getReason()}`,
+          `CIRCUIT BREAKER OPEN: ${yield* circuitBreaker.getReason("grid")}`,
         ),
       };
     }
@@ -1933,6 +1933,7 @@ function drainPendingBreakerNotifications(
           toNumber(notification.startOfDayCapital),
           notification.id,
           notification.date,
+          notification.pool,
         )
         .pipe(Effect.result);
       if (applied._tag === "Failure") {
@@ -1995,6 +1996,7 @@ function deliverGridNotificationIfQueueEmpty(
         toNumber(notification.startOfDayCapital),
         notification.id,
         notification.date,
+        notification.pool,
       )
       .pipe(Effect.result);
     if (delivered._tag === "Failure") {
@@ -2439,7 +2441,7 @@ export function runGridPaperTradingIteration(
       );
     }
     const breakerOpenResult = yield* circuitBreaker
-      .isOpen()
+      .isOpen("grid")
       .pipe(Effect.result);
     const breakerOpen =
       breakerOpenResult._tag === "Success" && breakerOpenResult.success;

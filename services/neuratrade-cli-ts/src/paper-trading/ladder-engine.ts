@@ -187,6 +187,14 @@ export interface LadderPaperTradingOptions {
    */
   readonly combinedDailyBaselineCapital?: number;
   /**
+   * Per-UTC-day combined opening cash, keyed by YYYY-MM-DD (review
+   * 6310298142 #6): a catch-up batch spanning midnight must anchor each
+   * day with ITS opening balance, not one scalar for every day. Days
+   * absent here fall back to the scalar (first day) or a
+   * repository-derived opening (previous anchor + booked PnL).
+   */
+  readonly combinedDailyBaselineByDate?: ReadonlyMap<string, number>;
+  /**
    * Daily-loss pool identity (review 6309770193 #1): the baseline anchor,
    * daily PnL and trade count are scoped HERE, not the shared "ladder"
    * pool, so two watchlists in one DB on the same UTC day never share an
@@ -299,6 +307,18 @@ function ladderCombinedBaseline(
   return options.combinedDailyBaselineCapital !== undefined
     ? money(options.combinedDailyBaselineCapital)
     : undefined;
+}
+
+/** Per-day combined opening balances (Decimal) from the options map. */
+function ladderBaselineByDate(
+  options: LadderPaperTradingOptions,
+): ReadonlyMap<string, Decimal> | undefined {
+  if (options.combinedDailyBaselineByDate === undefined) return undefined;
+  const byDate = new Map<string, Decimal>();
+  for (const [dateKey, value] of options.combinedDailyBaselineByDate) {
+    byDate.set(dateKey, money(value));
+  }
+  return byDate.size > 0 ? byDate : undefined;
 }
 
 /** Daily-loss pool for this partition (review 6309770193 #1). */
@@ -1743,9 +1763,17 @@ function executeLadderBarLive(
     ExchangeError | RiskError | PaperTradingRepositoryError,
     never
   >,
+  onConfirmedEntry?: (
+    fill: LadderFillEvent,
+    confirmed: FuturesOrderFill,
+  ) => Effect.Effect<
+    void,
+    ExchangeError | RiskError | PaperTradingRepositoryError | KillSwitchError,
+    never
+  >,
 ): Effect.Effect<
   LadderLiveBarFills,
-  ExchangeError | RiskError | PaperTradingRepositoryError,
+  ExchangeError | RiskError | PaperTradingRepositoryError | KillSwitchError,
   never
 > {
   return Effect.gen(function* () {
@@ -1773,6 +1801,14 @@ function executeLadderBarLive(
         rungIndex: fill.rungIndex,
         fill: confirmed,
       });
+      // Persist EACH confirmed entry before the next rung is attempted
+      // (review 6310298142 #3): a later rung's read failure must never
+      // discard an earlier venue fill — the callback retains it in
+      // persisted state so the retry replays it locally instead of
+      // re-sending the order.
+      if (onConfirmedEntry !== undefined) {
+        yield* onConfirmedEntry(fill, confirmed);
+      }
     }
     const exits: (FuturesOrderFill | null)[] = [];
     // A close is only a real reduce-only order when the rung it reduces was
@@ -2171,9 +2207,14 @@ function guardLadderIteration(
         }
       }
     }
+    // Pool-scoped latch (review 6310298142 #7): only a trip booked
+    // under THIS watchlist's pool blocks its entries; the kill switch
+    // above stays global.
     const breakerOpen =
       Option.isSome(services.circuitBreaker) &&
-      (yield* services.circuitBreaker.value.isOpen());
+      (yield* services.circuitBreaker.value.isOpen(
+        ladderDailyLossPool(options),
+      ));
     if (entryReadFailure !== undefined && openRungCount(w) === 0) {
       // Flat: nothing to manage, hold outright (entry fail-closed).
       return {
@@ -2285,6 +2326,7 @@ function drainPendingLadderBreakerNotifications(
           toNumber(notification.startOfDayCapital),
           notification.id,
           notification.date,
+          notification.pool,
         )
         .pipe(Effect.result);
       if (applied._tag === "Failure") {
@@ -2324,6 +2366,7 @@ function recordLadderCloseWithRetry(
   recoveryId?: string | readonly string[],
   baselineCapital?: Decimal,
   pool?: string,
+  baselineByDate?: ReadonlyMap<string, Decimal>,
 ): Effect.Effect<
   readonly BreakerNotificationPending[] | null,
   KillSwitchError
@@ -2342,6 +2385,7 @@ function recordLadderCloseWithRetry(
           recoveryId,
           baselineCapital,
           pool,
+          baselineByDate,
         )
         .pipe(Effect.result);
       if (saved._tag === "Success") return saved.success;
@@ -2367,6 +2411,8 @@ interface LadderRecoveryPayload {
    *  (review 6309770193 #2/#8): replay must anchor the close's UTC day
    *  with THIS value, not a later day's recomputed sum. */
   readonly baselineCapital?: Decimal;
+  /** Per-UTC-day opening balances captured at retain time (#6). */
+  readonly baselineByDate?: ReadonlyMap<string, Decimal>;
   /** Per-watchlist daily-loss pool captured at retain time (#1). */
   readonly dailyLossPool?: string;
 }
@@ -2378,6 +2424,7 @@ function serializeLadderRecovery(
   notificationId: string,
   extras?: {
     readonly baselineCapital?: Decimal;
+    readonly baselineByDate?: ReadonlyMap<string, Decimal>;
     readonly dailyLossPool?: string;
   },
 ): string {
@@ -2405,6 +2452,12 @@ function serializeLadderRecovery(
     breakerPnl: breakerPnl.toString(),
     notificationId,
     baselineCapital: extras?.baselineCapital?.toString(),
+    baselineByDate:
+      extras?.baselineByDate === undefined
+        ? undefined
+        : Object.fromEntries(
+            [...extras.baselineByDate].map(([d, v]) => [d, v.toString()]),
+          ),
     dailyLossPool: extras?.dailyLossPool,
   });
 }
@@ -2530,6 +2583,7 @@ const ladderRecoverySchema = S.Struct({
   breakerPnl: ladderDecimalText,
   notificationId: ladderNonEmpty,
   baselineCapital: S.optional(ladderDecimalText),
+  baselineByDate: S.optional(S.Record(S.String, ladderDecimalText)),
   dailyLossPool: S.optional(ladderNonEmpty),
 });
 
@@ -2676,6 +2730,12 @@ function parseLadderRecovery(payload: string): LadderRecoveryPayload | null {
       breakerPnl: money(raw.breakerPnl),
       notificationId: raw.notificationId,
       baselineCapital: decOrUndef(raw.baselineCapital),
+      baselineByDate:
+        raw.baselineByDate === undefined
+          ? undefined
+          : new Map(
+              Object.entries(raw.baselineByDate).map(([d, v]) => [d, money(v)]),
+            ),
       dailyLossPool: raw.dailyLossPool,
     };
   } catch {
@@ -2779,6 +2839,7 @@ function replayLadderConfirmedCloseRecoveries(
         [entry.id, ...coveredIds],
         parsed.baselineCapital ?? ladderCombinedBaseline(options),
         parsed.dailyLossPool ?? ladderDailyLossPool(options),
+        parsed.baselineByDate ?? ladderBaselineByDate(options),
       );
       if (committed === null) {
         if (Option.isSome(services.killSwitch)) {
@@ -2799,7 +2860,11 @@ function replayLadderConfirmedCloseRecoveries(
 }
 
 function ladderLiveFailureReason(
-  failure: ExchangeError | RiskError | PaperTradingRepositoryError,
+  failure:
+    | ExchangeError
+    | RiskError
+    | PaperTradingRepositoryError
+    | KillSwitchError,
 ): string {
   const violations = "violations" in failure ? failure.violations : [];
   return `${failure.reason}${violations.length > 0 ? `: ${violations.join("; ")}` : ""}`;
@@ -3021,6 +3086,16 @@ interface UnretainedConfirmedExit {
 /** Mutable cell for the unretained exit (assigned inside the onConfirmedExit closure). */
 interface UnretainedConfirmedExitRef {
   current: UnretainedConfirmedExit | null;
+}
+
+/** A venue-confirmed entry that neither state nor recovery retained. */
+interface UnretainedConfirmedEntry {
+  readonly orderId: string;
+}
+
+/** Mutable cell for the unretained entry (assigned inside the onConfirmedEntry closure). */
+interface UnretainedConfirmedEntryRef {
+  current: UnretainedConfirmedEntry | null;
 }
 
 function executeLadderLiveEvents(
@@ -3257,6 +3332,7 @@ function executeLadderLiveEvents(
               notificationId,
               {
                 baselineCapital: ladderCombinedBaseline(options),
+                baselineByDate: ladderBaselineByDate(options),
                 dailyLossPool: ladderDailyLossPool(options),
               },
             ),
@@ -3278,6 +3354,81 @@ function executeLadderLiveEvents(
         }
         partialRecoveryIds.push(recoveryId);
       });
+    // Incremental per-rung ENTRY persistence (review 6310298142 #3):
+    // each confirmed entry fill is stamped onto a snapshot-based
+    // working state (candle cursor NOT advanced) and persisted BEFORE
+    // the next rung is attempted. A later rung failure therefore
+    // cannot roll back an earlier venue fill; the retry loads the
+    // retained rung as filled and never re-sends its order.
+    const entryW = cloneWorking(snapshot);
+    let persistedEntryCount = 0;
+    const unretainedEntryRef: UnretainedConfirmedEntryRef = {
+      current: null,
+    };
+    const onConfirmedEntry = (
+      fill: LadderFillEvent,
+      confirmed: FuturesOrderFill,
+    ): Effect.Effect<
+      void,
+      ExchangeError | RiskError | PaperTradingRepositoryError | KillSwitchError,
+      never
+    > =>
+      Effect.gen(function* () {
+        const list =
+          fill.side === "long" ? entryW.longRungs : entryW.shortRungs;
+        const wList = fill.side === "long" ? w.longRungs : w.shortRungs;
+        const theoretical = wList.find(
+          (r) => r.rungIndex === fill.rungIndex && r.filled,
+        );
+        const matchingClose = closes.find(
+          (c) => c.side === fill.side && c.rungIndex === fill.rungIndex,
+        );
+        const stamped: LadderPaperRungState = {
+          ...(theoretical ?? {
+            rungIndex: fill.rungIndex,
+            side: fill.side,
+            level: fill.level,
+            step: fill.level * (options.gridStepPct / 100),
+            entryBar: 0,
+            entryTimestamp:
+              matchingClose?.entryTimestamp ?? last.timestamp.getTime(),
+          }),
+          filled: true,
+          entryPrice: toNumber(confirmed.filledPrice),
+          entryTimestamp:
+            theoretical?.entryTimestamp ??
+            matchingClose?.entryTimestamp ??
+            last.timestamp.getTime(),
+          filledQty: toNumber(confirmed.filledQty),
+          entryFillSource: "live",
+          entryOrderId: confirmed.orderId,
+          entryFee: confirmed.fee,
+        };
+        const at = list.findIndex((r) => r.rungIndex === fill.rungIndex);
+        if (at >= 0) list[at] = stamped;
+        else list.push(stamped);
+        const entryState = workingToState(
+          options,
+          entryW,
+          state.lastTimestamp,
+          state,
+        );
+        const saved = yield* saveLadderStateWithRetry(
+          repo,
+          services.killSwitch,
+          entryState,
+          `state save failed after a confirmed ladder entry ${confirmed.orderId}`,
+        );
+        if (!saved) {
+          unretainedEntryRef.current = { orderId: confirmed.orderId };
+          return yield* Effect.fail(
+            new PaperTradingRepositoryError(
+              `failed to persist ladder entry state for confirmed entry ${confirmed.orderId}`,
+            ),
+          );
+        }
+        persistedEntryCount += 1;
+      });
     const outcome = yield* executeLadderBarLive(
       fills,
       closes,
@@ -3288,6 +3439,7 @@ function executeLadderLiveEvents(
       repo,
       Option.isSome(services.gateway) ? services.gateway.value : undefined,
       onConfirmedExit,
+      onConfirmedEntry,
     ).pipe(Effect.result);
     if (outcome._tag === "Success") {
       reconcileLiveLadderAccounting(
@@ -3310,6 +3462,29 @@ function executeLadderLiveEvents(
         options.symbol,
         Date.now() + AGREEMENT_BLOCK_MS,
       );
+    }
+    const unretainedEntry = unretainedEntryRef.current;
+    if (unretainedEntry !== null) {
+      // Review 6310298142 #3 (entry analogue of #6-exit): a venue-
+      // confirmed entry whose state persist failed is retained
+      // NOWHERE — latch the switch with its order id for manual
+      // reconciliation instead of an ordinary rollback that would
+      // license a duplicate order on retry.
+      // saveLadderStateWithRetry already engaged the switch with the
+      // order id in its reason; engaging again would only overwrite it.
+      const reason = `confirmed ladder rung entry ${unretainedEntry.orderId} could not be persisted; manual reconciliation required`;
+      return {
+        recoveryIds: [...partialRecoveryIds],
+        holdResult: {
+          action: "hold",
+          capital: toNumber(snapshot.capital),
+          peakCapital: toNumber(snapshot.peak),
+          openRungs: openRungCount(snapshot),
+          closedThisIteration: 0,
+          bookingStatus: "unbooked",
+          note: `KILL SWITCH ENGAGED: ${reason}; entry unbooked until state commits`,
+        },
+      };
     }
     const unretainedConfirmedExit = unretainedConfirmedExitRef.current;
     if (unretainedConfirmedExit !== null) {
@@ -3353,6 +3528,27 @@ function executeLadderLiveEvents(
           closedThisIteration: 0,
           bookingStatus: "unbooked",
           note: `live ladder execution failed (bar rolled back; ${partialRecoveryIds.length} confirmed rung exit(s) retained in recovery ${partialRecoveryIds.join(",")}, unconfirmed rungs kept open in last-booked state; close unbooked): ${failureReason}`,
+        },
+      };
+    }
+    if (persistedEntryCount > 0) {
+      // Review 6310298142 #3: entries confirmed AND persisted before
+      // the failure are already the canonical state (cursor unchanged
+      // — entryState kept the previous lastTimestamp). Do NOT roll
+      // back over them: the retry replays the same candle with the
+      // retained rungs filled (fillLadderSide skips filled rungs), so
+      // no venue order is ever re-sent for a retained fill, while the
+      // not-yet-sent rungs and held-rung exits still evaluate.
+      return {
+        recoveryIds: [...partialRecoveryIds],
+        holdResult: {
+          action: "hold",
+          capital: toNumber(snapshot.capital),
+          peakCapital: toNumber(snapshot.peak),
+          openRungs: openRungCount(entryW),
+          closedThisIteration: 0,
+          bookingStatus: "booked" as const,
+          note: `live ladder execution failed (bar rolled back; ${persistedEntryCount} confirmed entr${persistedEntryCount === 1 ? "y" : "ies"} retained in persisted state with candle cursor unchanged, unconfirmed rungs kept open; retry replays retained fills without re-sending venue orders): ${failureReason}`,
         },
       };
     }
@@ -3569,6 +3765,7 @@ function persistLadderFailedCloseRecovery(
             notificationId,
             {
               baselineCapital: ladderCombinedBaseline(options),
+              baselineByDate: ladderBaselineByDate(options),
               dailyLossPool: ladderDailyLossPool(options),
             },
           ),
@@ -3636,6 +3833,7 @@ function deliverLadderCommittedNotifications(
           toNumber(notification.startOfDayCapital),
           notification.id,
           notification.date,
+          notification.pool,
         )
         .pipe(Effect.result);
       if (delivered._tag === "Failure") {
@@ -3819,6 +4017,7 @@ export function runLadderPaperTradingIteration(
         liveRecoveryIds,
         ladderCombinedBaseline(options),
         ladderDailyLossPool(options),
+        ladderBaselineByDate(options),
       );
       if (committed === null) {
         return yield* persistLadderFailedCloseRecovery(

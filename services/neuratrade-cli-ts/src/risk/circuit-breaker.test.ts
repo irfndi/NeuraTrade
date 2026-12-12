@@ -299,6 +299,31 @@ describe("CircuitBreakerService", () => {
     expect(await Effect.runPromise(cb.isOpen())).toBe(true);
   });
 
+  // Review 6310298142 #7: the latch is scoped to the pool that booked
+  // the loss. A 2% trip under watchlist pool A must not halt disjoint
+  // pool B (or the legacy unscoped pool) in the same SQLite file.
+  it("scopes the latch and daily loss to the booking pool", async () => {
+    const db = freshDb();
+    const cb = makeCircuitBreakerService(db, 2);
+    await Effect.runPromise(
+      cb.recordTradeResult(-12, 500, "pool-a-loss", undefined, "ladder-wl:A"),
+    );
+    expect(await Effect.runPromise(cb.isOpen("ladder-wl:A"))).toBe(true);
+    expect(await Effect.runPromise(cb.isOpen("ladder-wl:B"))).toBe(false);
+    expect(await Effect.runPromise(cb.isOpen())).toBe(false);
+    expect(
+      await Effect.runPromise(cb.currentDailyLossPct("ladder-wl:A")),
+    ).toBeCloseTo(2.4, 10);
+    expect(await Effect.runPromise(cb.currentDailyLossPct("ladder-wl:B"))).toBe(
+      0,
+    );
+    expect(await Effect.runPromise(cb.getReason("ladder-wl:A"))).toContain(
+      "Daily loss",
+    );
+    expect(await Effect.runPromise(cb.getReason("ladder-wl:B"))).toBe("");
+    db.close();
+  });
+
   it("stays open after a loss-then-profit recovery (latch semantics)", async () => {
     const db = freshDb();
     const cb = makeCircuitBreakerService(db, 2);

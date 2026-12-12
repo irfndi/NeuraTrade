@@ -5,6 +5,7 @@ import {
   ladderCombinedOpeningCash,
   missingLadderBookedMembers,
   planLadderPortfolioRebalance,
+  refreshLadderBookedCapital,
   summarizeLadderPortfolio,
 } from "./ladder-portfolio.js";
 
@@ -137,6 +138,91 @@ describe("ladder shared portfolio", () => {
     expect(
       ladderCombinedOpeningCash([], new Map(), allocations),
     ).toBeUndefined();
+  });
+
+  // Review 6310298142 #4: an explicit watchlist repeating one ladder row
+  // must be rejected before allocation/dispatch — summing the same booked
+  // balance twice would double the daily-loss baseline, and dispatching
+  // both rows would trade the same partition twice.
+  it("rejects duplicate partition keys at allocation", () => {
+    expect(() =>
+      allocateLadderPortfolioCapital(
+        [{ key: "A" }, { key: "B" }, { key: "A" }],
+        "1000",
+      ),
+    ).toThrow(/duplicate/i);
+    expect(() =>
+      planLadderPortfolioRebalance(
+        [{ key: "A" }, { key: "A" }],
+        new Map([["A", money("500")]]),
+      ),
+    ).toThrow(/duplicate/i);
+    // Belt-and-braces: the combined sum counts each partition once even
+    // if a duplicate key slips past allocation.
+    expect(
+      ladderCombinedOpeningCash(
+        ["A", "A", "B"],
+        new Map([
+          ["A", money("300")],
+          ["B", money("500")],
+        ]),
+        new Map([
+          ["A", money("500")],
+          ["B", money("500")],
+        ]),
+      )?.toString(),
+    ).toBe("800");
+  });
+
+  // Review 6310298142 #1: a booked-balance READ FAILURE is not a
+  // no-state seed. Substituting the allocation for a member whose real
+  // balance is unknown (A holds 300, allocation 500) would anchor the
+  // day at 1000 instead of 800; the combined baseline must fail closed
+  // (undefined) until the balance is verified.
+  it("fails closed when a booked balance read was unavailable", () => {
+    const allocations = new Map([
+      ["A", money("500")],
+      ["B", money("500")],
+    ]);
+    const booked = new Map([["B", money("500")]]);
+    expect(
+      ladderCombinedOpeningCash(
+        ["A", "B"],
+        booked,
+        allocations,
+        new Set(["A"]),
+      ),
+    ).toBeUndefined();
+    // Once verified, the same member seeds from its real balance.
+    booked.set("A", money("300"));
+    expect(
+      ladderCombinedOpeningCash(
+        ["A", "B"],
+        booked,
+        allocations,
+        new Set(),
+      )?.toString(),
+    ).toBe("800");
+  });
+
+  // Review 6310298142 #2: a recovery committed before a later iteration
+  // failure must refresh the cached booked balance (verified reload
+  // updates + clears unavailable; a failed reload keeps the old value).
+  it("refreshes booked capital only on a verified reload", () => {
+    const booked = new Map<string, ReturnType<typeof money>>([
+      ["A", money("500")],
+    ]);
+    const unavailable = new Set<string>(["A"]);
+    expect(refreshLadderBookedCapital(booked, unavailable, "A", null)).toBe(
+      false,
+    );
+    expect(booked.get("A")?.toString()).toBe("500");
+    expect(unavailable.has("A")).toBe(true);
+    expect(
+      refreshLadderBookedCapital(booked, unavailable, "A", money("300")),
+    ).toBe(true);
+    expect(booked.get("A")?.toString()).toBe("300");
+    expect(unavailable.has("A")).toBe(false);
   });
 
   it("rebalance respects explicit weights", () => {

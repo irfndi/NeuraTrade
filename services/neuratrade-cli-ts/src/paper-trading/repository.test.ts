@@ -2905,7 +2905,7 @@ describe("PaperTradingRepositorySQLite", () => {
       entryPrice: money("100"),
       exitPrice: money("95"),
       capitalBefore: money(capitalBefore),
-      capitalAfter: money(String(Number(capitalBefore) + Number(pnl))),
+      capitalAfter: money(money(capitalBefore).plus(pnl)),
       pnl: money(pnl),
       pnlPct: money("-2.4"),
       exitReason: "stop",
@@ -3096,6 +3096,270 @@ describe("PaperTradingRepositorySQLite", () => {
         )
       ).toString(),
     ).toBe("1000");
+    db.close();
+  });
+
+  // Review 6310298142 #5: ladder history is scoped by the ACCOUNT that
+  // booked each close, not reduced member triples. A BTC close booked by
+  // a BTC-only watchlist must not move a BTC+ETH watchlist's PnL/count
+  // (or vice versa) despite sharing exchange+timeframe+member.
+  it("scopes ladder PnL/count by exact booking pool, not member triples", async () => {
+    const db = new Database(":memory:");
+    const repository = new PaperTradingRepositorySQLite(db);
+    await Effect.runPromise(repository.ensureTables());
+    const poolBtcOnly =
+      "ladder-wl:ladder:bybit-futures:15m:500:bybit-futures:BTC/USDT:USDT:15m";
+    const poolBtcEth =
+      "ladder-wl:ladder:bybit-futures:15m:1000:bybit-futures:BTC/USDT:USDT:15m,bybit-futures:ETH/USDT:USDT:15m";
+    const closedAt = new Date("2026-08-20T00:15:00.000Z");
+    const trade: LadderPaperTrade = {
+      id: "pool-btc-only-1",
+      exchange: "bybit-futures",
+      symbol: "BTC/USDT:USDT",
+      timeframe: "15m",
+      side: "long",
+      rungIndex: 1,
+      entryPrice: money("100"),
+      exitPrice: money("95"),
+      capitalBefore: money("500"),
+      capitalAfter: money(money("500").plus("-12").toString()),
+      pnl: money("-12"),
+      pnlPct: money("-2.4"),
+      exitReason: "stop",
+      openedAt: new Date("2026-08-20T00:00:00.000Z"),
+      closedAt,
+    };
+    const state = {
+      ...freshLadderState({
+        exchange: "bybit-futures",
+        symbol: "BTC/USDT:USDT",
+        timeframe: "15m",
+        rungs: 2,
+        gridStepPct: 1,
+        gridMaxGrids: 5,
+        gridPauseAfterLossBars: 0,
+        feePct: 0.05,
+        slippageBps: 0,
+        initialCapital: 500,
+        trendFilterPeriod: 0,
+        leverage: 1,
+      }),
+      lastTimestamp: closedAt,
+      updatedAt: closedAt,
+    };
+    await Effect.runPromise(
+      repository.recordLadderClose(
+        state,
+        [trade],
+        money("-12"),
+        "ladder:pool-btc-only-1",
+        undefined,
+        money("500"),
+        poolBtcOnly,
+      ),
+    );
+    // The booking watchlist sees its loss; the overlapping BTC+ETH
+    // watchlist (different account, different opening cash) sees none.
+    expect(
+      (
+        await Effect.runPromise(
+          repository.getTodayRealizedPnl(closedAt, poolBtcOnly),
+        )
+      ).toString(),
+    ).toBe("-12");
+    expect(
+      (
+        await Effect.runPromise(
+          repository.getTodayRealizedPnl(closedAt, poolBtcEth),
+        )
+      ).toString(),
+    ).toBe("0");
+    expect(
+      await Effect.runPromise(
+        repository.countTradesForDate(closedAt, poolBtcOnly),
+      ),
+    ).toBe(1);
+    expect(
+      await Effect.runPromise(
+        repository.countTradesForDate(closedAt, poolBtcEth),
+      ),
+    ).toBe(0);
+    // The pending breaker notification carries the booking pool (#7).
+    const pending = await Effect.runPromise(
+      repository.listPendingBreakerNotifications(),
+    );
+    expect(pending).toHaveLength(1);
+    expect(pending[0]?.pool).toBe(poolBtcOnly);
+    db.close();
+  });
+
+  // Review 6310298142 #6: a catch-up batch spanning midnight anchors
+  // EACH day with that day's own opening balance. Day 1 opens 1000 and
+  // loses 200; day 2 opens 800 and loses 17 (2.125% of 800, tripping a
+  // 2% breaker) — recording 1000 for day 2 would understate it as 1.7%.
+  it("anchors each UTC day in a watchlist batch with its per-day opening balance", async () => {
+    const db = new Database(":memory:");
+    const repository = new PaperTradingRepositorySQLite(db);
+    await Effect.runPromise(repository.ensureTables());
+    const pool =
+      "ladder-wl:ladder:bybit-futures:15m:1000:bybit-futures:BTC/USDT:USDT:15m";
+    const mk = (
+      id: string,
+      closedAt: string,
+      pnl: string,
+      capitalBefore: string,
+    ): LadderPaperTrade => ({
+      id,
+      exchange: "bybit-futures",
+      symbol: "BTC/USDT:USDT",
+      timeframe: "15m",
+      side: "long",
+      rungIndex: 1,
+      entryPrice: money("100"),
+      exitPrice: money("95"),
+      capitalBefore: money(capitalBefore),
+      capitalAfter: money(money(capitalBefore).plus(pnl).toString()),
+      pnl: money(pnl),
+      pnlPct: money("-2"),
+      exitReason: "stop",
+      openedAt: new Date("2026-08-20T00:00:00.000Z"),
+      closedAt: new Date(closedAt),
+    });
+    const closed2 = new Date("2026-08-21T00:15:00.000Z");
+    const state = {
+      ...freshLadderState({
+        exchange: "bybit-futures",
+        symbol: "BTC/USDT:USDT",
+        timeframe: "15m",
+        rungs: 2,
+        gridStepPct: 1,
+        gridMaxGrids: 5,
+        gridPauseAfterLossBars: 0,
+        feePct: 0.05,
+        slippageBps: 0,
+        initialCapital: 1000,
+        trendFilterPeriod: 0,
+        leverage: 1,
+      }),
+      lastTimestamp: closed2,
+      updatedAt: closed2,
+    };
+    await Effect.runPromise(
+      repository.recordLadderClose(
+        state,
+        [
+          mk("day1-loss", "2026-08-20T23:45:00.000Z", "-200", "1000"),
+          mk("day2-loss", "2026-08-21T00:15:00.000Z", "-17", "800"),
+        ],
+        money("-217"),
+        "ladder:catchup-batch",
+        undefined,
+        money("1000"),
+        pool,
+        new Map([
+          ["2026-08-20", money("1000")],
+          ["2026-08-21", money("800")],
+        ]),
+      ),
+    );
+    expect(
+      (
+        await Effect.runPromise(
+          repository.getStartOfDayCapital(
+            new Date("2026-08-20T12:00:00.000Z"),
+            money("0"),
+            pool,
+          ),
+        )
+      ).toString(),
+    ).toBe("1000");
+    expect(
+      (
+        await Effect.runPromise(
+          repository.getStartOfDayCapital(
+            new Date("2026-08-21T12:00:00.000Z"),
+            money("0"),
+            pool,
+          ),
+        )
+      ).toString(),
+    ).toBe("800");
+    const pending = await Effect.runPromise(
+      repository.listPendingBreakerNotifications(),
+    );
+    const day2 = pending.find((n) => n.date === "2026-08-21");
+    expect(day2?.startOfDayCapital.toString()).toBe("800");
+    expect(day2?.realizedPnl.toString()).toBe("-17");
+    expect(day2?.pool).toBe(pool);
+    db.close();
+  });
+
+  // Review 6310298142 #9: a large explicit watchlist (997 members) must
+  // not blow SQLite's expression-depth limit in the PnL/count reads.
+  it("reads PnL/count for a 997-member watchlist without expression-depth failure", async () => {
+    const db = new Database(":memory:");
+    const repository = new PaperTradingRepositorySQLite(db);
+    await Effect.runPromise(repository.ensureTables());
+    const members = Array.from(
+      { length: 997 },
+      (_, i) => `bybit-futures:SYM${i}/USDT:USDT:15m`,
+    );
+    const pool = `ladder-wl:ladder:bybit-futures:15m:1000:${members.join(",")}`;
+    const closedAt = new Date("2026-08-20T00:15:00.000Z");
+    const trade: LadderPaperTrade = {
+      id: "big-wl-1",
+      exchange: "bybit-futures",
+      symbol: "SYM500/USDT:USDT",
+      timeframe: "15m",
+      side: "long",
+      rungIndex: 1,
+      entryPrice: money("100"),
+      exitPrice: money("99"),
+      capitalBefore: money("1000"),
+      capitalAfter: money("999"),
+      pnl: money("-1"),
+      pnlPct: money("-0.1"),
+      exitReason: "stop",
+      openedAt: new Date("2026-08-20T00:00:00.000Z"),
+      closedAt,
+    };
+    const state = {
+      ...freshLadderState({
+        exchange: "bybit-futures",
+        symbol: "SYM500/USDT:USDT",
+        timeframe: "15m",
+        rungs: 2,
+        gridStepPct: 1,
+        gridMaxGrids: 5,
+        gridPauseAfterLossBars: 0,
+        feePct: 0.05,
+        slippageBps: 0,
+        initialCapital: 1000,
+        trendFilterPeriod: 0,
+        leverage: 1,
+      }),
+      lastTimestamp: closedAt,
+      updatedAt: closedAt,
+    };
+    await Effect.runPromise(
+      repository.recordLadderClose(
+        state,
+        [trade],
+        money("-1"),
+        "ladder:big-wl-1",
+        undefined,
+        money("1000"),
+        pool,
+      ),
+    );
+    expect(
+      (
+        await Effect.runPromise(repository.getTodayRealizedPnl(closedAt, pool))
+      ).toString(),
+    ).toBe("-1");
+    expect(
+      await Effect.runPromise(repository.countTradesForDate(closedAt, pool)),
+    ).toBe(1);
     db.close();
   });
 });

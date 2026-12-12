@@ -734,6 +734,125 @@ describe("runLadderPaperTradingIteration (persistence + resume)", () => {
     expect(trade.entry_filled_qty_decimal).toBe("0.25252525");
   });
 
+  // Review 6310298142 #3: two rungs fill on one bar; the first entry
+  // confirms at the venue, then the second rung's daily-PnL read fails
+  // BEFORE any order. The confirmed first fill must be retained in
+  // persisted state (entry evidence at fill-confirm time) so the retry
+  // replays it locally instead of re-sending the venue order.
+  it("retains a confirmed first entry when the second rung's PnL read fails", async () => {
+    const db = new Database(":memory:");
+    const repo = new PaperTradingRepositorySQLite(db);
+    await Effect.runPromise(repo.ensureTables());
+    const series: CandleLike[] = [
+      candle(100, 100, 100, 100, 0),
+      candle(100, 100, 97.5, 98, 1), // touches rung1 (99) and rung2 (98)
+      candle(98, 100.5, 98, 100.2, 2), // retrace takes both targets
+    ];
+    const gateway = {
+      fetchTick: () => Effect.fail({ reason: "n" } as never),
+      fetchOHLCV: () => Effect.succeed(series as Candle[]),
+      fetchOrderBook: () => Effect.fail({ reason: "n" } as never),
+      fetchSymbols: () => Effect.fail({ reason: "n" } as never),
+      fetchDemoSymbols: () => Effect.fail({ reason: "n" } as never),
+      fetch24hrVolumes: () => Effect.succeed({}),
+      fetchFundingRates: () => Effect.succeed([]),
+    };
+    const riskGuard = makeRiskGuard({
+      liveTradingEnabled: true,
+      maxPositionSizePct: 100,
+      maxDailyLossPct: 100,
+      maxDrawdownPct: 100,
+      minCapital: 0,
+      maxTradesPerDay: Number.MAX_SAFE_INTEGER,
+      maxLeverage: 10,
+      allowedProductTypes: ["USDT-FUTURES"],
+    });
+    const base = await Effect.runPromise(
+      makeSimulatedFuturesExchangeAdapterService(
+        gateway,
+        { USDT: 1000 },
+        "bybit-futures",
+      ),
+    );
+    let placeOrderCalls = 0;
+    const adapter: FuturesExchangeAdapterService = {
+      ...base,
+      placeOrder: (req) => {
+        placeOrderCalls += 1;
+        return base.placeOrder(req);
+      },
+    };
+    const breaker: CircuitBreakerService = {
+      recordTradeResult: () => Effect.void,
+      isOpen: () => Effect.succeed(false),
+      getReason: () => Effect.succeed(""),
+      currentDailyLossPct: () => Effect.succeed(0),
+      reset: () => Effect.void,
+    };
+    // Fail exactly the SECOND entry's PnL read (probe=1, entry1=2,
+    // entry2=3) while armed; disarm for the retry iteration.
+    let pnlCalls = 0;
+    let armed = true;
+    const wrapped: PaperTradingRepositoryService = Object.assign(
+      Object.create(repo),
+      {
+        getTodayRealizedPnl: (date?: Date, pool?: string) => {
+          pnlCalls += 1;
+          if (armed && pnlCalls === 3) {
+            return Effect.fail(
+              new PaperTradingRepositoryError("test PnL read failure"),
+            );
+          }
+          return repo.getTodayRealizedPnl(date, pool);
+        },
+      },
+    );
+    const opts: LadderPaperTradingOptions = {
+      ...baseOptions(),
+      isLive: true,
+      maxPositionPct: 50,
+      productType: "USDT-FUTURES",
+      marginMode: "isolated",
+    };
+    const run = () =>
+      Effect.runPromise(
+        runLadderPaperTradingIteration(opts).pipe(
+          Effect.provideService(PaperTradingRepository, wrapped),
+          Effect.provideService(MarketDataGateway, gateway),
+          Effect.provideService(RiskGuard, riskGuard),
+          Effect.provideService(FuturesExchangeAdapter, adapter),
+          Effect.provideService(CircuitBreaker, breaker),
+        ),
+      );
+    const first = await run();
+    expect(first.note).toContain("rolled back");
+    expect(placeOrderCalls).toBe(1);
+    // The confirmed fill is retained in persisted state with its
+    // venue order id — the rollback must not drop it locally.
+    const persisted = await Effect.runPromise(
+      repo.getLadderState("bybit", "TEST", "15m"),
+    );
+    const filled = (persisted?.longRungs ?? []).filter((r) => r.filled);
+    expect(filled).toHaveLength(1);
+    expect(filled[0]?.entryOrderId).toBeTruthy();
+    const retainedOrderId = filled[0]!.entryOrderId;
+    // Retry with reads recovered: the retained rung is replayed from
+    // state (its target close books) and NO second entry order for it
+    // is sent to the venue.
+    armed = false;
+    const second = await run();
+    expect(placeOrderCalls).toBe(1);
+    expect(second.action).toBe("closed");
+    const trades = db
+      .query(
+        "SELECT entry_order_id FROM ladder_paper_trades ORDER BY entry_order_id",
+      )
+      .all() as Array<{ entry_order_id: string | null }>;
+    expect(trades).toHaveLength(1);
+    expect(trades[0]!.entry_order_id).toBe(retainedOrderId ?? "");
+    db.close();
+  });
+
   it("rolls the bar back when the venue does not confirm a close fill", async () => {
     const db = new Database(":memory:");
     const repo = new PaperTradingRepositorySQLite(db);
@@ -2186,11 +2305,12 @@ describe("live 2-candle rolling window — target exits", () => {
     expect(first.note).toContain("retained in recovery");
     // Last BOOKED capital exposed, not the post-close partial capital.
     expect(first.capital).toBe(100);
-    // Review 6309269704 #9/#10: the partial snapshot lives only in the
-    // recovery payload — canonical state remains the last-booked
-    // snapshot (no partial PnL, no rung removed), and the hold is
-    // explicitly unbooked. This harness fills+closes in ONE iteration,
-    // so the last-booked snapshot is the seeded state (0 filled rungs).
+    // Review 6309269704 #9/#10: the partial CLOSE snapshot lives only
+    // in the recovery payload — no partial PnL is canonical and the
+    // hold is explicitly unbooked. Review 6310298142 #3 narrows this
+    // for ENTRIES: both confirmed entry fills were persisted to
+    // canonical state at fill-confirm time (before any exit attempt),
+    // so the retry replays them instead of re-sending venue orders.
     expect(first.bookingStatus).toBe("unbooked");
     expect(first.openRungs).toBe(0);
     expect(recoveriesAtSecondClose).toBe(1);
@@ -2198,7 +2318,7 @@ describe("live 2-candle rolling window — target exits", () => {
       repo.getLadderState(opts.exchange, opts.symbol, opts.timeframe),
     );
     expect(canonical?.capital.toString()).toBe("100");
-    expect(canonical?.longRungs.filter((r) => r.filled)).toHaveLength(0);
+    expect(canonical?.longRungs.filter((r) => r.filled)).toHaveLength(2);
     const recoveries = await Effect.runPromise(
       repo.listConfirmedCloseRecoveries("ladder", opts.exchange, opts.symbol),
     );

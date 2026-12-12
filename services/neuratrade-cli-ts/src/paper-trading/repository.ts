@@ -104,16 +104,34 @@ interface LadderMemberFilter {
   readonly params: readonly string[];
 }
 
-/** SQL fragment + bind params restricting a ladder ledger read to members. */
+/**
+ * SQL fragment + bind params restricting a ladder ledger read to ONE
+ * booking pool (review 6310298142 #5/#9).
+ *
+ * Exact scope (#5): a trade counts for the pool that BOOKED it
+ * (`booking_pool = pool`), so a BTC close booked by a BTC-only
+ * watchlist never moves a BTC+ETH watchlist's PnL/count. Rows written
+ * before the booking-pool column existed (NULL/'' backfill) and rows
+ * booked under the legacy bare "ladder" pool keep the member-triple
+ * membership test.
+ *
+ * Scalable membership (#9): the member set is matched through ONE
+ * `json_each` EXISTS against a unit-separator-joined composite key —
+ * expression depth stays O(1) regardless of watchlist size instead of
+ * one nested OR term per member (which hit SQLITE_MAX_EXPR_DEPTH at
+ * 997 members).
+ */
 function ladderMemberFilter(
+  pool: string,
   members: readonly LadderPoolMember[],
 ): LadderMemberFilter {
-  const clause = members
-    .map(() => "(exchange = ? AND symbol = ? AND timeframe = ?)")
-    .join(" OR ");
+  const memberJson = JSON.stringify(
+    members.map((m) => `${m.exchange}\u001f${m.symbol}\u001f${m.timeframe}`),
+  );
   return {
-    clause,
-    params: members.flatMap((m) => [m.exchange, m.symbol, m.timeframe]),
+    clause:
+      "(booking_pool = ? OR ((booking_pool IS NULL OR booking_pool = '' OR booking_pool = 'ladder') AND EXISTS (SELECT 1 FROM json_each(?) AS je WHERE je.value = ladder_paper_trades.exchange || char(31) || ladder_paper_trades.symbol || char(31) || ladder_paper_trades.timeframe)))",
+    params: [pool, memberJson],
   };
 }
 
@@ -250,7 +268,10 @@ function parseJsonColumn<T>(raw: string, column: string): T {
   }
 }
 
-function ladderTradeRow(trade: LadderPaperTrade): readonly SqlValue[] {
+function ladderTradeRow(
+  trade: LadderPaperTrade,
+  bookingPool: string = "ladder",
+): readonly SqlValue[] {
   return [
     trade.id,
     trade.exchange,
@@ -290,6 +311,7 @@ function ladderTradeRow(trade: LadderPaperTrade): readonly SqlValue[] {
     nullableString(trade.entryFee?.toString()),
     optionalMoneyReal(trade.exitFee),
     nullableString(trade.exitFee?.toString()),
+    bookingPool,
   ];
 }
 
@@ -417,6 +439,13 @@ export interface BreakerNotificationPending {
   readonly realizedPnl: Decimal;
   readonly startOfDayCapital: Decimal;
   readonly date: string;
+  /**
+   * Capital pool that booked the close (review 6310298142 #7): the
+   * breaker accumulates/latches per pool, so the notification carries
+   * its pool through the outbox. Undefined = legacy unscoped bucket
+   * (rows written before the pool column existed).
+   */
+  readonly pool?: string;
 }
 
 /**
@@ -709,6 +738,14 @@ export interface PaperTradingRepositoryService {
      * repository callers/tests).
      */
     pool?: string,
+    /**
+     * Per-UTC-day combined opening balances (review 6310298142 #6),
+     * keyed by YYYY-MM-DD: each day group in a midnight-spanning batch
+     * anchors with ITS day's opening cash instead of one scalar
+     * overriding every day. Days absent from the map fall back to the
+     * scalar (first/only day) or a ledger-derived opening.
+     */
+    baselineByDate?: ReadonlyMap<string, Decimal>,
   ) => Effect.Effect<
     readonly BreakerNotificationPending[],
     PaperTradingRepositoryError,
@@ -958,6 +995,7 @@ CREATE TABLE IF NOT EXISTS breaker_notifications_pending (
   realized_pnl_decimal TEXT NOT NULL,
   start_of_day_capital_decimal TEXT NOT NULL,
   date TEXT NOT NULL,
+  pool TEXT,
   created_at DATETIME NOT NULL
 );
 
@@ -1088,11 +1126,14 @@ CREATE TABLE IF NOT EXISTS ladder_paper_trades (
   entry_fee REAL,
   entry_fee_decimal TEXT,
   exit_fee REAL,
-  exit_fee_decimal TEXT
+  exit_fee_decimal TEXT,
+  booking_pool TEXT NOT NULL DEFAULT ''
 );
 
 CREATE INDEX IF NOT EXISTS idx_ladder_paper_trades_symbol
   ON ladder_paper_trades(exchange, symbol, timeframe);
+CREATE INDEX IF NOT EXISTS idx_ladder_paper_trades_booking_pool
+  ON ladder_paper_trades(booking_pool, closed_at DESC);
 CREATE INDEX IF NOT EXISTS idx_ladder_paper_trades_closed_at
   ON ladder_paper_trades(closed_at DESC);
 
@@ -1412,6 +1453,8 @@ export class PaperTradingRepositorySQLite implements PaperTradingRepositoryServi
           "ladder_paper_trades entry_fee_decimal TEXT",
           "ladder_paper_trades exit_fee REAL",
           "ladder_paper_trades exit_fee_decimal TEXT",
+          "ladder_paper_trades booking_pool TEXT",
+          "breaker_notifications_pending pool TEXT",
         ]) {
           const [table, column, type] = tableColumn.split(" ");
           addColumn(`ALTER TABLE ${table} ADD COLUMN ${column} ${type}`);
@@ -2183,8 +2226,8 @@ export class PaperTradingRepositorySQLite implements PaperTradingRepositoryServi
         // this watchlist's member partitions, never a sibling watchlist's.
         const ladderMembers =
           scoped === undefined ? undefined : ladderPoolMembers(scoped);
-        if (ladderMembers !== undefined) {
-          const filter = ladderMemberFilter(ladderMembers);
+        if (ladderMembers !== undefined && scoped !== undefined) {
+          const filter = ladderMemberFilter(scoped, ladderMembers);
           const row = this.db
             .query(
               `SELECT COUNT(*) AS count
@@ -2236,11 +2279,15 @@ export class PaperTradingRepositorySQLite implements PaperTradingRepositoryServi
         const readPnlRows = (
           table: string,
           members?: readonly LadderPoolMember[],
+          pool?: string,
         ): Decimal => {
-          // Per-watchlist ladder pools sum only their own member
-          // partitions (review 6309770193 #1).
+          // Per-watchlist ladder pools sum only trades BOOKED under
+          // that exact pool (review 6310298142 #5; member partitions
+          // review 6309770193 #1) via the bounded json_each scope (#9).
           const filter =
-            members === undefined ? undefined : ladderMemberFilter(members);
+            members === undefined || pool === undefined
+              ? undefined
+              : ladderMemberFilter(pool, members);
           const rows = this.db
             .query(
               `SELECT COALESCE(pnl_decimal, CAST(pnl AS TEXT)) AS pnl_value
@@ -2282,6 +2329,7 @@ export class PaperTradingRepositorySQLite implements PaperTradingRepositoryServi
           return readPnlRows(
             capitalPoolTradeTable(scoped),
             ladderPoolMembers(scoped),
+            scoped,
           );
         }
         return readGridPnl()
@@ -2832,7 +2880,10 @@ export class PaperTradingRepositorySQLite implements PaperTradingRepositoryServi
   }
 
   /** Insert one ladder trade row (idempotent). Caller supplies the transaction. */
-  private insertLadderTradeRow(trade: LadderPaperTrade): void {
+  private insertLadderTradeRow(
+    trade: LadderPaperTrade,
+    bookingPool: string = "ladder",
+  ): void {
     this.db
       .query(
         `INSERT OR IGNORE INTO ladder_paper_trades
@@ -2846,10 +2897,11 @@ export class PaperTradingRepositorySQLite implements PaperTradingRepositoryServi
           fill_source, entry_order_id, exit_order_id,
           entry_filled_qty, entry_filled_qty_decimal,
           exit_filled_qty, exit_filled_qty_decimal,
-          entry_fee, entry_fee_decimal, exit_fee, exit_fee_decimal)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+          entry_fee, entry_fee_decimal, exit_fee, exit_fee_decimal,
+          booking_pool)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
       )
-      .run(...ladderTradeRow(trade));
+      .run(...ladderTradeRow(trade, bookingPool));
   }
 
   /**
@@ -2884,6 +2936,65 @@ export class PaperTradingRepositorySQLite implements PaperTradingRepositoryServi
     return [...groups.values()];
   }
 
+  /**
+   * Exact booked PnL for one pool over a half-open UTC range
+   * [fromDateKey, toDateKey) — used to derive a later day's opening
+   * balance from the previous day's anchor inside one batch
+   * (review 6310298142 #6). Caller supplies the transaction boundary;
+   * the batch's own rows are already inserted, so they are included.
+   */
+  private ladderPoolPnlBetween(
+    pool: string,
+    fromDateKey: string,
+    toDateKey: string,
+  ): Decimal {
+    const members = ladderPoolMembers(pool);
+    const filter =
+      members === undefined ? undefined : ladderMemberFilter(pool, members);
+    const rows = this.db
+      .query(
+        `SELECT COALESCE(pnl_decimal, CAST(pnl AS TEXT)) AS pnl_value
+         FROM ladder_paper_trades
+         WHERE closed_at >= ? AND closed_at < ?${filter === undefined ? "" : ` AND ${filter.clause}`}`,
+      )
+      .all(
+        `${fromDateKey}T00:00:00.000Z`,
+        `${toDateKey}T00:00:00.000Z`,
+        ...(filter === undefined ? [] : filter.params),
+      ) as Array<{ pnl_value: string }>;
+    return rows.reduce(
+      (total, row) => total.plus(new Decimal(row.pnl_value)),
+      money(0),
+    );
+  }
+
+  /**
+   * Resolve one day group's anchor value (review 6310298142 #6): an
+   * explicit per-date opening balance wins; later days in a batch
+   * derive their opening from the previous day's anchor plus the pool
+   * PnL booked since; the scalar baseline applies to the first day.
+   */
+  private resolveLadderDayAnchorValue(
+    group: {
+      readonly dateKey: string;
+      readonly firstCapitalBefore: Decimal;
+    },
+    prevAnchor: Decimal | undefined,
+    prevDateKey: string | undefined,
+    baselineCapital: Decimal | undefined,
+    baselineByDate: ReadonlyMap<string, Decimal> | undefined,
+    pool: string,
+  ): Decimal {
+    const byDate = baselineByDate?.get(group.dateKey);
+    if (byDate !== undefined) return byDate;
+    if (prevAnchor !== undefined && prevDateKey !== undefined) {
+      return prevAnchor.plus(
+        this.ladderPoolPnlBetween(pool, prevDateKey, group.dateKey),
+      );
+    }
+    return baselineCapital ?? group.firstCapitalBefore;
+  }
+
   /** Anchor EVERY UTC day in a ladder batch from its first close. */
   private anchorLadderTradeDays(trades: readonly LadderPaperTrade[]): void {
     for (const group of this.groupLadderTradesByDay(trades)) {
@@ -2901,7 +3012,7 @@ export class PaperTradingRepositorySQLite implements PaperTradingRepositoryServi
   ): BreakerNotificationPending | null {
     const row = this.db
       .query(
-        `SELECT id, realized_pnl_decimal, start_of_day_capital_decimal, date
+        `SELECT id, realized_pnl_decimal, start_of_day_capital_decimal, date, pool
          FROM breaker_notifications_pending WHERE id = ?`,
       )
       .get(id) as {
@@ -2909,6 +3020,7 @@ export class PaperTradingRepositorySQLite implements PaperTradingRepositoryServi
       realized_pnl_decimal: string;
       start_of_day_capital_decimal: string;
       date: string;
+      pool: string | null;
     } | null;
     if (row === null) return null;
     return {
@@ -2916,6 +3028,7 @@ export class PaperTradingRepositorySQLite implements PaperTradingRepositoryServi
       realizedPnl: new Decimal(row.realized_pnl_decimal),
       startOfDayCapital: new Decimal(row.start_of_day_capital_decimal),
       date: row.date,
+      pool: row.pool === null || row.pool === "" ? undefined : row.pool,
     };
   }
 
@@ -2959,6 +3072,7 @@ export class PaperTradingRepositorySQLite implements PaperTradingRepositoryServi
     recoveryId?: string | readonly string[],
     baselineCapital?: Decimal,
     pool: string = "ladder",
+    baselineByDate?: ReadonlyMap<string, Decimal>,
   ): Effect.Effect<
     readonly BreakerNotificationPending[],
     PaperTradingRepositoryError,
@@ -2988,7 +3102,9 @@ export class PaperTradingRepositorySQLite implements PaperTradingRepositoryServi
               this.tradeExistsInTx("ladder_paper_trades", t.id),
             );
           if (!alreadyBooked) {
-            for (const trade of trades) this.insertLadderTradeRow(trade);
+            for (const trade of trades) {
+              this.insertLadderTradeRow(trade, pool);
+            }
             this.upsertLadderStateRow(state);
           }
           for (const id of recoveryIds) {
@@ -3008,19 +3124,35 @@ export class PaperTradingRepositorySQLite implements PaperTradingRepositoryServi
             // 4): a midnight-spanning catch-up must not leave day 2's
             // baseline at its post-close capital. Single-day batches keep
             // the caller's notificationId and breakerPnl verbatim.
-            const groups = this.groupLadderTradesByDay(trades);
+            const groups = [...this.groupLadderTradesByDay(trades)].sort(
+              (a, b) => a.dateKey.localeCompare(b.dateKey),
+            );
+            let prevAnchor: Decimal | undefined;
+            let prevDateKey: string | undefined;
             for (const group of groups) {
               // Per-watchlist pool (review 6309770193 #1): the anchor and
               // the breaker notification baseline are scoped to THIS
               // watchlist's pool, never the shared "ladder" pool.
-              this.ensureStartOfDayCapital(
-                group.dateKey,
-                baselineCapital ?? group.firstCapitalBefore,
+              //
+              // Per-day opening balance (review 6310298142 #6): an
+              // explicit per-date value wins; a scalar baseline applies
+              // to the first (earliest) day only; later days derive
+              // their opening from the previous day's anchor plus the
+              // pool PnL booked since — never the same scalar for every
+              // day of a midnight-spanning catch-up.
+              const anchorValue = this.resolveLadderDayAnchorValue(
+                group,
+                prevAnchor,
+                prevDateKey,
+                baselineCapital,
+                baselineByDate,
                 pool,
               );
+              this.ensureStartOfDayCapital(group.dateKey, anchorValue, pool);
               const baseline =
-                this.startOfDayCapitalValue(group.dateKey, pool) ??
-                group.firstCapitalBefore;
+                this.startOfDayCapitalValue(group.dateKey, pool) ?? anchorValue;
+              prevAnchor = baseline;
+              prevDateKey = group.dateKey;
               const id =
                 groups.length === 1
                   ? notificationId
@@ -3030,6 +3162,7 @@ export class PaperTradingRepositorySQLite implements PaperTradingRepositoryServi
                 groups.length === 1 ? breakerPnl : group.pnl,
                 baseline,
                 group.dateKey,
+                pool,
               );
               const row = this.breakerNotificationById(id);
               if (row !== null) committed.push(row);
@@ -3055,7 +3188,7 @@ export class PaperTradingRepositorySQLite implements PaperTradingRepositoryServi
       try: () => {
         const rows = this.db
           .query(
-            `SELECT id, realized_pnl_decimal, start_of_day_capital_decimal, date
+            `SELECT id, realized_pnl_decimal, start_of_day_capital_decimal, date, pool
              FROM breaker_notifications_pending
              ORDER BY rowid`,
           )
@@ -3064,12 +3197,14 @@ export class PaperTradingRepositorySQLite implements PaperTradingRepositoryServi
           realized_pnl_decimal: string;
           start_of_day_capital_decimal: string;
           date: string;
+          pool: string | null;
         }>;
         return rows.map((r) => ({
           id: r.id,
           realizedPnl: new Decimal(r.realized_pnl_decimal),
           startOfDayCapital: new Decimal(r.start_of_day_capital_decimal),
           date: r.date,
+          pool: r.pool === null || r.pool === "" ? undefined : r.pool,
         }));
       },
       catch: (err) =>
@@ -3388,18 +3523,20 @@ export class PaperTradingRepositorySQLite implements PaperTradingRepositoryServi
     realizedPnl: Decimal,
     startOfDayCapital: Decimal,
     dateKey: string,
+    pool?: string,
   ): void {
     this.db
       .query(
         `INSERT OR IGNORE INTO breaker_notifications_pending
-         (id, realized_pnl_decimal, start_of_day_capital_decimal, date, created_at)
-         VALUES (?, ?, ?, ?, ?)`,
+         (id, realized_pnl_decimal, start_of_day_capital_decimal, date, pool, created_at)
+         VALUES (?, ?, ?, ?, ?, ?)`,
       )
       .run(
         id,
         realizedPnl.toString(),
         startOfDayCapital.toString(),
         dateKey,
+        pool ?? null,
         new Date().toISOString(),
       );
   }
@@ -3488,6 +3625,7 @@ export class PaperTradingRepositorySQLite implements PaperTradingRepositoryServi
             trade.capitalAfter.minus(trade.capitalBefore),
             baseline,
             dateKey,
+            "grid",
           );
           committed = this.breakerNotificationById(trade.id);
         })();
