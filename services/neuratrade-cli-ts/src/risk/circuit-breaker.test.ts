@@ -568,17 +568,10 @@ describe("CircuitBreakerService", () => {
   it("inherits only migration-stamped halts, rejects inherited resets, fails closed on vanish, resets migrated rows by raw text", async () => {
     setSystemTime(new Date("2026-08-20T12:00:00.000Z"));
     try {
-      await inheritedMigrationHaltScenario();
-    } finally {
-      setSystemTime();
-    }
-  });
-
-  async function inheritedMigrationHaltScenario(): Promise<void> {
-    const db = freshDb();
-    const today = "2026-08-20";
-    // Pre-pool schema: date-only latch, REAL PnL -2, open.
-    db.exec(`
+      const db = freshDb();
+      const today = "2026-08-20";
+      // Pre-pool schema: date-only latch, REAL PnL -2, open.
+      db.exec(`
       CREATE TABLE risk_circuit_breaker (
         date TEXT PRIMARY KEY,
         daily_pnl REAL NOT NULL DEFAULT 0,
@@ -587,48 +580,44 @@ describe("CircuitBreakerService", () => {
         updated_at DATETIME NOT NULL
       );
     `);
-    db.query(
-      `INSERT INTO risk_circuit_breaker (date, daily_pnl, open, reason, updated_at)
+      db.query(
+        `INSERT INTO risk_circuit_breaker (date, daily_pnl, open, reason, updated_at)
        VALUES (?, -2, 1, 'legacy daily loss', datetime('now'))`,
-    ).run(today);
-    const cb = makeCircuitBreakerService(db, 2);
-    const pool =
-      "ladder-wl:ladder:bybit-futures:15m:1000:bybit-futures:BTC/USDT:USDT:15m";
-    // Stamped at migration → inherited by ladder pools same-day.
-    expect(await Effect.runPromise(cb.isOpen(pool))).toBe(true);
-    // Pool reset against the inherited latch: explicit rejection.
-    const resetResult = await Effect.runPromise(
-      Effect.result(cb.reset({ authorized: true, pool, by: "op" })),
-    );
-    expect(resetResult._tag).toBe("Failure");
-    if (resetResult._tag === "Failure") {
-      expect(resetResult.failure.reason).toContain("inherits");
+      ).run(today);
+      const cb = makeCircuitBreakerService(db, 2);
+      const pool =
+        "ladder-wl:ladder:bybit-futures:15m:1000:bybit-futures:BTC/USDT:USDT:15m";
+      // Stamped at migration → inherited by ladder pools same-day.
+      expect(await Effect.runPromise(cb.isOpen(pool))).toBe(true);
+      // Pool reset against the inherited latch: explicit rejection.
+      const resetResult = await Effect.runPromise(
+        Effect.result(cb.reset({ authorized: true, pool, by: "op" })),
+      );
+      expect(resetResult._tag).toBe("Failure");
+      if (resetResult._tag === "Failure") {
+        expect(resetResult.failure.reason).toContain("inherits");
+      }
+      expect(await Effect.runPromise(cb.isOpen(pool))).toBe(true);
+      // Inherited row vanishes after being observed → fail closed.
+      db.query(
+        "DELETE FROM risk_circuit_breaker WHERE date = ? AND pool = ''",
+      ).run(today);
+      const vanished = await Effect.runPromise(Effect.result(cb.isOpen(pool)));
+      expect(vanished._tag).toBe("Failure");
+      db.close();
+    } finally {
+      setSystemTime();
     }
-    expect(await Effect.runPromise(cb.isOpen(pool))).toBe(true);
-    // Inherited row vanishes after being observed → fail closed.
-    db.query(
-      "DELETE FROM risk_circuit_breaker WHERE date = ? AND pool = ''",
-    ).run(today);
-    const vanished = await Effect.runPromise(Effect.result(cb.isOpen(pool)));
-    expect(vanished._tag).toBe("Failure");
-    db.close();
-  }
+  });
 
   it("resets a migrated NULL-decimal row by binding its raw stored PnL text", async () => {
     // Clock pinned (review 6311806578 #11): a UTC rollover before the
     // reset would target the fresh day instead, leaving no audit row.
     setSystemTime(new Date("2026-08-20T12:00:00.000Z"));
     try {
-      await migratedRawTextResetScenario();
-    } finally {
-      setSystemTime();
-    }
-  });
-
-  async function migratedRawTextResetScenario(): Promise<void> {
-    const db = freshDb();
-    const today = "2026-08-20";
-    db.exec(`
+      const db = freshDb();
+      const today = "2026-08-20";
+      db.exec(`
       CREATE TABLE risk_circuit_breaker (
         date TEXT PRIMARY KEY,
         daily_pnl REAL NOT NULL DEFAULT 0,
@@ -637,21 +626,24 @@ describe("CircuitBreakerService", () => {
         updated_at DATETIME NOT NULL
       );
     `);
-    db.query(
-      `INSERT INTO risk_circuit_breaker (date, daily_pnl, open, reason, updated_at)
+      db.query(
+        `INSERT INTO risk_circuit_breaker (date, daily_pnl, open, reason, updated_at)
        VALUES (?, -2.0, 1, 'legacy daily loss', datetime('now'))`,
-    ).run(today);
-    const cb = makeCircuitBreakerService(db, 2);
-    // Migrated row: daily_pnl_decimal is NULL, REAL stores -2 → the
-    // stored text is "-2.0"; binding normalized "-2" would miss.
-    await Effect.runPromise(cb.reset({ authorized: true, by: "op" }));
-    expect(await Effect.runPromise(cb.isOpen())).toBe(false);
-    const audits = db
-      .query("SELECT cleared_by FROM risk_circuit_breaker_resets")
-      .all() as Array<{ cleared_by: string }>;
-    expect(audits).toHaveLength(1);
-    db.close();
-  }
+      ).run(today);
+      const cb = makeCircuitBreakerService(db, 2);
+      // Migrated row: daily_pnl_decimal is NULL, REAL stores -2 → the
+      // stored text is "-2.0"; binding normalized "-2" would miss.
+      await Effect.runPromise(cb.reset({ authorized: true, by: "op" }));
+      expect(await Effect.runPromise(cb.isOpen())).toBe(false);
+      const audits = db
+        .query("SELECT cleared_by FROM risk_circuit_breaker_resets")
+        .all() as Array<{ cleared_by: string }>;
+      expect(audits).toHaveLength(1);
+      db.close();
+    } finally {
+      setSystemTime();
+    }
+  });
 
   // Review 6311806578 #7/#8/#9: a failed stamp READ fails closed (never
   // "not stamped"); a scoped open=0 row created by a break-even exit
@@ -690,6 +682,19 @@ describe("CircuitBreakerService", () => {
       expect(await Effect.runPromise(cb.getReason(pool))).toBe(
         "legacy daily loss",
       );
+
+      // Review 6312080197 #16: the scoped row now EXISTS (closed,
+      // zero-PnL) — a scoped reset must still reject explicitly
+      // instead of reporting success while isOpen(pool) stays true
+      // via the inherited halt.
+      const scopedReset = await Effect.runPromise(
+        Effect.result(cb.reset({ authorized: true, pool, by: "op" })),
+      );
+      expect(scopedReset._tag).toBe("Failure");
+      if (scopedReset._tag === "Failure") {
+        expect(scopedReset.failure.reason).toContain("inherits");
+      }
+      expect(await Effect.runPromise(cb.isOpen(pool))).toBe(true);
 
       // #7: breaking the stamp read fails closed instead of reporting
       // "not stamped" (the scoped row above would otherwise read open).

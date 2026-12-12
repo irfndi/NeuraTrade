@@ -128,23 +128,44 @@ export function planLadderPortfolioRebalance(
 
 /**
  * Effective rebalance cap for one member under an explicit plan-
- * usability policy (review 6311806578 #12): a plan whose refresh was
- * DUE but deferred (incomplete balance coverage) is STALE — its caps
- * were derived from balances that no longer hold, so reusing them can
- * allow orders larger than the verified target. While stale, entries
- * are blocked outright (cap 0; exits are unaffected — they do not size
- * from this cap). A never-built plan (empty map) keeps the
- * pre-rebalance base sizing (undefined), and a rebuilt plan clears
- * staleness so its verified caps apply again.
+ * usability policy (review 6311806578 #12, corrected by review
+ * 6312080197 #1): a plan whose refresh was DUE but deferred
+ * (incomplete balance coverage) is STALE — its caps were derived from
+ * balances that no longer hold, so NEW ENTRIES must not size from
+ * them. But the cap also sizes held-rung close/unrealized PnL, and
+ * returning 0 zeroed that accounting. So the cap stays the plan's
+ * REAL stored percentage (held-position accounting, and any rung
+ * filled under it, keeps its true size) while staleness is carried
+ * separately via `ladderRebalanceEntriesBlocked` — the engine blocks
+ * seeding/fills from that flag and never from a zero cap. A
+ * never-built plan (empty map) keeps the pre-rebalance base sizing
+ * (undefined), and a rebuilt plan clears staleness so its verified
+ * caps apply to new entries again.
  */
 export function effectiveLadderRebalanceCap(
   plan: ReadonlyMap<string, LadderRebalancePlan>,
   stale: boolean,
   key: string,
 ): number | undefined {
+  void stale;
   if (plan.size === 0) return undefined;
-  if (stale) return 0;
   return plan.get(key)?.positionPct;
+}
+
+/**
+ * Whether a stale plan blocks NEW ENTRIES for `key` (review
+ * 6312080197 #1): true only while a built plan is stale. Held-rung
+ * exits are unaffected — the engine evaluates them with
+ * entriesBlocked set and sizes them from the rung's own persisted
+ * fraction / the real cap above.
+ */
+export function ladderRebalanceEntriesBlocked(
+  plan: ReadonlyMap<string, LadderRebalancePlan>,
+  stale: boolean,
+  key: string,
+): boolean {
+  void key;
+  return stale && plan.size > 0;
 }
 
 /**

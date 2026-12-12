@@ -350,19 +350,22 @@ class CircuitBreakerSQLite implements CircuitBreakerService {
     }
   }
 
-  private readRow(pool: string = ""): DailyBreakerRow | null {
+  private readRow(
+    pool: string = "",
+    date: string = todayKey(),
+  ): DailyBreakerRow | null {
     const row = this.db
       .query(
         `SELECT COALESCE(daily_pnl_decimal, CAST(daily_pnl AS TEXT)) AS total_value, open, reason
          FROM risk_circuit_breaker WHERE date = ? AND pool = ?`,
       )
-      .get(todayKey(), pool) as {
+      .get(date, pool) as {
       total_value: string;
       open: number;
       reason: string;
     } | null;
     if (!row) return null;
-    this.observedRowKeys.add(`${todayKey()}|${pool}`);
+    this.observedRowKeys.add(`${date}|${pool}`);
     const dailyPnlDecimal = new Decimal(row.total_value);
     return {
       dailyPnl: dailyPnlDecimal.toNumber(),
@@ -419,7 +422,7 @@ class CircuitBreakerSQLite implements CircuitBreakerService {
       return null;
     }
     if (!this.legacyHaltStamped(date)) return null;
-    const legacy = this.readRow("");
+    const legacy = this.readRow("", date);
     if (legacy !== null && legacy.open) {
       return `ladder pool ${pool} inherits an open migration-time unscoped halt (${legacy.reason}); a pool-scoped reset cannot clear an inherited latch — reset the unscoped breaker explicitly`;
     }
@@ -430,53 +433,62 @@ class CircuitBreakerSQLite implements CircuitBreakerService {
   }
 
   private readRowEffective(pool: string = ""): DailyBreakerRow | null {
-    const scoped = this.readRow(pool);
-    if (scoped !== null) {
-      // A scoped row must never mask an active migration halt (review
-      // 6311806578 #8): a break-even exit booked while the inherited
-      // latch was open creates this pool's row with open=0, and returning
-      // it directly would re-admit entries without a reset. The
-      // effective latch is scoped-latch OR stamped-legacy-latch; the
-      // scoped row still reports its own PnL/reason when it is the one
-      // halting.
-      if (
-        scoped.open ||
-        !(pool.startsWith("ladder:") || pool.startsWith("ladder-wl:"))
-      ) {
-        return scoped;
+    // ONE snapshot, ONE date (review 6312080197 #15): the scoped row,
+    // the migration stamp and the legacy row are read inside a single
+    // read transaction, so a concurrent reset+new-loss on another
+    // connection can never be misread as a migration halt (old stamp
+    // + new latch). Errors (incl. stamp-read failures) propagate to
+    // the CircuitBreakerError handlers — fail closed.
+    const date = todayKey();
+    return this.db.transaction((): DailyBreakerRow | null => {
+      const scoped = this.readRow(pool, date);
+      if (scoped !== null) {
+        // A scoped row must never mask an active migration halt (review
+        // 6311806578 #8): a break-even exit booked while the inherited
+        // latch was open creates this pool's row with open=0, and returning
+        // it directly would re-admit entries without a reset. The
+        // effective latch is scoped-latch OR stamped-legacy-latch; the
+        // scoped row still reports its own PnL/reason when it is the one
+        // halting.
+        if (
+          scoped.open ||
+          !(pool.startsWith("ladder:") || pool.startsWith("ladder-wl:"))
+        ) {
+          return scoped;
+        }
+        if (!this.legacyHaltStamped(date)) return scoped;
+        const legacy = this.readRow("", date);
+        if (legacy === null && this.rowVanished("")) {
+          throw new Error(
+            "inherited unscoped circuit-breaker row was observed earlier and has vanished; failing closed",
+          );
+        }
+        if (legacy === null || !legacy.open) return scoped;
+        return { ...scoped, open: true, reason: legacy.reason };
       }
-      if (!this.legacyHaltStamped()) return scoped;
-      const legacy = this.readRow("");
-      if (legacy === null && this.rowVanished("")) {
+      if (this.rowVanished(pool)) {
         throw new Error(
-          "inherited unscoped circuit-breaker row was observed earlier and has vanished; failing closed",
+          "today's circuit-breaker row was observed earlier and has vanished; failing closed",
         );
       }
-      if (legacy === null || !legacy.open) return scoped;
-      return { ...scoped, open: true, reason: legacy.reason };
-    }
-    if (this.rowVanished(pool)) {
-      throw new Error(
-        "today's circuit-breaker row was observed earlier and has vanished; failing closed",
-      );
-    }
-    if (pool.startsWith("ladder:") || pool.startsWith("ladder-wl:")) {
-      // Migration-time fallback only (review 6311517190 #8): ordinary
-      // post-upgrade unscoped activity is never inherited.
-      if (!this.legacyHaltStamped()) return null;
-      const legacy = this.readRow("");
-      if (legacy === null && this.rowVanished("")) {
-        // The inherited row was observed earlier and has since
-        // disappeared (review 6311517190 #13): fail closed exactly
-        // like a vanished scoped row. A genuinely unobserved day
-        // (never read in this process) keeps open=false below.
-        throw new Error(
-          "inherited unscoped circuit-breaker row was observed earlier and has vanished; failing closed",
-        );
+      if (pool.startsWith("ladder:") || pool.startsWith("ladder-wl:")) {
+        // Migration-time fallback only (review 6311517190 #8): ordinary
+        // post-upgrade unscoped activity is never inherited.
+        if (!this.legacyHaltStamped(date)) return null;
+        const legacy = this.readRow("", date);
+        if (legacy === null && this.rowVanished("")) {
+          // The inherited row was observed earlier and has since
+          // disappeared (review 6311517190 #13): fail closed exactly
+          // like a vanished scoped row. A genuinely unobserved day
+          // (never read in this process) keeps open=false below.
+          throw new Error(
+            "inherited unscoped circuit-breaker row was observed earlier and has vanished; failing closed",
+          );
+        }
+        return legacy;
       }
-      return legacy;
-    }
-    return null;
+      return null;
+    })();
   }
 
   recordTradeResult(
@@ -636,6 +648,15 @@ class CircuitBreakerSQLite implements CircuitBreakerService {
             this.db.exec("COMMIT");
             return;
           }
+          // Review 6312080197 #16: a scoped row existing (even closed,
+          // even zero-PnL) does not end the inquiry — while the pool
+          // inherits an open migration halt, isOpen(pool) stays true,
+          // so a scoped reset must REJECT explicitly here instead of
+          // reporting success (or clearing only the scoped latch)
+          // with that halt still effective. The explicit unscoped
+          // reset is the operation that retires the inherited halt.
+          const inheritedError = this.inheritedLadderHaltError(pool, date);
+          if (inheritedError !== null) throw new Error(inheritedError);
           if (existing.open && options?.authorized !== true) {
             throw new Error(
               "breaker is open; a mid-day reset requires authorized: true so the halt stays auditable",

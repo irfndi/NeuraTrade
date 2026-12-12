@@ -3,6 +3,7 @@ import { money } from "../utils/money.js";
 import {
   allocateLadderPortfolioCapital,
   effectiveLadderRebalanceCap,
+  ladderRebalanceEntriesBlocked,
   missingLadderBookedMembers,
   planLadderPortfolioRebalance,
   summarizeLadderPortfolio,
@@ -155,13 +156,15 @@ describe("ladder shared portfolio", () => {
     expect(plans.get("GPS")?.positionPct).toBeCloseTo(48.0769, 3);
   });
 
-  // Review 6311806578 #12: a DUE refresh deferred by incomplete
-  // coverage expires the existing plan — its stale caps must NOT size
-  // entries (they can exceed the verified target once a missing
-  // member's balance moved). Entries block at cap 0 until coverage
-  // returns and a fresh plan rebuilds; a never-built plan keeps base
-  // sizing.
-  it("blocks entries at cap 0 while a due rebalance plan is stale", () => {
+  // Review 6311806578 #12, corrected by review 6312080197 #1: a DUE
+  // refresh deferred by incomplete coverage expires the existing
+  // plan — its stale caps must NOT size NEW entries (they can exceed
+  // the verified target once a missing member's balance moved).
+  // Entries block via the SEPARATE entriesBlocked flag until coverage
+  // returns and a fresh plan rebuilds; the cap itself keeps the
+  // plan's REAL stored percentage so held-rung close/unrealized PnL
+  // never zeroes. A never-built plan keeps base sizing.
+  it("blocks entries via flag (not cap 0) while a due rebalance plan is stale", () => {
     const entries = [{ key: "A" }, { key: "B" }];
     const plan = planLadderPortfolioRebalance(
       entries,
@@ -172,12 +175,17 @@ describe("ladder shared portfolio", () => {
     );
     // Usable plan: verified caps apply (100% each at equal balances).
     expect(effectiveLadderRebalanceCap(plan, false, "B")).toBe(100);
-    // Stale (due refresh deferred, e.g. A evicted at $400): NOT the old
-    // 100% cap, and NOT uncapped either — entries blocked at 0.
-    expect(effectiveLadderRebalanceCap(plan, true, "B")).toBe(0);
-    expect(effectiveLadderRebalanceCap(plan, true, "A")).toBe(0);
+    expect(ladderRebalanceEntriesBlocked(plan, false, "B")).toBe(false);
+    // Stale (due refresh deferred, e.g. A evicted at $400): the REAL
+    // stored cap still sizes held positions (100, never 0), while new
+    // entries are blocked by the flag.
+    expect(effectiveLadderRebalanceCap(plan, true, "B")).toBe(100);
+    expect(effectiveLadderRebalanceCap(plan, true, "A")).toBe(100);
+    expect(ladderRebalanceEntriesBlocked(plan, true, "B")).toBe(true);
+    expect(ladderRebalanceEntriesBlocked(plan, true, "A")).toBe(true);
     // Coverage returns with A's new balance: rebuilt plan caps B at
-    // target 600/800 = 75% (the CR scenario's correct value).
+    // target 600/800 = 75% (the CR scenario's correct value) and the
+    // entry block clears.
     const rebuilt = planLadderPortfolioRebalance(
       entries,
       new Map([
@@ -186,8 +194,10 @@ describe("ladder shared portfolio", () => {
       ]),
     );
     expect(effectiveLadderRebalanceCap(rebuilt, false, "B")).toBe(75);
-    // Never-built plan: base sizing (no cap), stale flag irrelevant.
+    expect(ladderRebalanceEntriesBlocked(rebuilt, false, "B")).toBe(false);
+    // Never-built plan: base sizing (no cap), no entry block.
     expect(effectiveLadderRebalanceCap(new Map(), true, "B")).toBeUndefined();
     expect(effectiveLadderRebalanceCap(new Map(), false, "B")).toBeUndefined();
+    expect(ladderRebalanceEntriesBlocked(new Map(), true, "B")).toBe(false);
   });
 });

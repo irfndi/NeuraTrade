@@ -157,6 +157,8 @@ interface LadderRungJson {
    *  restart retry resends the SAME prices, never recomputed ones. */
   readonly bracketTakeProfit?: number;
   readonly bracketStopLoss?: number;
+  /** Entry-time position fraction (review 6312080197 #1). */
+  readonly positionFraction?: number;
 }
 
 /**
@@ -189,6 +191,21 @@ interface LadderStateJson {
   readonly conservativeIntrabar?: boolean;
   readonly lastTimestamp: string | null;
   readonly updatedAt: string;
+  /** Reseed generation (review 6312080197 #8); absent on legacy rows. */
+  readonly stateGeneration?: number;
+  readonly generationStartedAt?: string;
+}
+
+/** Decoded generation fields of a persisted ladder state row. */
+const LadderGenerationJsonSchema = S.Struct({
+  stateGeneration: S.optional(S.Finite),
+  generationStartedAt: S.optional(S.String),
+});
+
+/** Current reseed generation of one member (review 6312080197 #8). */
+interface LadderMemberGeneration {
+  readonly generation: number;
+  readonly startedAt?: string;
 }
 
 /**
@@ -1136,6 +1153,16 @@ CREATE TABLE IF NOT EXISTS ladder_paper_state (
   state_json TEXT NOT NULL,
   updated_at DATETIME NOT NULL,
   PRIMARY KEY (exchange, symbol, timeframe)
+);
+
+CREATE TABLE IF NOT EXISTS ladder_member_pnl_checkpoint (
+  pool TEXT NOT NULL,
+  exchange TEXT NOT NULL,
+  symbol TEXT NOT NULL,
+  timeframe TEXT NOT NULL,
+  generation INTEGER NOT NULL DEFAULT 0,
+  pnl_decimal TEXT NOT NULL,
+  PRIMARY KEY (pool, exchange, symbol, timeframe, generation)
 );
 
 CREATE TABLE IF NOT EXISTS ladder_paper_portfolio_member (
@@ -2680,6 +2707,7 @@ export class PaperTradingRepositorySQLite implements PaperTradingRepositoryServi
             bracketPending: r.bracketPending,
             bracketTakeProfit: r.bracketTakeProfit,
             bracketStopLoss: r.bracketStopLoss,
+            positionFraction: r.positionFraction,
           })),
           shortRungs: parsed.shortRungs.map((r) => ({
             rungIndex: r.rungIndex,
@@ -2697,6 +2725,7 @@ export class PaperTradingRepositorySQLite implements PaperTradingRepositoryServi
             bracketPending: r.bracketPending,
             bracketTakeProfit: r.bracketTakeProfit,
             bracketStopLoss: r.bracketStopLoss,
+            positionFraction: r.positionFraction,
           })),
           longBase: parsed.longBase,
           shortBase: parsed.shortBase,
@@ -2715,6 +2744,8 @@ export class PaperTradingRepositorySQLite implements PaperTradingRepositoryServi
             ? new Date(parsed.lastTimestamp)
             : null,
           updatedAt: new Date(parsed.updatedAt),
+          stateGeneration: parsed.stateGeneration,
+          generationStartedAt: parsed.generationStartedAt,
         };
       },
       catch: (err) =>
@@ -2998,12 +3029,14 @@ export class PaperTradingRepositorySQLite implements PaperTradingRepositoryServi
     return undefined;
   }
 
-  /** Insert one ladder trade row (idempotent). Caller supplies the transaction. */
+  /** Insert one ladder trade row (idempotent). Caller supplies the
+   *  transaction. Returns true when the row was actually inserted
+   *  (checkpoint maintenance must not double-count replays). */
   private insertLadderTradeRow(
     trade: LadderPaperTrade,
     bookingPool: string = "ladder",
-  ): void {
-    this.db
+  ): boolean {
+    const result = this.db
       .query(
         `INSERT OR IGNORE INTO ladder_paper_trades
          (id, exchange, symbol, timeframe, side, rung_index,
@@ -3021,6 +3054,75 @@ export class PaperTradingRepositorySQLite implements PaperTradingRepositoryServi
          VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
       )
       .run(...ladderTradeRow(trade, bookingPool));
+    return result.changes > 0;
+  }
+
+  /** Current reseed generation for one member triple (review
+   *  6312080197 #8): from its persisted state row; 0 when no row or a
+   *  legacy row without the fields. */
+  private ladderMemberGeneration(
+    member: LadderPoolSnapshotMember,
+  ): LadderMemberGeneration {
+    const fallback: LadderMemberGeneration = { generation: 0 };
+    try {
+      const row = this.db
+        .query(
+          `SELECT state_json FROM ladder_paper_state
+           WHERE exchange = ? AND symbol = ? AND timeframe = ?`,
+        )
+        .get(member.exchange, member.symbol, member.timeframe) as {
+        state_json: string;
+      } | null;
+      if (row === null) return fallback;
+      const decoded = S.decodeUnknownOption(LadderGenerationJsonSchema)(
+        JSON.parse(row.state_json) as unknown,
+      );
+      if (decoded._tag === "None") return fallback;
+      return {
+        generation: decoded.value.stateGeneration ?? 0,
+        startedAt: decoded.value.generationStartedAt,
+      };
+    } catch {
+      return fallback;
+    }
+  }
+
+  /** Increment one member's exact PnL checkpoint (review 6312080197
+   *  #13): maintained inside the booking transaction so snapshot
+   *  reads are O(1) per member instead of re-summing every historical
+   *  close. Caller supplies the transaction. */
+  private bumpLadderMemberCheckpoint(
+    pool: string,
+    trade: LadderPaperTrade,
+    generation: number,
+  ): void {
+    const existing = this.db
+      .query(
+        `SELECT pnl_decimal FROM ladder_member_pnl_checkpoint
+         WHERE pool = ? AND exchange = ? AND symbol = ? AND timeframe = ? AND generation = ?`,
+      )
+      .get(pool, trade.exchange, trade.symbol, trade.timeframe, generation) as {
+      pnl_decimal: string;
+    } | null;
+    const total = (
+      existing === null ? money(0) : new Decimal(existing.pnl_decimal)
+    ).plus(trade.pnl);
+    this.db
+      .query(
+        `INSERT INTO ladder_member_pnl_checkpoint
+           (pool, exchange, symbol, timeframe, generation, pnl_decimal)
+         VALUES (?, ?, ?, ?, ?, ?)
+         ON CONFLICT(pool, exchange, symbol, timeframe, generation)
+         DO UPDATE SET pnl_decimal = excluded.pnl_decimal`,
+      )
+      .run(
+        pool,
+        trade.exchange,
+        trade.symbol,
+        trade.timeframe,
+        generation,
+        total.toString(),
+      );
   }
 
   /**
@@ -3167,17 +3269,28 @@ export class PaperTradingRepositorySQLite implements PaperTradingRepositoryServi
    * split capital and PnL across two committed states. Undefined when
    * any member capital is unverifiable.
    */
-  /** All-time booked PnL for ONE member triple, any booking pool. */
+  /** Booked PnL for ONE member triple, any booking pool, bounded to
+   *  the CURRENT reseed generation (review 6312080197 #8/#13): legacy
+   *  (generation 0) reads stay all-time — unavoidable without a
+   *  boundary — while a reseeded member fetches only rows booked
+   *  since its generation start (the closed_at/symbol indexes bound
+   *  the scan), preserving the exact Decimal reduction over the
+   *  TEXT decimal column. */
   private ladderMemberPnlAllPools(member: LadderPoolSnapshotMember): Decimal {
+    const { generation, startedAt } = this.ladderMemberGeneration(member);
+    const bounded = generation > 0 && startedAt !== undefined;
     const rows = this.db
       .query(
         `SELECT COALESCE(pnl_decimal, CAST(pnl AS TEXT)) AS pnl_value
          FROM ladder_paper_trades
-         WHERE exchange = ? AND symbol = ? AND timeframe = ?`,
+         WHERE exchange = ? AND symbol = ? AND timeframe = ?${bounded ? " AND closed_at >= ?" : ""}`,
       )
-      .all(member.exchange, member.symbol, member.timeframe) as Array<{
-      pnl_value: string;
-    }>;
+      .all(
+        member.exchange,
+        member.symbol,
+        member.timeframe,
+        ...(bounded ? [startedAt] : []),
+      ) as Array<{ pnl_value: string }>;
     return rows.reduce(
       (total, row) => total.plus(new Decimal(row.pnl_value)),
       money(0),
@@ -3208,25 +3321,50 @@ export class PaperTradingRepositorySQLite implements PaperTradingRepositoryServi
     return base.plus(this.ladderMemberPnlInPool(pool, member));
   }
 
-  /** All-time booked PnL for one member under THIS pool's filter. */
+  /** Booked PnL for one member under THIS pool's filter, CURRENT
+   *  GENERATION only, exact Decimal (review 6312080197 #8/#13).
+   *
+   *  Hot path: the checkpoint maintained in the booking transaction
+   *  (O(1), no row scan). Legacy fallback (no checkpoint row — trades
+   *  booked before checkpoints existed, or none booked yet under this
+   *  generation): a generation-bounded fetch — all-time only for
+   *  generation 0, `closed_at >= generationStartedAt` after a reseed,
+   *  so pre-reseed retained trades never re-enter the reset balance
+   *  and the scan shrinks to the current generation's rows. */
   private ladderMemberPnlInPool(
     pool: string,
     member: LadderPoolSnapshotMember,
   ): Decimal {
+    const { generation, startedAt } = this.ladderMemberGeneration(member);
+    const checkpoint = this.db
+      .query(
+        `SELECT pnl_decimal FROM ladder_member_pnl_checkpoint
+         WHERE pool = ? AND exchange = ? AND symbol = ? AND timeframe = ? AND generation = ?`,
+      )
+      .get(
+        pool,
+        member.exchange,
+        member.symbol,
+        member.timeframe,
+        generation,
+      ) as { pnl_decimal: string } | null;
+    if (checkpoint !== null) return new Decimal(checkpoint.pnl_decimal);
     const filter = ladderMemberFilter(pool, [member]);
+    const bounded = generation > 0 && startedAt !== undefined;
     // Triple restriction first: the filter's booking_pool branch alone
     // would count every pool trade for every member.
     const rows = this.db
       .query(
         `SELECT COALESCE(pnl_decimal, CAST(pnl AS TEXT)) AS pnl_value
          FROM ladder_paper_trades
-         WHERE exchange = ? AND symbol = ? AND timeframe = ? AND ${filter.clause}`,
+         WHERE exchange = ? AND symbol = ? AND timeframe = ? AND ${filter.clause}${bounded ? " AND closed_at >= ?" : ""}`,
       )
       .all(
         member.exchange,
         member.symbol,
         member.timeframe,
         ...filter.params,
+        ...(bounded ? [startedAt] : []),
       ) as Array<{
       pnl_value: string;
     }>;
@@ -3568,7 +3706,27 @@ export class PaperTradingRepositorySQLite implements PaperTradingRepositoryServi
           // capital in the same transaction (PR #490 finding 4, extended
           // per-day by re-review finding 4).
           this.anchorLadderTradeDays(trades);
-          for (const trade of trades) this.insertLadderTradeRow(trade);
+          for (const trade of trades) {
+            if (!this.insertLadderTradeRow(trade)) continue;
+            // Legacy booking path (pool "ladder"): keep checkpoints in
+            // step for every pool that tracks this member (review
+            // 6312080197 #13) — the pool filter counts these rows for
+            // watchlist pools too. Generation is the member's current.
+            const generation = this.ladderMemberGeneration(trade).generation;
+            const pools = (
+              this.db
+                .query(
+                  `SELECT DISTINCT pool FROM ladder_member_pnl_checkpoint
+                   WHERE exchange = ? AND symbol = ? AND timeframe = ?`,
+                )
+                .all(trade.exchange, trade.symbol, trade.timeframe) as Array<{
+                pool: string;
+              }>
+            ).map((r) => r.pool);
+            for (const p of pools.length > 0 ? pools : ["ladder"]) {
+              this.bumpLadderMemberCheckpoint(p, trade, generation);
+            }
+          }
         })();
       },
       catch: (err) =>
@@ -3752,8 +3910,13 @@ export class PaperTradingRepositorySQLite implements PaperTradingRepositoryServi
               this.tradeExistsInTx("ladder_paper_trades", t.id),
             );
           if (!alreadyBooked) {
+            const generation = state.stateGeneration ?? 0;
             for (const trade of trades) {
-              this.insertLadderTradeRow(trade, pool);
+              // Checkpoint inside the SAME transaction (review
+              // 6312080197 #13): only rows actually inserted count.
+              if (this.insertLadderTradeRow(trade, pool)) {
+                this.bumpLadderMemberCheckpoint(pool, trade, generation);
+              }
             }
             this.upsertLadderStateRow(state);
           }

@@ -4363,6 +4363,107 @@ describe("PaperTradingRepositorySQLite", () => {
     db.close();
   });
 
+  // Review 6312080197 #8/#13: after a flat reseed to fresh capital
+  // (generation bump), retained pre-reseed trades must NOT be added
+  // to the reset balance — snapshot derivation is keyed to the
+  // current state generation (checkpoint maintained at booking,
+  // generation-bounded fallback), while pre-reseed gains still count
+  // before any reseed.
+  it("does not add pre-reseed PnL to a reseeded member's snapshot balance", async () => {
+    const db = new Database(":memory:");
+    const repository = new PaperTradingRepositorySQLite(db);
+    await Effect.runPromise(repository.ensureTables());
+    const pool =
+      "ladder-wl:ladder:bybit-futures:15m:1000:bybit-futures:BTC/USDT:USDT:15m";
+    const members = [
+      {
+        exchange: "bybit-futures",
+        symbol: "BTC/USDT:USDT",
+        timeframe: "15m",
+        fallbackCapital: money("1000"),
+      },
+    ];
+    const snapshot = (dateKey: string) =>
+      Effect.runPromise(
+        repository.getLadderPoolSnapshot!(pool, members, dateKey),
+      );
+    const opts = {
+      exchange: "bybit-futures",
+      symbol: "BTC/USDT:USDT",
+      timeframe: "15m",
+      rungs: 2,
+      gridStepPct: 1,
+      gridMaxGrids: 5,
+      gridPauseAfterLossBars: 0,
+      feePct: 0.05,
+      slippageBps: 0,
+      initialCapital: 1000,
+      trendFilterPeriod: 0,
+      leverage: 1,
+    };
+    const closedAt = new Date("2026-08-21T00:15:00.000Z");
+    const state = {
+      ...freshLadderState(opts),
+      capital: money("1100"),
+      lastTimestamp: closedAt,
+      updatedAt: closedAt,
+    };
+    await Effect.runPromise(
+      repository.recordLadderClose(
+        state,
+        [
+          {
+            id: "pre-reseed-gain",
+            exchange: "bybit-futures",
+            symbol: "BTC/USDT:USDT",
+            timeframe: "15m",
+            side: "long",
+            rungIndex: 1,
+            entryPrice: money("100"),
+            exitPrice: money("110"),
+            capitalBefore: money("1000"),
+            capitalAfter: money("1100"),
+            pnl: money("100"),
+            pnlPct: money("10"),
+            exitReason: "target",
+            openedAt: new Date("2026-08-21T00:00:00.000Z"),
+            closedAt,
+          },
+        ],
+        money("100"),
+        "ladder:pre-reseed-gain",
+        undefined,
+        undefined,
+        pool,
+        new Map([["2026-08-21", money("1000")]]),
+      ),
+    );
+    // No reseed yet: the gain counts (1100 capital, yesterday's open 1000).
+    const before = await snapshot("2026-08-21");
+    expect(before?.capital.toString()).toBe("1100");
+    expect(before?.openingCapital.toString()).toBe("1000");
+    // Flat reseed to fresh 1000 under generation 1 (what
+    // loadLadderState writes on a config mismatch while flat).
+    const reseededAt = new Date("2026-08-22T00:00:00.000Z");
+    await Effect.runPromise(
+      repository.saveLadderState({
+        ...freshLadderState(opts),
+        capital: money("1000"),
+        peakCapital: money("1000"),
+        stateGeneration: 1,
+        generationStartedAt: reseededAt.toISOString(),
+        updatedAt: reseededAt,
+      }),
+    );
+    // Today (2026-08-22): neither capital nor opening may include
+    // the retained +100 from before the reseed (the 1101 bug).
+    const after = await snapshot("2026-08-22");
+    expect(after?.capital.toString()).toBe("1000");
+    expect(after?.pnlOnOrAfter.toString()).toBe("0");
+    expect(after?.openingCapital.toString()).toBe("1000");
+    db.close();
+  });
+
   // Review 6311806578 #1: cash and PnL must come from the SAME pool. A
   // BTC-only watchlist books a −100 loss on the shared BTC state
   // partition; the BTC+ETH watchlist's snapshot (capital AND opening)

@@ -300,6 +300,15 @@ export interface LadderPaperRungState {
    */
   readonly bracketTakeProfit?: number;
   readonly bracketStopLoss?: number;
+  /**
+   * Position fraction (0..1 of capital for the whole ladder) in force when
+   * this rung FILLED. Held-rung realized/unrealized PnL sizes from this
+   * persisted value, never from the CURRENT maxPositionPct cap — a later
+   * cap of 0 (stale rebalance plan) must not zero a held rung's PnL.
+   * Absent on legacy rungs filled before this field existed (callers fall
+   * back to the current options fraction).
+   */
+  readonly positionFraction?: number;
 }
 
 /**
@@ -339,6 +348,16 @@ export interface LadderPaperState {
   /** Timestamp of the last processed candle (replay bookkeeping). */
   readonly lastTimestamp: Date | null;
   readonly updatedAt: Date;
+  /**
+   * Reseed generation (0 = original seeding). Incremented when a flat
+   * config-mismatch reseed replaces this state with fresh capital while
+   * historical trades are retained: pool-snapshot derivation must only
+   * count PnL booked under the CURRENT generation, or pre-reseed gains
+   * would be added to the reset balance. Absent on legacy rows (= 0).
+   */
+  readonly stateGeneration?: number;
+  /** ISO timestamp when the current generation was seeded. */
+  readonly generationStartedAt?: string;
 }
 
 /**

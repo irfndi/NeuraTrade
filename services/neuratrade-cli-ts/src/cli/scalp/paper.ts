@@ -77,6 +77,7 @@ import {
 import {
   allocateLadderPortfolioCapital,
   effectiveLadderRebalanceCap,
+  ladderRebalanceEntriesBlocked,
   missingLadderBookedMembers,
   planLadderPortfolioRebalance,
   type LadderRebalancePlan,
@@ -2021,11 +2022,14 @@ function paperTradeProgram(args: PaperTradeArgs) {
         .filter((key) => !ladderLiveCapital.has(key));
       if (missing.length > 0) {
         // An existing plan is now EXPIRED (review 6311806578 #12): mark
-        // it stale so entries block (cap 0) instead of reusing caps
-        // derived from balances that no longer hold; exits stay open.
+        // it stale so NEW ENTRIES block via the separate entriesBlocked
+        // flag (review 6312080197 #1) instead of reusing caps derived
+        // from balances that no longer hold. The stored cap still
+        // sizes held-rung PnL (it is the REAL position pct); exits
+        // stay open.
         if (ladderRebalancePlan.size > 0) ladderRebalanceStale = true;
         return [
-          `[${new Date().toISOString()}] REBALANCE SKIPPED: ${missing.length}/${ladderPortfolioRows.length} member(s) missing live capital (${missing.join(", ")}); ${ladderRebalanceStale ? "stale plan caps NOT applied — entries blocked until full coverage returns, exits available" : "no prior plan to expire"}`,
+          `[${new Date().toISOString()}] REBALANCE SKIPPED: ${missing.length}/${ladderPortfolioRows.length} member(s) missing live capital (${missing.join(", ")}); ${ladderRebalanceStale ? "stale plan — entries blocked until full coverage returns, exits available" : "no prior plan to expire"}`,
         ];
       }
       const plan = planLadderPortfolioRebalance(
@@ -2046,6 +2050,15 @@ function paperTradeProgram(args: PaperTradeArgs) {
     };
     const ladderRebalanceCapFor = (key: string): number | undefined =>
       effectiveLadderRebalanceCap(
+        ladderRebalancePlan,
+        ladderRebalanceStale,
+        key,
+      );
+    // Stale-plan entry block (review 6312080197 #1), separate from the
+    // cap above: while stale, the engine admits no new entries but
+    // held rungs keep exiting at real sizing.
+    const ladderRebalanceBlockedFor = (key: string): boolean =>
+      ladderRebalanceEntriesBlocked(
         ladderRebalancePlan,
         ladderRebalanceStale,
         key,
@@ -2280,6 +2293,7 @@ function paperTradeProgram(args: PaperTradeArgs) {
       gridParams?: WatchlistEntry["gridParams"],
       allocatedCapital?: Decimal,
       positionPctCap?: number,
+      rebalanceEntriesBlocked?: boolean,
     ): LadderPaperTradingOptions => {
       const resolvedLadderExchange = resolveFuturesMarketExchange(
         exchange,
@@ -2361,6 +2375,10 @@ function paperTradeProgram(args: PaperTradeArgs) {
           basePositionPct,
           positionPctCap,
         ),
+        // Stale rebalance plan (review 6312080197 #1): block new
+        // entries via this flag only — maxPositionPct above keeps the
+        // REAL cap so held-rung PnL never zeroes.
+        entriesBlocked: rebalanceEntriesBlocked === true ? true : undefined,
         // Keep gross market exposure bounded separately from the collateral
         // cap enforced by RiskGuard. The latter is leverage-aware; this cap is
         // not, so a future leverage change cannot silently expand notional.
@@ -2505,6 +2523,7 @@ function paperTradeProgram(args: PaperTradeArgs) {
               input.entry.gridParams,
               input.allocatedCapital,
               ladderRebalanceCapFor(input.entryKey),
+              ladderRebalanceBlockedFor(input.entryKey),
             ),
           );
         }
