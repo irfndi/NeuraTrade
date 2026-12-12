@@ -421,12 +421,17 @@ function openFlowTrade(
     // as a 12% drawdown. Seeded from configured capital only for a genuinely
     // new account (no persisted state row / no peak); a legacy row without
     // a peak falls back to its own capital, never to the config constant.
-    const peakDec = Decimal.max(
+    // Compare EXACT values only (#14): the rounded numeric mirror of
+    // capital (1000.000000006 -> 1000.00000001 via toNumber) must never
+    // raise the persisted high-water mark above what was ever reached.
+    // Numeric fields are fallbacks only when the exact form is absent.
+    const previousPeakDec =
       state.peakCapitalDecimal !== undefined
         ? money(state.peakCapitalDecimal)
-        : money(state.peakCapital ?? accountCapital),
-      money(accountCapital),
-    );
+        : state.peakCapital !== undefined
+          ? money(state.peakCapital)
+          : accountCapitalDec;
+    const peakDec = Decimal.max(previousPeakDec, accountCapitalDec);
 
     yield* riskGuard.check({
       isLive: opts.isLive,
@@ -787,8 +792,23 @@ function flowFillTimestamp(fill: FuturesOrderFill): Date {
   return !Number.isNaN(fill.timestamp.getTime()) ? fill.timestamp : new Date();
 }
 
-function validFlowRecoverySemantics(decoded: FlowRecoveryDecoded): boolean {
-  const t = decoded.trade;
+function flowRecoveryKeyMatches(
+  exchange: string,
+  symbol: string,
+  expectedExchange?: string,
+  expectedSymbol?: string,
+): boolean {
+  if (expectedExchange !== undefined && exchange !== expectedExchange) {
+    return false;
+  }
+  return expectedSymbol === undefined || symbol === expectedSymbol;
+}
+
+function validFlowRecoveryTrade(
+  t: FlowRecoveryDecoded["trade"],
+  expectedExchange?: string,
+  expectedSymbol?: string,
+): boolean {
   if (t.side !== "LONG" && t.side !== "SHORT") return false;
   if (t.qty <= 0) return false;
   if (
@@ -798,25 +818,85 @@ function validFlowRecoverySemantics(decoded: FlowRecoveryDecoded): boolean {
   ) {
     return false;
   }
-  if (decoded.kind !== "partial") return true;
-  const held = decoded.heldState;
-  return (
-    held !== undefined &&
-    held.exchange === t.exchange &&
-    held.symbol === t.symbol &&
-    held.qty !== undefined &&
-    held.qty !== null &&
-    held.qty >= 0 &&
-    (held.side === "LONG" || held.side === "SHORT")
+  // Binding (#15): the payload must belong to the account that owns the
+  // recovery row — a structurally valid trade for another symbol must
+  // never book here or flatten this symbol's position.
+  return flowRecoveryKeyMatches(
+    t.exchange,
+    t.symbol,
+    expectedExchange,
+    expectedSymbol,
   );
 }
 
-function parseFlowRecoveryPayload(payload: string): FlowRecoveryPayload | null {
+function usableFlowProtection(value: number | null | undefined): boolean {
+  return (
+    value !== undefined && value !== null && Number.isFinite(value) && value > 0
+  );
+}
+
+function validFlowRecoveryHeldState(
+  decoded: FlowRecoveryDecoded,
+  expectedExchange?: string,
+  expectedSymbol?: string,
+): boolean {
+  const t = decoded.trade;
+  const held = decoded.heldState;
+  if (held === undefined) return false;
+  if (held.exchange !== t.exchange || held.symbol !== t.symbol) return false;
+  if (
+    !flowRecoveryKeyMatches(
+      held.exchange,
+      held.symbol,
+      expectedExchange,
+      expectedSymbol,
+    )
+  ) {
+    return false;
+  }
+  if (held.qty === undefined || held.qty === null || held.qty < 0) return false;
+  if (held.side !== "LONG" && held.side !== "SHORT") return false;
+  // Held protection (#14): a remaining position (qty > 0) needs a usable
+  // stop AND exit deadline — a null stop never triggers and a null
+  // deadline disables the time exit, stranding the venue position.
+  if (held.qty > 0) {
+    return (
+      usableFlowProtection(held.stopPrice) && usableFlowProtection(held.exitAt)
+    );
+  }
+  return true;
+}
+
+function validFlowRecoverySemantics(
+  decoded: FlowRecoveryDecoded,
+  expectedExchange?: string,
+  expectedSymbol?: string,
+): boolean {
+  if (
+    !validFlowRecoveryTrade(decoded.trade, expectedExchange, expectedSymbol)
+  ) {
+    return false;
+  }
+  return (
+    decoded.kind !== "partial" ||
+    validFlowRecoveryHeldState(decoded, expectedExchange, expectedSymbol)
+  );
+}
+
+function parseFlowRecoveryPayload(
+  payload: string,
+  expectedExchange?: string,
+  expectedSymbol?: string,
+): FlowRecoveryPayload | null {
   try {
     const decoded = S.decodeUnknownSync(flowRecoverySchema)(
       JSON.parse(payload) as unknown,
     );
-    if (!validFlowRecoverySemantics(decoded)) return null;
+    if (
+      !validFlowRecoverySemantics(decoded, expectedExchange, expectedSymbol)
+    ) {
+      return null;
+    }
     const held = decoded.heldState;
     return {
       kind: decoded.kind,
@@ -902,7 +982,11 @@ function recoverFlowConfirmedCloses(
     );
     let nextState = state;
     for (const recovery of recoveries) {
-      const parsed = parseFlowRecoveryPayload(recovery.payload);
+      const parsed = parseFlowRecoveryPayload(
+        recovery.payload,
+        recovery.exchange,
+        recovery.symbol,
+      );
       if (parsed === null) {
         console.warn(
           `[flow] confirmed-close recovery ${recovery.id} payload is unparseable; failing closed until an operator clears it`,

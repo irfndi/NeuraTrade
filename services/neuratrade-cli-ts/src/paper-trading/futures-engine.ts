@@ -730,7 +730,8 @@ function executeFuturesEntry(
       fill,
       exitLevels,
     );
-    yield* services.repo.saveOpenPosition(newPosition);
+    // OD3: anchor today at the pre-fee capital (see engine.ts entry path).
+    yield* services.repo.saveOpenPosition(newPosition, state.capital, "paper");
     yield* services.repo.setPortfolio(capital, state.peakCapital);
     return {
       action: "opened" as const,

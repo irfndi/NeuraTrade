@@ -2636,4 +2636,327 @@ describe("PaperTradingRepositorySQLite", () => {
     expect(after?.side).toBe("long");
     db.close();
   });
+
+  // Review 6309269704 #10: an intermediate DB can already have the
+  // composite (date, pool) PK and a legacy 'default' baseline with NO
+  // staging table — the default->paper copy must still run (on every
+  // ensureTables), with an existing paper row winning.
+  it("migrates default baselines when schema is already current", async () => {
+    const db = new Database(":memory:");
+    db.exec(`
+      CREATE TABLE paper_start_of_day_capital (
+        date TEXT NOT NULL,
+        pool TEXT NOT NULL DEFAULT 'paper',
+        start_capital REAL NOT NULL,
+        start_capital_decimal TEXT,
+        updated_at DATETIME NOT NULL,
+        PRIMARY KEY (date, pool)
+      );
+      INSERT INTO paper_start_of_day_capital
+        (date, pool, start_capital, start_capital_decimal, updated_at)
+      VALUES
+        ('2026-08-10', 'default', 100, '100', '2026-08-10T00:00:00.000Z'),
+        ('2026-08-11', 'default', 100, '100', '2026-08-11T00:00:00.000Z'),
+        ('2026-08-11', 'paper', 90, '90', '2026-08-11T00:00:00.000Z');
+    `);
+    const repository = new PaperTradingRepositorySQLite(db);
+    await Effect.runPromise(repository.ensureTables());
+    expect(
+      (
+        await Effect.runPromise(
+          repository.getStartOfDayCapital(
+            new Date("2026-08-10T12:00:00.000Z"),
+            money("110"),
+            "paper",
+          ),
+        )
+      ).toString(),
+    ).toBe("100");
+    // Existing paper row stays authoritative over the default row.
+    expect(
+      (
+        await Effect.runPromise(
+          repository.getStartOfDayCapital(
+            new Date("2026-08-11T12:00:00.000Z"),
+            money("110"),
+            "paper",
+          ),
+        )
+      ).toString(),
+    ).toBe("90");
+    expect(
+      (
+        db
+          .query(
+            "SELECT COUNT(*) AS n FROM paper_start_of_day_capital WHERE pool = 'default'",
+          )
+          .get() as { n: number }
+      ).n,
+    ).toBe(0);
+    db.close();
+  });
+
+  // Review 6309269704 #12: replaying an already-booked ladder recovery
+  // (batch ladder:A|B committed, per-rung ladder:A retained) must delete
+  // the recovery row WITHOUT enqueueing a second breaker notification.
+  it("already-booked ladder replay enqueues no second breaker notification", async () => {
+    const db = new Database(":memory:");
+    const repository = new PaperTradingRepositorySQLite(db);
+    await Effect.runPromise(repository.ensureTables());
+    const options: LadderPaperTradingOptions = {
+      exchange: "bybit-futures",
+      symbol: "ENA/USDT:USDT",
+      timeframe: "15m",
+      rungs: 2,
+      gridStepPct: 1,
+      gridMaxGrids: 5,
+      gridPauseAfterLossBars: 0,
+      feePct: 0.05,
+      slippageBps: 0,
+      initialCapital: 1000,
+      trendFilterPeriod: 0,
+      leverage: 1,
+    };
+    const state = freshLadderState(options);
+    await Effect.runPromise(repository.saveLadderState(state));
+    const closedAt = new Date("2026-08-20T00:15:00.000Z");
+    const mkTrade = (
+      id: string,
+      capitalBefore: string,
+      capitalAfter: string,
+    ): LadderPaperTrade => ({
+      id,
+      exchange: options.exchange,
+      symbol: options.symbol,
+      timeframe: "15m",
+      side: "long",
+      rungIndex: 1,
+      entryPrice: money("100"),
+      exitPrice: money("95"),
+      capitalBefore: money(capitalBefore),
+      capitalAfter: money(capitalAfter),
+      pnl: money(capitalAfter).minus(money(capitalBefore)),
+      pnlPct: money("-1"),
+      exitReason: "stop",
+      openedAt: new Date("2026-08-20T00:00:00.000Z"),
+      closedAt,
+    });
+    const tradeA = mkTrade("ladder-dup-a", "1000", "990");
+    const tradeB = mkTrade("ladder-dup-b", "990", "985");
+    await Effect.runPromise(
+      repository.recordLadderClose(
+        {
+          ...state,
+          capital: money("985"),
+          lastTimestamp: closedAt,
+          updatedAt: closedAt,
+        },
+        [tradeA, tradeB],
+        money("-15"),
+        "ladder:ladder-dup-a|ladder-dup-b",
+      ),
+    );
+    // Retained per-rung recovery for A (cleanup failed after the batch).
+    await Effect.runPromise(
+      repository.saveConfirmedCloseRecovery!({
+        id: "ladder-close:ladder:ladder-dup-a",
+        engine: "ladder",
+        exchange: options.exchange,
+        symbol: options.symbol,
+        payload: "{}",
+        createdAt: new Date().toISOString(),
+      }),
+    );
+    const replayed = await Effect.runPromise(
+      repository.recordLadderClose(
+        {
+          ...state,
+          capital: money("990"),
+          lastTimestamp: closedAt,
+          updatedAt: closedAt,
+        },
+        [tradeA],
+        money("-10"),
+        "ladder:ladder-dup-a",
+        "ladder-close:ladder:ladder-dup-a",
+      ),
+    );
+    expect(replayed).toHaveLength(0);
+    const pending = await Effect.runPromise(
+      repository.listPendingBreakerNotifications(),
+    );
+    expect(pending.map((p) => p.id)).toEqual([
+      "ladder:ladder-dup-a|ladder-dup-b",
+    ]);
+    expect(
+      await Effect.runPromise(
+        repository.listConfirmedCloseRecoveries(
+          "ladder",
+          options.exchange,
+          options.symbol,
+        ),
+      ),
+    ).toHaveLength(0);
+    db.close();
+  });
+
+  // Review 6309269704 #2 (repository half): when the engine passes the
+  // watchlist combined baseline, the ladder day anchor and the breaker
+  // notification baseline are the combined capital, not the first
+  // partition's capitalBefore.
+  it("recordLadderClose anchors the combined baseline when provided", async () => {
+    const db = new Database(":memory:");
+    const repository = new PaperTradingRepositorySQLite(db);
+    await Effect.runPromise(repository.ensureTables());
+    const options: LadderPaperTradingOptions = {
+      exchange: "bybit-futures",
+      symbol: "ENA/USDT:USDT",
+      timeframe: "15m",
+      rungs: 2,
+      gridStepPct: 1,
+      gridMaxGrids: 5,
+      gridPauseAfterLossBars: 0,
+      feePct: 0.05,
+      slippageBps: 0,
+      initialCapital: 500,
+      trendFilterPeriod: 0,
+      leverage: 1,
+    };
+    const closedAt = new Date("2026-08-20T00:15:00.000Z");
+    const trade: LadderPaperTrade = {
+      id: "ladder-combined-1",
+      exchange: options.exchange,
+      symbol: options.symbol,
+      timeframe: "15m",
+      side: "long",
+      rungIndex: 1,
+      entryPrice: money("100"),
+      exitPrice: money("95"),
+      capitalBefore: money("500"),
+      capitalAfter: money("488"),
+      pnl: money("-12"),
+      pnlPct: money("-2.4"),
+      exitReason: "stop",
+      openedAt: new Date("2026-08-20T00:00:00.000Z"),
+      closedAt,
+    };
+    const committed = await Effect.runPromise(
+      repository.recordLadderClose(
+        {
+          ...freshLadderState(options),
+          capital: money("488"),
+          lastTimestamp: closedAt,
+          updatedAt: closedAt,
+        },
+        [trade],
+        money("-12"),
+        "ladder:ladder-combined-1",
+        undefined,
+        money("1000"),
+      ),
+    );
+    expect(committed[0]?.startOfDayCapital.toString()).toBe("1000");
+    expect(
+      (
+        await Effect.runPromise(
+          repository.getStartOfDayCapital(closedAt, money("488"), "ladder"),
+        )
+      ).toString(),
+    ).toBe("1000");
+    db.close();
+  });
+
+  // Review 6309269704 #11: day-range reads return exactly the rows whose
+  // closed_at falls in the UTC day (no neighbouring-day leakage).
+  it("ladder day-range PnL and count reads stay within the UTC day", async () => {
+    const db = new Database(":memory:");
+    const repository = new PaperTradingRepositorySQLite(db);
+    await Effect.runPromise(repository.ensureTables());
+    const mk = (
+      id: string,
+      closedAt: string,
+      pnl: string,
+    ): LadderPaperTrade => ({
+      id,
+      exchange: "bybit-futures",
+      symbol: "ENA/USDT:USDT",
+      timeframe: "15m",
+      side: "long",
+      rungIndex: 1,
+      entryPrice: money("100"),
+      exitPrice: money("95"),
+      capitalBefore: money("1000"),
+      capitalAfter: money("995"),
+      pnl: money(pnl),
+      pnlPct: money("-0.5"),
+      exitReason: "stop",
+      openedAt: new Date("2026-08-19T00:00:00.000Z"),
+      closedAt: new Date(closedAt),
+    });
+    await Effect.runPromise(
+      repository.recordLadderTrades([
+        mk("range-d1", "2026-08-20T23:59:59.000Z", "-5"),
+        mk("range-d2a", "2026-08-21T00:00:00.000Z", "-7"),
+        mk("range-d2b", "2026-08-21T23:59:59.000Z", "-3"),
+      ]),
+    );
+    const day2 = new Date("2026-08-21T12:00:00.000Z");
+    expect(
+      (
+        await Effect.runPromise(repository.getTodayRealizedPnl(day2, "ladder"))
+      ).toString(),
+    ).toBe("-10");
+    expect(
+      await Effect.runPromise(repository.countTradesForDate(day2, "ladder")),
+    ).toBe(2);
+    db.close();
+  });
+
+  // OD3 (review 6309269704 outside-diff): the paper day anchor lands in
+  // saveOpenPosition with the PRE-fee capital, so an entry fee deducted
+  // before any close cannot shrink the day's baseline (1000, not 995).
+  it("anchors the paper day at pre-fee capital on saveOpenPosition", async () => {
+    const db = new Database(":memory:");
+    const repository = new PaperTradingRepositorySQLite(db);
+    await Effect.runPromise(repository.ensureTables());
+    const openedAt = new Date("2026-08-22T01:00:00.000Z");
+    const position: PaperPosition = {
+      id: "pos-od3",
+      exchange: "bitget-futures",
+      symbol: "BTC/USDT:USDT",
+      timeframe: "15m",
+      side: "long",
+      entryPrice: money("100"),
+      size: money("1"),
+      stopLoss: money("95"),
+      takeProfit: money("110"),
+      openedAt,
+      signalId: "od3",
+      scaledOut: false,
+      scaleOutPrice: money("0"),
+    };
+    await Effect.runPromise(
+      repository.saveOpenPosition(position, money("1000")),
+    );
+    // Entry fee 5 already deducted from shared capital by the engine;
+    // the first close anchors with its pre-trade capital (995) — the
+    // earlier anchor (1000) must win.
+    await Effect.runPromise(
+      repository.closePosition(
+        position,
+        money("90"),
+        "stop_loss",
+        new Date("2026-08-22T02:00:00.000Z"),
+        money("995"),
+      ),
+    );
+    expect(
+      (
+        await Effect.runPromise(
+          repository.getStartOfDayCapital(openedAt, money("985"), "paper"),
+        )
+      ).toString(),
+    ).toBe("1000");
+    db.close();
+  });
 });

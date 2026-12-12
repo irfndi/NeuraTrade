@@ -473,7 +473,9 @@ function openPaperEntry(
       fill,
       exitLevels,
     );
-    yield* services.repo.saveOpenPosition(newPosition);
+    // OD3: anchor today at the pre-fee capital in the same write that
+    // first changes shared capital (the fee deduction below).
+    yield* services.repo.saveOpenPosition(newPosition, state.capital, "paper");
     yield* services.repo.setPortfolio(capital, state.peakCapital);
     return {
       action: "opened" as const,

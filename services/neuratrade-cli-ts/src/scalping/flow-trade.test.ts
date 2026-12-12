@@ -1587,4 +1587,152 @@ describe("flow-trade engine", () => {
     );
     expect(booked.exitOrderId).toBeTruthy();
   });
+
+  // Review 6309269704 #14: a held (partial) recovery with qty > 0 but no
+  // usable stopPrice/exitAt must fail closed (kill switch, row retained,
+  // nothing booked) — never replayed into an unprotected held position.
+  it("rejects a held flow recovery without stop or exit deadline", async () => {
+    const { gateway, repo } = longFixture();
+    const killSwitch = new FakeKillSwitch();
+    const recoveryTrade = {
+      id: "flow-held-unprotected",
+      exchange: "bybit-futures",
+      symbol: "TESTUSDT",
+      timeframe: "5m",
+      side: "LONG",
+      entryPrice: 100,
+      exitPrice: 99,
+      qty: 0.5,
+      capitalBefore: 1000,
+      capitalAfter: 999.5,
+      pnl: -0.5,
+      pnlPct: -0.05,
+      exitReason: "time",
+      openedAt: "2026-01-15T00:00:00.000Z",
+      closedAt: "2026-01-15T01:00:00.000Z",
+    };
+    const heldState = {
+      exchange: "bybit-futures",
+      symbol: "TESTUSDT",
+      side: "LONG",
+      entryPrice: 100,
+      qty: 0.5,
+      entryTime: 1768435200000,
+      stopPrice: null,
+      lastPeak: null,
+      exitAt: null,
+      orderId: "entry-1",
+      capital: 999.5,
+      atr: null,
+      stage: null,
+      entryOfiSign: null,
+      lastPrice: null,
+      killed: false,
+      updatedAt: 1768438800000,
+    };
+    repo.recoveries.push({
+      id: "flow-close:flow-held-unprotected",
+      engine: "flow",
+      exchange: "bybit-futures",
+      symbol: "TESTUSDT",
+      payload: JSON.stringify({
+        kind: "partial",
+        trade: recoveryTrade,
+        heldState,
+      }),
+      createdAt: new Date().toISOString(),
+    });
+    const result = await run(
+      repo,
+      gateway,
+      new FakeAdapter(),
+      new FakeRiskGuard(),
+      killSwitch,
+      new FakeCircuitBreaker(),
+      baseOptions({ holdMinutes: 0 }),
+    );
+    expect(result.action).toBe("hold");
+    expect(result.note).toContain("unparseable");
+    expect(killSwitch.engaged).toBe(true);
+    expect(repo.flowTrades).toHaveLength(0);
+    expect(repo.recoveries).toHaveLength(1); // retained, never consumed
+  });
+
+  // Review 6309269704 #15: a recovery payload whose trade belongs to a
+  // different symbol than the recovery key must fail closed — no ledger
+  // write for the foreign symbol, no flatten/state write for this one.
+  it("rejects a flow recovery payload bound to a different symbol", async () => {
+    const { gateway, repo } = longFixture();
+    const killSwitch = new FakeKillSwitch();
+    const foreignTrade = {
+      id: "flow-foreign-1",
+      exchange: "bybit-futures",
+      symbol: "OTHERUSDT",
+      timeframe: "5m",
+      side: "LONG",
+      entryPrice: 100,
+      exitPrice: 101,
+      qty: 1,
+      capitalBefore: 1000,
+      capitalAfter: 1001,
+      pnl: 1,
+      pnlPct: 0.1,
+      exitReason: "time",
+      openedAt: "2026-01-15T00:00:00.000Z",
+      closedAt: "2026-01-15T01:00:00.000Z",
+    };
+    repo.recoveries.push({
+      id: "flow-close:flow-foreign-1",
+      engine: "flow",
+      exchange: "bybit-futures",
+      symbol: "TESTUSDT",
+      payload: JSON.stringify({ kind: "close", trade: foreignTrade }),
+      createdAt: new Date().toISOString(),
+    });
+    const result = await run(
+      repo,
+      gateway,
+      new FakeAdapter(),
+      new FakeRiskGuard(),
+      killSwitch,
+      new FakeCircuitBreaker(),
+      baseOptions({ holdMinutes: 0 }),
+    );
+    expect(result.action).toBe("hold");
+    expect(killSwitch.engaged).toBe(true);
+    expect(repo.flowTrades).toHaveLength(0);
+    expect(repo.recoveries).toHaveLength(1);
+  });
+
+  // Review 6309269704 #13: the exact peak must never be raised by the
+  // rounded numeric capital mirror (1000.000000006 -> toNumber ->
+  // 1000.00000001 must not become the persisted high-water mark).
+  it("does not let the rounded capital mirror raise the exact peak", async () => {
+    const { gateway, repo } = longFixture();
+    const adapter = new FakeAdapter();
+    const exact = "1000.000000006";
+    repo.state = {
+      ...freshFlowTradeState(baseOptions(), Date.now()),
+      capitalDecimal: exact,
+      capital: money(exact).toNumber(),
+      peakCapitalDecimal: exact,
+      peakCapital: money(exact).toNumber(),
+    };
+    const guard = new FakeRiskGuard();
+    // Force the entry path: an empty signal holds before the peak raise,
+    // so instead drive through a real open then inspect the guard input
+    // on the NEXT iteration by seeding the exact state above.
+    const opened = await run(
+      repo,
+      gateway,
+      adapter,
+      guard,
+      new FakeKillSwitch(),
+      new FakeCircuitBreaker(),
+      baseOptions(),
+    );
+    expect(opened.action).toBe("opened");
+    const ctx = guard.contexts[0];
+    expect(ctx?.peakCapitalDecimal?.toString()).toBe(exact);
+  });
 });

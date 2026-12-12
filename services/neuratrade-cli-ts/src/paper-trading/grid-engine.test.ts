@@ -2438,4 +2438,77 @@ describe("grid paper engine", () => {
     expect(result.note).toContain("orderability");
     expect(result.side).toBeNull();
   });
+
+  // OD1 (review 6309269704 outside-diff): a booked Grid close already
+  // committed trade+state in recordGridExit; a failing SECOND state
+  // write in finalize must not turn the booked close into a skip.
+  it("reports a booked grid close even when the finalize state write fails", async () => {
+    const repo = new InMemoryPaperRepository();
+    const candles = makeCandles(20, 1000, "oscillate");
+    const opts = makeOptions({ gridPauseAfterLossBars: 0 });
+    // Run until a position is open.
+    for (let i = 0; i < 10; i++) {
+      await runWithRepo(opts, repo, candles);
+      const state = await Effect.runPromise(
+        repo.getGridState("binance", "ETH/USDT", "15m"),
+      );
+      if (state?.side !== null && state?.side !== undefined) break;
+    }
+    const open = await Effect.runPromise(
+      repo.getGridState("binance", "ETH/USDT", "15m"),
+    );
+    expect(open?.side).not.toBeNull();
+    // Fail exactly the next saveGridState (the finalize upsert).
+    const original = repo.saveGridState.bind(repo);
+    let armed = true;
+    repo.saveGridState = (state: GridPaperState) => {
+      if (armed) {
+        armed = false;
+        return Effect.fail(
+          new PaperTradingRepositoryError(
+            "finalize save boom (test injection)",
+          ),
+        );
+      }
+      return original(state);
+    };
+    let closedResult: Awaited<ReturnType<typeof runWithRepo>> | undefined;
+    for (let i = 0; i < 10 && closedResult === undefined; i++) {
+      const result = await runWithRepo(opts, repo, candles);
+      if (result.action === "closed") closedResult = result;
+    }
+    expect(closedResult?.action).toBe("closed");
+    const trades = await Effect.runPromise(
+      repo.listRecentGridTrades("binance", "ETH/USDT", "15m", 100),
+    );
+    expect(trades.length).toBeGreaterThan(0);
+  });
+
+  // OD2 (review 6309269704 outside-diff): a flat paper Grid entry stays
+  // blocked while the GLOBAL recovery kill switch is engaged, even when
+  // the reloaded state has killed:false.
+  it("blocks paper grid entries while the global kill switch is engaged", async () => {
+    const repo = new InMemoryPaperRepository();
+    const engagedKillSwitch = {
+      engage: () => Effect.void,
+      disengage: () => Effect.void,
+      isEngaged: () => Effect.succeed(true),
+      getReason: () => Effect.succeed("recovery latched (test)"),
+    };
+    const result = await runWithRepo(
+      makeOptions(),
+      repo,
+      makeCandles(20, 1000, "oscillate"),
+      undefined,
+      makeRiskGuard(),
+      makeCircuitBreaker(),
+      engagedKillSwitch,
+    );
+    expect(result.action).toBe("hold");
+    expect(result.note).toContain("kill switch active");
+    const state = await Effect.runPromise(
+      repo.getGridState("binance", "ETH/USDT", "15m"),
+    );
+    expect(state?.side ?? null).toBeNull();
+  });
 });

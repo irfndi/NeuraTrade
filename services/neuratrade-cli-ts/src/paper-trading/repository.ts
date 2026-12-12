@@ -374,6 +374,16 @@ export interface PaperTradingRepositoryService {
   ) => Effect.Effect<PaperPosition | null, PaperTradingRepositoryError, never>;
   readonly saveOpenPosition: (
     position: PaperPosition,
+    /**
+     * Pre-entry shared-pool capital (before the entry fee is deducted).
+     * When given, the UTC day of `position.openedAt` is anchored with it
+     * in the same transaction (OD3): the fee is the first write that
+     * changes shared capital, so a later close must not re-anchor the
+     * day at the post-fee balance. Omitted = legacy callers (scale-out
+     * re-saves) anchor nothing here.
+     */
+    preEntryCapital?: Decimal,
+    pool?: string,
   ) => Effect.Effect<void, PaperTradingRepositoryError, never>;
   readonly closePosition: (
     position: PaperPosition,
@@ -604,7 +614,20 @@ export interface PaperTradingRepositoryService {
     trades: readonly LadderPaperTrade[],
     breakerPnl: Decimal,
     notificationId: string,
-    recoveryId?: string,
+    /**
+     * Recovery row(s) consumed inside this transaction — one batch
+     * recovery id, or every per-rung recovery id whose confirmed exits
+     * this batch booking supersedes (review 6309269704 #7). They are
+     * deleted only when this transaction commits.
+     */
+    recoveryId?: string | readonly string[],
+    /**
+     * Combined watchlist baseline (sum of partitions) anchoring the
+     * ladder day instead of the first partition trade's capitalBefore
+     * (review 6309269704 #2). Scoped ladder PnL sums every partition,
+     * so its denominator must be the combined account capital.
+     */
+    baselineCapital?: Decimal,
   ) => Effect.Effect<
     readonly BreakerNotificationPending[],
     PaperTradingRepositoryError,
@@ -1547,6 +1570,27 @@ export class PaperTradingRepositorySQLite implements PaperTradingRepositoryServi
           throw swapErr;
         }
       }
+      // Review 6309269704 #10: run the default->paper data migration
+      // whenever 'default' rows exist, even when the schema is already
+      // current and no staging table is present (an intermediate build
+      // could leave exactly that shape, orphaning the baseline). An
+      // existing 'paper' row wins (INSERT OR IGNORE).
+      if (
+        tableExists("paper_start_of_day_capital") &&
+        this.db
+          .query("PRAGMA table_info(paper_start_of_day_capital)")
+          .all()
+          .some((c) => (c as { name: string }).name === "pool")
+      ) {
+        this.db.exec(`
+          INSERT OR IGNORE INTO paper_start_of_day_capital
+            (date, pool, start_capital, start_capital_decimal, updated_at)
+          SELECT date, 'paper', start_capital, start_capital_decimal,
+            updated_at
+          FROM paper_start_of_day_capital WHERE pool = 'default';
+          DELETE FROM paper_start_of_day_capital WHERE pool = 'default';
+        `);
+      }
     }
   }
 
@@ -1612,12 +1656,38 @@ export class PaperTradingRepositorySQLite implements PaperTradingRepositoryServi
 
   saveOpenPosition(
     position: PaperPosition,
+    preEntryCapital?: Decimal,
+    pool?: string,
   ): Effect.Effect<void, PaperTradingRepositoryError, never> {
     return Effect.try({
       try: () => {
-        this.db
-          .query(
-            `INSERT INTO paper_positions
+        // OD3: anchor the entry day with the pre-fee capital in the same
+        // transaction as the position write — the entry fee is the first
+        // write that changes shared capital, and reads stay side-effect
+        // free. First anchor wins, so a same-day close keeps this value.
+        this.db.transaction(() => {
+          if (preEntryCapital !== undefined) {
+            this.ensureStartOfDayCapital(
+              position.openedAt.toISOString().slice(0, 10),
+              preEntryCapital,
+              pool ?? "paper",
+            );
+          }
+          this.insertOpenPositionRow(position);
+        })();
+      },
+      catch: (err) =>
+        new PaperTradingRepositoryError(
+          `Failed to save open position: ${err instanceof Error ? err.message : String(err)}`,
+          err,
+        ),
+    });
+  }
+
+  private insertOpenPositionRow(position: PaperPosition): void {
+    this.db
+      .query(
+        `INSERT INTO paper_positions
             (id, exchange, symbol, timeframe, side, entry_price, size, stop_loss, take_profit,
              entry_price_decimal, size_decimal, stop_loss_decimal, take_profit_decimal,
              opened_at, signal_id, scaled_out, scale_out_price, scale_out_price_decimal)
@@ -1639,34 +1709,27 @@ export class PaperTradingRepositorySQLite implements PaperTradingRepositoryServi
                scaled_out = excluded.scaled_out,
                scale_out_price = excluded.scale_out_price,
                scale_out_price_decimal = excluded.scale_out_price_decimal`,
-          )
-          .run(
-            position.id,
-            position.exchange,
-            position.symbol,
-            position.timeframe,
-            position.side,
-            toNumber(position.entryPrice),
-            toNumber(position.size),
-            toNumber(position.stopLoss),
-            toNumber(position.takeProfit),
-            position.entryPrice.toString(),
-            position.size.toString(),
-            position.stopLoss.toString(),
-            position.takeProfit.toString(),
-            position.openedAt.toISOString(),
-            position.signalId,
-            position.scaledOut ? 1 : 0,
-            toNumber(position.scaleOutPrice),
-            position.scaleOutPrice.toString(),
-          );
-      },
-      catch: (err) =>
-        new PaperTradingRepositoryError(
-          `Failed to save open position: ${err instanceof Error ? err.message : String(err)}`,
-          err,
-        ),
-    });
+      )
+      .run(
+        position.id,
+        position.exchange,
+        position.symbol,
+        position.timeframe,
+        position.side,
+        toNumber(position.entryPrice),
+        toNumber(position.size),
+        toNumber(position.stopLoss),
+        toNumber(position.takeProfit),
+        position.entryPrice.toString(),
+        position.size.toString(),
+        position.stopLoss.toString(),
+        position.takeProfit.toString(),
+        position.openedAt.toISOString(),
+        position.signalId,
+        position.scaledOut ? 1 : 0,
+        toNumber(position.scaleOutPrice),
+        position.scaleOutPrice.toString(),
+      );
   }
 
   closePosition(
@@ -2030,13 +2093,18 @@ export class PaperTradingRepositorySQLite implements PaperTradingRepositoryServi
         const union = tables
           .map((t) => `SELECT closed_at FROM ${t}`)
           .join(" UNION ALL ");
+        // Half-open UTC day range (review 6309269704 #13): an indexed
+        // range on closed_at instead of wrapping the column in date().
+        const dateKey = date.toISOString().slice(0, 10);
+        const dayStart = `${dateKey}T00:00:00.000Z`;
+        const nextDayStart = `${new Date(Date.parse(dayStart) + 86_400_000).toISOString().slice(0, 10)}T00:00:00.000Z`;
         const row = this.db
           .query(
             `SELECT COUNT(*) AS count
              FROM (${union}) AS scoped_trades
-             WHERE date(closed_at) = date(?)`,
+             WHERE closed_at >= ? AND closed_at < ?`,
           )
-          .get(date.toISOString()) as { count: number } | null;
+          .get(dayStart, nextDayStart) as { count: number } | null;
         return row?.count ?? 0;
       },
       catch: (err) =>
@@ -2057,6 +2125,10 @@ export class PaperTradingRepositorySQLite implements PaperTradingRepositoryServi
         // JS today (UTC ISO) matches SQLite date('now') without consulting
         // two clocks; callers may pin a day for tests/replays.
         const dateKey = (date ?? new Date()).toISOString().slice(0, 10);
+        // Half-open UTC day range bounds (#13 above): indexed predicate,
+        // writers store ISO UTC closed_at. Bind both reads identically.
+        const dayStart = `${dateKey}T00:00:00.000Z`;
+        const nextDayStart = `${new Date(Date.parse(dayStart) + 86_400_000).toISOString().slice(0, 10)}T00:00:00.000Z`;
         // Pool scope (finding 8): baseline and PnL must measure the SAME
         // account. A pool key reads only its own ledger — Flow's guard
         // must not see a Grid gain offset its flow loss, and the ladder
@@ -2067,9 +2139,9 @@ export class PaperTradingRepositorySQLite implements PaperTradingRepositoryServi
           const rows = this.db
             .query(
               `SELECT COALESCE(pnl_decimal, CAST(pnl AS TEXT)) AS pnl_value
-               FROM ${table} WHERE date(closed_at) = ?`,
+               FROM ${table} WHERE closed_at >= ? AND closed_at < ?`,
             )
-            .all(dateKey) as Array<{ pnl_value: string }>;
+            .all(dayStart, nextDayStart) as Array<{ pnl_value: string }>;
           return rows.reduce(
             (total, row) => total.plus(new Decimal(row.pnl_value)),
             money(0),
@@ -2082,9 +2154,9 @@ export class PaperTradingRepositorySQLite implements PaperTradingRepositoryServi
                  COALESCE(capital_after_decimal, CAST(capital_after AS TEXT)) AS capital_after_value,
                  COALESCE(capital_before_decimal, CAST(capital_before AS TEXT)) AS capital_before_value
                FROM grid_paper_trades
-               WHERE date(closed_at) = ?`,
+               WHERE closed_at >= ? AND closed_at < ?`,
             )
-            .all(dateKey) as Array<{
+            .all(dayStart, nextDayStart) as Array<{
             capital_after_value: string;
             capital_before_value: string;
           }>;
@@ -2769,7 +2841,8 @@ export class PaperTradingRepositorySQLite implements PaperTradingRepositoryServi
     trades: readonly LadderPaperTrade[],
     breakerPnl: Decimal,
     notificationId: string,
-    recoveryId?: string,
+    recoveryId?: string | readonly string[],
+    baselineCapital?: Decimal,
   ): Effect.Effect<
     readonly BreakerNotificationPending[],
     PaperTradingRepositoryError,
@@ -2786,8 +2859,14 @@ export class PaperTradingRepositorySQLite implements PaperTradingRepositoryServi
           // retained payload already booked (e.g. the success path booked
           // after an incremental per-rung recovery was persisted), writing
           // the stored snapshot would reopen rungs a later close settled.
+          const recoveryIds =
+            recoveryId === undefined
+              ? []
+              : Array.isArray(recoveryId)
+                ? [...recoveryId]
+                : [recoveryId];
           const alreadyBooked =
-            recoveryId !== undefined &&
+            recoveryIds.length > 0 &&
             trades.length > 0 &&
             trades.every((t) =>
               this.tradeExistsInTx("ladder_paper_trades", t.id),
@@ -2796,11 +2875,18 @@ export class PaperTradingRepositorySQLite implements PaperTradingRepositoryServi
             for (const trade of trades) this.insertLadderTradeRow(trade);
             this.upsertLadderStateRow(state);
           }
-          if (recoveryId !== undefined) {
+          for (const id of recoveryIds) {
             this.db
               .query("DELETE FROM confirmed_close_recovery WHERE id = ?")
-              .run(recoveryId);
+              .run(id);
           }
+          // Review 6309269704 #12: an already-booked replay must NOT
+          // enqueue another breaker notification — the original batch
+          // notification (different id) already carries this PnL, and
+          // the breaker dedups by notification id, not by trade. The
+          // recovery rows above are consumed; the pending batch row
+          // stays for delivery.
+          if (alreadyBooked) return;
           if (trades.length > 0) {
             // One anchor + notification per represented UTC day (finding
             // 4): a midnight-spanning catch-up must not leave day 2's
@@ -2810,7 +2896,7 @@ export class PaperTradingRepositorySQLite implements PaperTradingRepositoryServi
             for (const group of groups) {
               this.ensureStartOfDayCapital(
                 group.dateKey,
-                group.firstCapitalBefore,
+                baselineCapital ?? group.firstCapitalBefore,
                 "ladder",
               );
               const baseline =

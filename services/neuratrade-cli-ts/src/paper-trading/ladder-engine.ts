@@ -177,6 +177,15 @@ export interface LadderPaperTradingOptions {
   readonly maintenanceMarginRate?: number;
   /** Exchange contract constraints for orderable live sizing. */
   readonly contractSpecs?: ContractSizeSpec;
+  /**
+   * Combined watchlist account capital (sum of the per-symbol cash
+   * partitions, review 6309269704 #5). The scoped ladder PnL reads sum
+   * EVERY partition's trades, so the daily-loss denominator and the
+   * day anchor must be this combined capital — not one partition's
+   * capitalBefore, which would double-count the loss percent. Unset
+   * (single-symbol runs) = the partition IS the account.
+   */
+  readonly combinedDailyBaselineCapital?: number;
 }
 
 /** Milliseconds per candle for the given timeframe (default 15m). */
@@ -263,7 +272,23 @@ export interface LadderPaperIterationResult {
   readonly unrealizedPnl?: number;
   /** Price used for the mark-to-market estimate. */
   readonly markPrice?: number;
+  /**
+   * Explicit booking discriminator (review 6309269704 #10): "unbooked"
+   * on every hold whose confirmed close is retained only in a recovery
+   * payload — the CLI must skip portfolio writes for these results
+   * instead of string-matching the note.
+   */
+  readonly bookingStatus?: "booked" | "unbooked";
   readonly note: string;
+}
+
+/** Combined-baseline Decimal for the day anchor/guard, when configured. */
+function ladderCombinedBaseline(
+  options: LadderPaperTradingOptions,
+): Decimal | undefined {
+  return options.combinedDailyBaselineCapital !== undefined
+    ? money(options.combinedDailyBaselineCapital)
+    : undefined;
 }
 
 /** Internal mutable working state mirroring the backtest's loop variables. */
@@ -1511,15 +1536,20 @@ function executeLadderFillLive(
       iterationDate,
       "ladder",
     );
-    const todayPnl = yield* repo
-      .getTodayRealizedPnl(iterationDate, "ladder")
-      .pipe(Effect.orElseSucceed(() => money(0)));
+    // Fail closed (#4): a failed scoped PnL/count/baseline read aborts
+    // the entry (the bar rolls back in the caller) — zero is only for a
+    // successful read that reports no realized PnL.
+    const todayPnl = yield* repo.getTodayRealizedPnl(iterationDate, "ladder");
     yield* riskGuard.check({
       isLive: true,
       capital: toNumber(w.capital),
       peakCapital: toNumber(w.peak),
       startOfDayCapital: toNumber(
-        yield* repo.getStartOfDayCapital(iterationDate, w.capital, "ladder"),
+        yield* repo.getStartOfDayCapital(
+          iterationDate,
+          ladderCombinedBaseline(options) ?? w.capital,
+          "ladder",
+        ),
       ),
       dailyRealizedPnl: toNumber(todayPnl),
       tradesTodayCount,
@@ -1790,6 +1820,7 @@ function ladderHoldResult(
   w?: WorkingState,
   markPrice?: number,
   options?: LadderPaperTradingOptions,
+  bookingStatus?: "booked" | "unbooked",
 ): LadderPaperIterationResult {
   const marked = w ?? stateToWorking(state);
   const result: LadderPaperIterationResult = {
@@ -1798,6 +1829,7 @@ function ladderHoldResult(
     peakCapital: toNumber(state.peakCapital),
     openRungs: openRungCount(marked),
     closedThisIteration: 0,
+    bookingStatus: bookingStatus ?? "booked",
     note,
   };
   if (markPrice === undefined || options === undefined) return result;
@@ -2161,7 +2193,7 @@ function drainPendingLadderBreakerNotifications(
         )
         .pipe(Effect.result);
       if (applied._tag === "Failure") {
-        console.warn(
+        yield* Effect.logWarning(
           `[ladder] breaker drain stopped at ${notification.id}; notification retained, entries blocked, exits still evaluated`,
         );
         return true;
@@ -2170,7 +2202,7 @@ function drainPendingLadderBreakerNotifications(
         .deleteBreakerNotification(notification.id)
         .pipe(Effect.result);
       if (deleted._tag === "Failure") {
-        console.warn(
+        yield* Effect.logWarning(
           `[ladder] breaker notification ${notification.id} applied but cleanup failed; retained for next drain`,
         );
         return true;
@@ -2194,7 +2226,8 @@ function recordLadderCloseWithRetry(
   breakerPnl: Decimal,
   notificationId: string,
   _failReason: string,
-  recoveryId?: string,
+  recoveryId?: string | readonly string[],
+  baselineCapital?: Decimal,
 ): Effect.Effect<
   readonly BreakerNotificationPending[] | null,
   KillSwitchError
@@ -2211,10 +2244,11 @@ function recordLadderCloseWithRetry(
           breakerPnl,
           notificationId,
           recoveryId,
+          baselineCapital,
         )
         .pipe(Effect.result);
       if (saved._tag === "Success") return saved.success;
-      console.warn(
+      yield* Effect.logWarning(
         `[ladder] recordLadderClose ${notificationId} attempt ${attempt + 1} failed: ${
           saved.failure instanceof Error
             ? saved.failure.message
@@ -2557,7 +2591,7 @@ function replayLadderConfirmedCloseRecoveries(
     for (const recovery of recoveries) {
       const parsed = parseLadderRecovery(recovery.payload);
       if (parsed === null) {
-        console.warn(
+        yield* Effect.logWarning(
           `[ladder] confirmed-close recovery ${recovery.id} is unparseable; failing closed`,
         );
         // Loud failure (finding 4): latch the kill switch, retain the
@@ -2575,7 +2609,7 @@ function replayLadderConfirmedCloseRecoveries(
       // Timeframe ownership (finding 9 analogue): never write another
       // timeframe engine's snapshot into this engine's state row.
       if (parsed.state.timeframe !== options.timeframe) {
-        console.warn(
+        yield* Effect.logWarning(
           `[ladder] confirmed-close recovery ${recovery.id} belongs to timeframe ${parsed.state.timeframe}, not ${options.timeframe}; leaving it for its owner`,
         );
         continue;
@@ -2589,6 +2623,7 @@ function replayLadderConfirmedCloseRecoveries(
         parsed.notificationId,
         "ladder confirmed close still cannot be booked",
         recovery.id,
+        ladderCombinedBaseline(options),
       );
       if (committed === null) {
         if (Option.isSome(services.killSwitch)) {
@@ -2810,6 +2845,28 @@ function reconcileLiveLadderAccounting(
   );
 }
 
+/**
+ * Live-bar outcome for the caller (review 6309269704 #7): on venue
+ * success the per-rung recovery ids ride along so the caller's batch
+ * booking transaction consumes them — they are never deleted before
+ * that commit. On failure `holdResult` is the unbooked hold to return.
+ */
+interface LadderLiveOutcome {
+  readonly holdResult?: LadderPaperIterationResult;
+  readonly recoveryIds: readonly string[];
+}
+
+/** A venue-confirmed exit that neither booking nor recovery retained. */
+interface UnretainedConfirmedExit {
+  readonly orderId: string;
+  readonly recoveryId: string;
+}
+
+/** Mutable cell for the unretained exit (assigned inside the onConfirmedExit closure). */
+interface UnretainedConfirmedExitRef {
+  current: UnretainedConfirmedExit | null;
+}
+
 function executeLadderLiveEvents(
   options: LadderPaperTradingOptions,
   state: LadderPaperState,
@@ -2821,7 +2878,7 @@ function executeLadderLiveEvents(
   repo: PaperTradingRepositoryService,
   services: LadderOptionalServices,
 ): Effect.Effect<
-  LadderPaperIterationResult | null,
+  LadderLiveOutcome | null,
   PaperTradingRepositoryError | KillSwitchError
 > {
   return Effect.gen(function* () {
@@ -2832,10 +2889,13 @@ function executeLadderLiveEvents(
       return null;
     }
     if (Option.isNone(services.adapter) || Option.isNone(services.riskGuard)) {
-      return ladderHoldResult(
-        state,
-        "live ladder requested but FuturesExchangeAdapter/RiskGuard not provided",
-      );
+      return {
+        recoveryIds: [],
+        holdResult: ladderHoldResult(
+          state,
+          "live ladder requested but FuturesExchangeAdapter/RiskGuard not provided",
+        ),
+      };
     }
     // Incremental per-rung exit persistence (finding 4): each confirmed
     // exit is recovery-persisted — with a cumulative partial state in
@@ -2848,6 +2908,13 @@ function executeLadderLiveEvents(
     let partialAppliedThrough = -1;
     let partialEntriesApplied = false;
     const partialRecoveryIds: string[] = [];
+    // Review 6309269704 #6: a venue-confirmed exit whose recovery insert
+    // FAILED is tracked separately from an unconfirmed close — neither
+    // booking nor recovery retained it, so the kill switch must latch
+    // with its order id instead of an ordinary rollback.
+    const unretainedConfirmedExitRef: UnretainedConfirmedExitRef = {
+      current: null,
+    };
     const removePartialRung = (close: LadderCloseEvent): void => {
       if (close.side === "long") {
         partialW.longRungs = partialW.longRungs.filter(
@@ -3039,6 +3106,10 @@ function executeLadderLiveEvents(
         if (saved._tag === "Failure") {
           rollbackWorkingState(partialW, beforeClose);
           partialAppliedThrough = index - 1;
+          unretainedConfirmedExitRef.current = {
+            orderId: fill.orderId,
+            recoveryId,
+          };
           return yield* Effect.fail(
             new PaperTradingRepositoryError(
               `failed to persist ladder rung recovery ${recoveryId} for confirmed exit ${fill.orderId}: ${saved.failure instanceof Error ? saved.failure.message : String(saved.failure)}`,
@@ -3066,23 +3137,12 @@ function executeLadderLiveEvents(
         outcome.success,
         snapshot.peak,
       );
-      // The atomic success-path booking supersedes the per-rung recovery
-      // rows; delete them so replay can never rewrite this state. (If a
-      // delete fails, recordLadderClose's already-booked no-op keeps the
-      // stale replay harmless.)
-      if (repo.deleteConfirmedCloseRecovery !== undefined) {
-        for (const recoveryId of partialRecoveryIds) {
-          const deleted = yield* repo
-            .deleteConfirmedCloseRecovery(recoveryId)
-            .pipe(Effect.result);
-          if (deleted._tag === "Failure") {
-            console.warn(
-              `[ladder] per-rung recovery ${recoveryId} cleanup failed after successful booking; already-booked replay is a no-op`,
-            );
-          }
-        }
-      }
-      return null;
+      // Review 6309269704 #7: per-rung recovery rows stay durable until
+      // the caller's batch booking transaction commits — they ride
+      // along in the outcome and recordLadderClose deletes them inside
+      // that transaction. A crash before the booking therefore always
+      // leaves replayable evidence of every confirmed exit.
+      return { recoveryIds: [...partialRecoveryIds] };
     }
     const failureReason = ladderLiveFailureReason(outcome.failure);
     if (/11012[356]/.test(failureReason)) {
@@ -3091,34 +3151,49 @@ function executeLadderLiveEvents(
         Date.now() + AGREEMENT_BLOCK_MS,
       );
     }
+    const unretainedConfirmedExit = unretainedConfirmedExitRef.current;
+    if (unretainedConfirmedExit !== null) {
+      // Review 6309269704 #6: a venue-confirmed exit whose recovery
+      // insert failed is NOT an ordinary unconfirmed close. Neither
+      // booking nor recovery retained the fill, so latch the switch
+      // with its order id and write NO canonical state (the old rung
+      // must not silently stay open with the candle advanced).
+      const reason = `confirmed ladder rung exit ${unretainedConfirmedExit.orderId} could not be recovery-persisted (${unretainedConfirmedExit.recoveryId}); manual reconciliation required`;
+      if (Option.isSome(services.killSwitch)) {
+        yield* services.killSwitch.value.engage(reason);
+      }
+      return {
+        recoveryIds: [...partialRecoveryIds],
+        holdResult: {
+          action: "hold",
+          capital: toNumber(snapshot.capital),
+          peakCapital: toNumber(snapshot.peak),
+          openRungs: openRungCount(snapshot),
+          closedThisIteration: 0,
+          bookingStatus: "unbooked",
+          note: `KILL SWITCH ENGAGED: ${reason}; close unbooked until recovery commits`,
+        },
+      };
+    }
     if (partialAppliedThrough >= 0) {
       // At least one rung exit confirmed (and recovery-persisted) before
-      // the failure: roll back to the CUMULATIVE PARTIAL state — only
-      // unconfirmed rungs reopen; confirmed exits stay closed and their
-      // fills book from recovery on the next iteration. The result
-      // still exposes the last BOOKED capital (finding 3): the partial
-      // capital is unbooked until those recoveries commit.
-      const partialState = workingToState(
-        options,
-        partialW,
-        last.timestamp,
-        state,
-      );
-      const rolled = yield* saveLadderStateWithRetry(
-        repo,
-        services.killSwitch,
-        partialState,
-        "state save failed after a partially-confirmed live ladder bar",
-      );
+      // the failure. Review 6309269704 #9: the partial snapshot stays
+      // ONLY in the recovery payloads — canonical state remains the
+      // last-booked snapshot, so unbooked rung PnL never enters the
+      // persisted ladder. The hold exposes last-booked capital and is
+      // explicitly unbooked (#10) so the CLI skips portfolio writes.
+      void partialW;
       return {
-        action: "hold",
-        capital: toNumber(state.capital),
-        peakCapital: toNumber(state.peakCapital),
-        openRungs: openRungCount(partialW),
-        closedThisIteration: 0,
-        note: rolled
-          ? `live ladder execution failed (bar rolled back; ${partialRecoveryIds.length} confirmed rung exit(s) retained in recovery ${partialRecoveryIds.join(",")}, unconfirmed rungs kept open): ${failureReason}`
-          : `KILL SWITCH ENGAGED: live ladder failed (${failureReason}) and the partial rollback could not be persisted`,
+        recoveryIds: [...partialRecoveryIds],
+        holdResult: {
+          action: "hold",
+          capital: toNumber(snapshot.capital),
+          peakCapital: toNumber(snapshot.peak),
+          openRungs: openRungCount(snapshot),
+          closedThisIteration: 0,
+          bookingStatus: "unbooked",
+          note: `live ladder execution failed (bar rolled back; ${partialRecoveryIds.length} confirmed rung exit(s) retained in recovery ${partialRecoveryIds.join(",")}, unconfirmed rungs kept open in last-booked state; close unbooked): ${failureReason}`,
+        },
       };
     }
     rollbackWorkingState(w, cloneWorking(snapshot));
@@ -3132,14 +3207,18 @@ function executeLadderLiveEvents(
       "state save failed after a rolled-back live ladder bar",
     );
     return {
-      action: "hold",
-      capital: toNumber(w.capital),
-      peakCapital: toNumber(w.peak),
-      openRungs: openRungCount(w),
-      closedThisIteration: 0,
-      note: rolled
-        ? `live ladder execution failed (bar rolled back): ${failureReason}`
-        : `KILL SWITCH ENGAGED: live ladder failed (${failureReason}) and the rollback could not be persisted`,
+      recoveryIds: [],
+      holdResult: {
+        action: "hold",
+        capital: toNumber(w.capital),
+        peakCapital: toNumber(w.peak),
+        openRungs: openRungCount(w),
+        closedThisIteration: 0,
+        bookingStatus: rolled ? "booked" : "unbooked",
+        note: rolled
+          ? `live ladder execution failed (bar rolled back): ${failureReason}`
+          : `KILL SWITCH ENGAGED: live ladder failed (${failureReason}) and the rollback could not be persisted`,
+      },
     };
   });
 }
@@ -3338,6 +3417,7 @@ function persistLadderFailedCloseRecovery(
       stateToWorking(bookedState),
       lastClose,
       options,
+      "unbooked",
     );
   });
 }
@@ -3364,13 +3444,13 @@ function deliverLadderCommittedNotifications(
         .listPendingBreakerNotifications()
         .pipe(Effect.result);
       if (pending._tag === "Failure") {
-        console.warn(
+        yield* Effect.logWarning(
           `[ladder] breaker delivery for ${notification.id} deferred: pending queue re-read failed (commit order preserved)`,
         );
         return;
       }
       if (pending.success[0]?.id !== notification.id) {
-        console.warn(
+        yield* Effect.logWarning(
           `[ladder] breaker delivery for ${notification.id} deferred behind earlier pending notifications (commit order preserved)`,
         );
         return;
@@ -3384,7 +3464,7 @@ function deliverLadderCommittedNotifications(
         )
         .pipe(Effect.result);
       if (delivered._tag === "Failure") {
-        console.warn(
+        yield* Effect.logWarning(
           `[ladder] breaker delivery for ${notification.id} failed; pending retained for next drain`,
         );
         return;
@@ -3393,7 +3473,7 @@ function deliverLadderCommittedNotifications(
         .deleteBreakerNotification(notification.id)
         .pipe(Effect.result);
       if (deleted._tag === "Failure") {
-        console.warn(
+        yield* Effect.logWarning(
           `[ladder] breaker notification ${notification.id} applied but cleanup failed; retained for next drain`,
         );
         return;
@@ -3443,7 +3523,14 @@ export function runLadderPaperTradingIteration(
           options.symbol,
           options.timeframe,
         )) ?? freshLadderState(options);
-      return ladderHoldResult(stored, ladderRecovery.failureNote);
+      return ladderHoldResult(
+        stored,
+        ladderRecovery.failureNote,
+        undefined,
+        undefined,
+        undefined,
+        "unbooked",
+      );
     }
     const drainBlocked = yield* drainPendingLadderBreakerNotifications(
       repo,
@@ -3527,7 +3614,8 @@ export function runLadderPaperTradingIteration(
       repo,
       services,
     );
-    if (liveResult) return liveResult;
+    if (liveResult?.holdResult) return liveResult.holdResult;
+    const liveRecoveryIds = liveResult?.recoveryIds ?? [];
 
     const nextState = workingToState(options, w, last.timestamp, state);
     if (iterationCloses.length > 0) {
@@ -3551,6 +3639,10 @@ export function runLadderPaperTradingIteration(
         breakerPnl,
         notificationId,
         "ladder close persistence failed after a confirmed fill",
+        // Per-rung recovery rows are consumed inside THIS transaction
+        // (#7) — until it commits they remain the replay evidence.
+        liveRecoveryIds,
+        ladderCombinedBaseline(options),
       );
       if (committed === null) {
         return yield* persistLadderFailedCloseRecovery(
@@ -3581,6 +3673,7 @@ export function runLadderPaperTradingIteration(
           w,
           last.close,
           options,
+          "unbooked",
         );
       }
     }

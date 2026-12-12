@@ -455,6 +455,10 @@ interface GridStateOperationResult {
   readonly state: GridPaperState;
   readonly note?: string;
   readonly earlyResult?: GridPaperTradingIterationResult;
+  /** OD1: the exit trade+state already committed via recordGridExit —
+   *  finalize must not make a second state write the condition of
+   *  reporting the booked close. */
+  readonly exitBooked?: boolean;
 }
 
 interface GridLiveStateInput {
@@ -608,6 +612,17 @@ function guardKilledGridState(
   PaperTradingRepositoryError | KillSwitchError
 > {
   return Effect.gen(function* () {
+    // OD2 (review 6309269704 outside-diff): the GLOBAL recovery kill
+    // switch blocks flat entries independently of state.killed — a
+    // retry-booked recovery reloads killed:false while the switch is
+    // still latched, and paper mode skips live reconciliation. This
+    // guard runs AFTER recovery replay, so booking stays ahead of it.
+    if (state.side === null && (yield* killSwitch.isEngaged())) {
+      return {
+        state,
+        earlyResult: gridHoldResult(state, "kill switch active"),
+      };
+    }
     if (!state.killed) return { state };
     if (yield* killSwitch.isEngaged()) {
       return {
@@ -1759,19 +1774,31 @@ function gridStateAfterPositionExit(
     updatedAt: new Date(),
     lastTimestamp: current.timestamp,
   };
-  return exit.killed ? { ...base, killed: true } : base;
+  // OD1: calculate the final drawdown latch BEFORE the exit
+  // transaction commits this state, so finalize needs no second write
+  // (and cannot un-report a booked close when that write fails).
+  const killed = exit.killed || gridDrawdownBreached(base);
+  return killed ? { ...base, killed: true } : base;
 }
 
 function gridPositionExitNote(
   state: GridPaperState,
   isLive: boolean,
   exit: GridPositionExit,
-  close: GridCloseTradeResult & { readonly exitPrice: Decimal },
+  close: GridCloseTradeResult & {
+    readonly exitPrice: Decimal;
+    readonly nextState: GridPaperState;
+  },
 ): string {
-  if (exit.reason === "liquidation") {
-    return `liquidated ${state.side} @ ${close.exitPrice.toFixed(2)} pnl=-100.000% (leverage=${state.leverage}x)`;
-  }
-  return `${isLive ? "[LIVE] " : ""}closed ${state.side} ${exit.reason} @ ${close.exitPrice.toFixed(2)} pnl=${close.trade.pnlPct.toFixed(3)}%`;
+  const base =
+    exit.reason === "liquidation"
+      ? `liquidated ${state.side} @ ${close.exitPrice.toFixed(2)} pnl=-100.000% (leverage=${state.leverage}x)`
+      : `${isLive ? "[LIVE] " : ""}closed ${state.side} ${exit.reason} @ ${close.exitPrice.toFixed(2)} pnl=${close.trade.pnlPct.toFixed(3)}%`;
+  // OD1: the latch was calculated into nextState before the exit
+  // transaction; surface it here (finalize no longer re-derives it).
+  return gridDrawdownBreached(close.nextState)
+    ? `${base}; kill switch triggered (drawdown limit ${state.maxDrawdownPct}%)`
+    : base;
 }
 
 function processGridPosition(
@@ -1803,6 +1830,7 @@ function processGridPosition(
     return {
       state: close.nextState,
       note: gridPositionExitNote(state, isLive, exit, close),
+      exitBooked: true,
     };
   });
 }
@@ -1813,6 +1841,8 @@ interface GridFinalizeInput {
   readonly current: Candle;
   readonly note: string;
   readonly repo: PaperTradingRepositoryService;
+  /** OD1: exit already committed trade+state; skip the second upsert. */
+  readonly exitBooked?: boolean;
 }
 
 function finalizeGridBar(
@@ -1827,13 +1857,23 @@ function finalizeGridBar(
       updatedAt: new Date(),
     };
     if (gridDrawdownBreached(state)) {
+      // Booked exits already carry the latch + note suffix from before
+      // their transaction (OD1) — only announce a latch finalized here.
+      if (input.exitBooked !== true) {
+        note =
+          note === "no action"
+            ? `kill switch triggered (drawdown limit ${state.maxDrawdownPct}%)`
+            : `${note}; kill switch triggered (drawdown limit ${state.maxDrawdownPct}%)`;
+      }
       state = { ...state, killed: true };
-      note =
-        note === "no action"
-          ? `kill switch triggered (drawdown limit ${state.maxDrawdownPct}%)`
-          : `${note}; kill switch triggered (drawdown limit ${state.maxDrawdownPct}%)`;
     }
-    yield* repo.saveGridState(state);
+    // OD1: a booked exit's state committed with the trade row; making
+    // this second upsert a condition of reporting it turned booked
+    // closes into skipped holds. Bars without a booked exit keep the
+    // normal state write.
+    if (input.exitBooked !== true) {
+      yield* repo.saveGridState(state);
+    }
     const closedLike = note.includes("closed") || note.startsWith("liquidated");
     return {
       action:
@@ -1887,7 +1927,7 @@ function drainPendingBreakerNotifications(
         )
         .pipe(Effect.result);
       if (applied._tag === "Failure") {
-        console.warn(
+        yield* Effect.logWarning(
           `[grid] breaker drain stopped at ${notification.id}: ${
             applied.failure instanceof Error
               ? applied.failure.message
@@ -1900,7 +1940,7 @@ function drainPendingBreakerNotifications(
         .deleteBreakerNotification(notification.id)
         .pipe(Effect.result);
       if (deleted._tag === "Failure") {
-        console.warn(
+        yield* Effect.logWarning(
           `[grid] breaker notification ${notification.id} applied but cleanup failed; retained for next drain (idempotent claim prevents double-count)`,
         );
         return true;
@@ -1929,13 +1969,13 @@ function deliverGridNotificationIfQueueEmpty(
       .listPendingBreakerNotifications()
       .pipe(Effect.result);
     if (pending._tag === "Failure") {
-      console.warn(
+      yield* Effect.logWarning(
         `[grid] breaker delivery for ${notification.id} deferred: pending queue re-read failed (commit order preserved)`,
       );
       return;
     }
     if (pending.success[0]?.id !== notification.id) {
-      console.warn(
+      yield* Effect.logWarning(
         `[grid] breaker delivery for ${notification.id} deferred behind earlier pending notifications (commit order preserved)`,
       );
       return;
@@ -1949,7 +1989,7 @@ function deliverGridNotificationIfQueueEmpty(
       )
       .pipe(Effect.result);
     if (delivered._tag === "Failure") {
-      console.warn(
+      yield* Effect.logWarning(
         `[grid] breaker delivery for ${notification.id} failed; pending notification retained for next drain`,
       );
       return;
@@ -1958,7 +1998,7 @@ function deliverGridNotificationIfQueueEmpty(
       .deleteBreakerNotification(notification.id)
       .pipe(Effect.result);
     if (deleted._tag === "Failure") {
-      console.warn(
+      yield* Effect.logWarning(
         `[grid] breaker notification ${notification.id} applied but cleanup failed; retained for next drain`,
       );
     }
@@ -2217,7 +2257,7 @@ function recordGridExitWithRetries(
         .recordGridExit(trade, nextState, recoveryId)
         .pipe(Effect.result);
       if (saved._tag === "Success") return { notification: saved.success };
-      console.warn(
+      yield* Effect.logWarning(
         `[grid] recordGridExit ${trade.id} attempt ${attempt + 1} failed: ${
           saved.failure instanceof Error
             ? saved.failure.message
@@ -2272,7 +2312,7 @@ function replayGridConfirmedExitRecoveries(
         parsed = null;
       }
       if (parsed === null) {
-        console.warn(
+        yield* Effect.logWarning(
           `[grid] confirmed-exit recovery ${recovery.id} is unparseable; failing closed`,
         );
         return {
@@ -2288,7 +2328,7 @@ function replayGridConfirmedExitRecoveries(
         parsed.trade.timeframe !== options.timeframe ||
         parsed.state.timeframe !== options.timeframe
       ) {
-        console.warn(
+        yield* Effect.logWarning(
           `[grid] confirmed-exit recovery ${recovery.id} belongs to timeframe ${parsed.trade.timeframe}/${parsed.state.timeframe}, not ${options.timeframe}; leaving it for its owner`,
         );
         continue;
@@ -2311,7 +2351,7 @@ function replayGridConfirmedExitRecoveries(
           failureNote: `confirmed grid exit ${parsed.trade.id} (order ${parsed.trade.exitOrderId ?? "unknown"}) still cannot be booked; recovery ${recovery.id} retained — kill switch engaged`,
         };
       }
-      console.warn(
+      yield* Effect.logWarning(
         `[grid] booked recovered confirmed exit ${parsed.trade.id} from ${recovery.id} without a venue order`,
       );
       bookedCount++;
@@ -2385,7 +2425,7 @@ export function runGridPaperTradingIteration(
     const drainBlocked =
       drainResult._tag === "Failure" ? true : drainResult.success;
     if (drainBlocked) {
-      console.warn(
+      yield* Effect.logWarning(
         `[grid] breaker notification drain incomplete; new entries blocked this iteration, exits still evaluated`,
       );
     }
@@ -2609,6 +2649,7 @@ function processGridBar(
         return { ...close, nextState };
       });
 
+    let exitBooked = false;
     if (state.side === null && input.entriesBlocked === true) {
       // Breaker state is known-stale or latched (drain applied a recovered
       // loss this iteration, or a notification remains pending) — block the
@@ -2651,6 +2692,7 @@ function processGridBar(
       );
       state = positionResult.state;
       if (positionResult.note !== undefined) note = positionResult.note;
+      exitBooked = positionResult.exitBooked === true;
     }
 
     return yield* finalizeGridBar({
@@ -2659,6 +2701,7 @@ function processGridBar(
       current,
       note,
       repo,
+      exitBooked,
     });
   });
 }

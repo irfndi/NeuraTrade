@@ -35,6 +35,7 @@ let lastTradingStop:
 let tradingStopError: string | undefined;
 
 let stubPositionMode: "one_way" | "hedge_mode" = "hedge_mode";
+let stubUpdatedTime = "0";
 
 function makeStubClient(): BybitClientImpl {
   calls = [];
@@ -47,6 +48,7 @@ function makeStubClient(): BybitClientImpl {
   lastTradingStop = undefined;
   tradingStopError = undefined;
   stubPositionMode = "hedge_mode";
+  stubUpdatedTime = "0";
   return {
     getPositionMode: () => stubPositionMode,
     getContract: () =>
@@ -112,6 +114,7 @@ function makeStubClient(): BybitClientImpl {
               : "0",
           cumExecQty: seqStatus === "Filled" ? (lastOrder?.qty ?? "0") : "0",
           cumExecFee: seqStatus === "Filled" ? "0.5" : "0",
+          updatedTime: stubUpdatedTime,
         };
       }),
     getOpenOrders: () => Effect.succeed(openOrders as never),
@@ -781,5 +784,28 @@ describe("Bybit getContract fail-closed (l3r)", () => {
     if (!outcome.ok) {
       expect(outcome.body).toContain("NOSUCHUSDT");
     }
+  });
+
+  // Review 6309269704 #11: an out-of-range venue updatedTime must not
+  // produce an Invalid Date; fall back to the local clock instead.
+  it("falls back to local time for an out-of-range venue updatedTime", async () => {
+    stubUpdatedTime = "8640000000000001";
+    const before = Date.now();
+    const fill = await run(
+      Effect.gen(function* () {
+        const adapter = yield* FuturesExchangeAdapter;
+        return yield* adapter.placeOrder({
+          symbol: "BTC/USDT:USDT",
+          side: "buy",
+          type: "market",
+          size: money(0.001),
+          productType: "USDT-FUTURES",
+          marginMode: "crossed",
+          leverage: 1,
+        });
+      }),
+    );
+    expect(Number.isFinite(fill.timestamp.getTime())).toBe(true);
+    expect(fill.timestamp.getTime()).toBeGreaterThanOrEqual(before - 1000);
   });
 });

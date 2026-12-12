@@ -2254,6 +2254,13 @@ function paperTradeProgram(args: PaperTradeArgs) {
         fundingRatePct8h: args.fundingRatePct8h,
         maintenanceMarginRate: args.maintenanceMarginRatePct / 100,
         replayBars: args.replayBars > 0 ? args.replayBars : undefined,
+        // Review 6309269704 #2: a watchlist partition's daily-loss
+        // denominator is the COMBINED account capital (args.capital =
+        // sum of all partitions), because the scoped ladder PnL/breaker
+        // reads sum every partition. Single-symbol runs omit it (the
+        // partition is the whole account).
+        combinedDailyBaselineCapital:
+          allocatedCapital !== undefined ? args.capital : undefined,
         forwardOnly: args.live || args.shadow === true,
         isLive: args.live,
         productType,
@@ -2382,6 +2389,7 @@ function paperTradeProgram(args: PaperTradeArgs) {
                   state.shortRungs.filter((r) => r.filled).length
                 : 0,
               closedThisIteration: 0,
+              bookingStatus: "unbooked" as const,
               note: `skip: ${err.reason}`,
             };
           }),
@@ -2457,10 +2465,10 @@ function paperTradeProgram(args: PaperTradeArgs) {
         if (paperRepo.saveLadderPortfolioMember === undefined) return;
         const ladderResult = input.result as LadderPaperIterationResult;
         // Unbooked confirmed closes must never persist capital/equity to
-        // the portfolio (review 6299861620 finding 3): the engine exposes
-        // last-booked values on those holds, and this guard keeps the CLI
-        // from writing even those until the recovery commits.
-        if (ladderResult.note.includes("close unbooked")) return;
+        // the portfolio (reviews 6299861620/6309269704): typed
+        // bookingStatus from the engine — not a note substring — so
+        // partial-exit and malformed-recovery holds are excluded too.
+        if (ladderResult.bookingStatus === "unbooked") return;
         ladderLiveCapital.set(input.entryKey, ladderResult.capital);
         // Call through the repo object — extracting the method unbound loses `this.db`.
         yield* paperRepo.saveLadderPortfolioMember({

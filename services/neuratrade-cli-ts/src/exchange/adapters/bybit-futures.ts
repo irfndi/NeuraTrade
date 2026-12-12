@@ -1480,9 +1480,11 @@ function pollBybitOrderFill(
       // midnight (PR #490 review 6299861620 finding 13).
       timestamp: (() => {
         const updatedMs = Number(data.updatedTime);
-        return Number.isFinite(updatedMs) && updatedMs > 0
-          ? new Date(updatedMs)
-          : new Date();
+        if (!Number.isFinite(updatedMs) || updatedMs <= 0) return new Date();
+        const venueDate = new Date(updatedMs);
+        // Out-of-range epochs (e.g. 8640000000000001) pass the finite
+        // check but produce an Invalid Date — fall back to local clock.
+        return Number.isFinite(venueDate.getTime()) ? venueDate : new Date();
       })(),
       leverage: input.leverage,
     };
