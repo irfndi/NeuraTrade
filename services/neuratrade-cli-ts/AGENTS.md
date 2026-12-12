@@ -32,22 +32,22 @@ services/neuratrade-cli-ts/
 
 ## WHERE TO LOOK
 
-| Task                      | Location                                                     | Notes                                                                            |
-| ------------------------- | ------------------------------------------------------------ | -------------------------------------------------------------------------------- |
-| CLI kit (parser/dispatch) | `src/cli/kit/kit.ts`                                         | `Command.make`/`Options.*` mirror the old @effect/cli API; help auto-generated   |
-| CLI command tree          | `src/cli/index.ts`                                           | Root command + subcommand wiring                                                 |
-| Gateway start/stop/status | `src/cli/gateway.ts`, `src/services/gateway-orchestrator.ts` | Process lifecycle                                                                |
-| Config loading            | `src/services/config.ts`, `src/schemas/*.ts`                 | env → runtime.json → config.json → defaults                                      |
-| Market data commands      | `src/cli/market.ts`                                          | fetch-candles, fetch-funding-rates, fetch-universe                               |
-| Bitget futures client     | `src/services/bitget-client.ts`                              | HMAC REST, USDT/COIN futures, PAPTRADING demo mode (`BITGET_USE_SANDBOX`)        |
+| Task                      | Location                                                     | Notes                                                                                   |
+| ------------------------- | ------------------------------------------------------------ | --------------------------------------------------------------------------------------- |
+| CLI kit (parser/dispatch) | `src/cli/kit/kit.ts`                                         | `Command.make`/`Options.*` mirror the old @effect/cli API; help auto-generated          |
+| CLI command tree          | `src/cli/index.ts`                                           | Root command + subcommand wiring                                                        |
+| Gateway start/stop/status | `src/cli/gateway.ts`, `src/services/gateway-orchestrator.ts` | Process lifecycle                                                                       |
+| Config loading            | `src/services/config.ts`, `src/schemas/*.ts`                 | env → runtime.json → config.json → defaults                                             |
+| Market data commands      | `src/cli/market.ts`                                          | fetch-candles, fetch-funding-rates, fetch-universe                                      |
+| Bitget futures client     | `src/services/bitget-client.ts`                              | HMAC REST, USDT/COIN futures, PAPTRADING demo mode (`BITGET_USE_SANDBOX`)               |
 | Market data persistence   | `src/market-data/repository.ts`                              | Schema-adaptive (slim CLI schema AND the wider shared schema with display_name/ccxt_id) |
-| Scalping engines          | `src/scalping/{composer,backtest,grid,exit-engine}.ts`       | Pure cores; Effect wrappers in `src/scalping/services.ts`                        |
-| Rule registry + specs     | `src/rules/{registry,spec,runtime,attribution}.ts`           | `neuratrade rules list/validate/run`; composer dispatches through registry       |
-| Readiness gates           | `src/scalping/readiness.ts`                                  | `evaluateReadiness` G1–G4 (frequency/economics/robustness/hold time)             |
-| Strategy profiles         | `src/scalping/strategy-profile.ts`                           | `findSymbolOverride` matches `BTC/USDT` ↔ `BTC/USDT:USDT` keys both ways         |
-| Exchange adapter port     | `src/exchange/adapter.ts`, `src/exchange/adapters/`          | Simulated + live adapters                                                        |
-| Paper/live trading        | `src/paper-trading/{engine,futures-engine,grid-engine}.ts`   | Iteration loop + persistence                                                     |
-| Pre-trade risk guards     | `src/risk/guards.ts`                                         | Drawdown, daily loss, position size limits                                       |
+| Scalping engines          | `src/scalping/{composer,backtest,grid,exit-engine}.ts`       | Pure cores; Effect wrappers in `src/scalping/services.ts`                               |
+| Rule registry + specs     | `src/rules/{registry,spec,runtime,attribution}.ts`           | `neuratrade rules list/validate/run`; composer dispatches through registry              |
+| Readiness gates           | `src/scalping/readiness.ts`                                  | `evaluateReadiness` G1–G4 (frequency/economics/robustness/hold time)                    |
+| Strategy profiles         | `src/scalping/strategy-profile.ts`                           | `findSymbolOverride` matches `BTC/USDT` ↔ `BTC/USDT:USDT` keys both ways                |
+| Exchange adapter port     | `src/exchange/adapter.ts`, `src/exchange/adapters/`          | Simulated + live adapters                                                               |
+| Paper/live trading        | `src/paper-trading/{engine,futures-engine,grid-engine}.ts`   | Iteration loop + persistence                                                            |
+| Pre-trade risk guards     | `src/risk/guards.ts`                                         | Drawdown, daily loss, position size limits                                              |
 
 ## LADDER PORTFOLIO (shared-capital watchlists)
 
