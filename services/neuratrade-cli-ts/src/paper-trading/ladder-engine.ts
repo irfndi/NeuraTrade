@@ -1056,11 +1056,20 @@ function applyLadderRiskExit(
   // live reconciliation can tell a retained loss pause from one caused
   // only by an excluded (never-sent) entry's modeled stop.
   const applyLossPause = (): void => {
-    if (exit.pauseAfterLoss && opts.gridPauseAfterLossBars > 0) {
-      w.paused = opts.gridPauseAfterLossBars;
-      for (let i = closesBefore; i < events.closes.length; i++) {
-        events.closes[i]!.pauseAfterLoss = true;
-      }
+    if (!exit.pauseAfterLoss || opts.gridPauseAfterLossBars <= 0) return;
+    // Capital-reduction rule (review 6313965046 #4): pause only when
+    // this exit's closes reduced capital net of funding/fees — each
+    // close's pnl already includes its funding leg — mirroring the
+    // backtest's closeAll any-loss test. A stop that funding credit
+    // turns profitable does not extend (or start) a pause in either
+    // engine.
+    const reducesCapital = events.closes
+      .slice(closesBefore)
+      .some((close) => money(close.pnl).lessThan(0));
+    if (!reducesCapital) return;
+    w.paused = opts.gridPauseAfterLossBars;
+    for (let i = closesBefore; i < events.closes.length; i++) {
+      events.closes[i]!.pauseAfterLoss = true;
     }
   };
   if (exit.resetAll) {
@@ -2740,6 +2749,88 @@ function resolveLadderStartIndex(
     : { index: nextIndex };
 }
 
+/** Merge candle groups by timestamp, oldest first (later groups win
+ *  on duplicate timestamps — the targeted/page bars are at least as
+ *  fresh as the initial window's copies of the same bar). */
+function mergeLadderCandles(
+  groups: ReadonlyArray<readonly CandleLike[]>,
+): CandleLike[] {
+  const byTs = new Map<number, CandleLike>();
+  for (const group of groups) {
+    for (const candle of group) {
+      byTs.set(candle.timestamp.getTime(), candle);
+    }
+  }
+  return [...byTs.values()].sort(
+    (a, b) => a.timestamp.getTime() - b.timestamp.getTime(),
+  );
+}
+
+/** The merged sequence truncated at the first timestamp gap after
+ *  the pending retained candle, or undefined when the pending
+ *  candle is absent. The cursor may only advance over this
+ *  contiguous evaluated sequence (a later missing marker stays
+ *  ahead of it). */
+function contiguousLadderCandlesFromPending(
+  merged: readonly CandleLike[],
+  pendingTs: number,
+  tfMs: number,
+): CandleLike[] | undefined {
+  const pendingIndex = merged.findIndex(
+    (c) => c.timestamp.getTime() === pendingTs,
+  );
+  if (pendingIndex < 0) return undefined;
+  let end = merged.length;
+  for (let i = pendingIndex + 1; i < merged.length; i++) {
+    const gap =
+      merged[i]!.timestamp.getTime() - merged[i - 1]!.timestamp.getTime();
+    if (gap !== tfMs) {
+      end = i;
+      break;
+    }
+  }
+  return [...merged.slice(0, end)];
+}
+
+/** Page BACKWARD from the latest window with the Bybit end cursor
+ *  (end = oldest merged bar, exclusive in the gateway) until the
+ *  merged pages cover fetchStartMs — or history/a page runs out.
+ *  A page adding nothing new, a short page, or the page cap ends
+ *  the walk; the merged result is judged by the caller's
+ *  pending/contiguity checks, never trusted blindly. */
+function pageLadderBybitCandlesBackward(
+  options: LadderPaperTradingOptions,
+  gateway: MarketDataGatewayService,
+  initial: readonly CandleLike[],
+  fetchStartMs: number,
+  cursorStartMs: number,
+  totalBars: number,
+): Effect.Effect<CandleLike[], MarketDataError> {
+  return Effect.gen(function* () {
+    const pageLimit = Math.min(1000, totalBars);
+    let merged = mergeLadderCandles([initial]);
+    let cursorMs = cursorStartMs;
+    for (let page = 0; page < 1000; page++) {
+      const fetched = yield* gateway.fetchOHLCV(
+        options.exchange,
+        options.symbol,
+        options.timeframe,
+        pageLimit,
+        new Date(cursorMs),
+      );
+      if (fetched.length === 0) break;
+      const before = merged.length;
+      merged = mergeLadderCandles([merged, fetched]);
+      if (merged.length === before) break;
+      if (fetched.length < pageLimit) break;
+      const oldest = merged[0]!.timestamp.getTime();
+      if (oldest <= fetchStartMs) break;
+      cursorMs = oldest;
+    }
+    return merged;
+  });
+}
+
 /** Initial candle fetch plus the retained-candle targeted fetch
  *  (review 6313160180 #2): when the pending exit-only candle falls
  *  outside the latest window, fetch a window covering it plus its
@@ -2748,11 +2839,16 @@ function resolveLadderStartIndex(
  *  Bitget treat `startTime` as an inclusive window START, while the
  *  Bybit gateway sends it as `end` (a BACKWARD cursor paging older
  *  bars) — so a fetchStart before T1 can never contain T1 on Bybit.
- *  For Bybit the cursor is therefore T1 + 1 bar (the end boundary
- *  that includes T1) with a limit spanning the warmup before it;
- *  Binance/Bitget keep the start-based fetch through the latest bar.
- *  If the targeted fetch cannot supply T1, the hold stands — never
- *  advance past it. */
+ *  For Bybit, page BACKWARD from the latest window (end = latest
+ *  + 1 bar) until the merged pages cover T1, its warmup, and every
+ *  candle in between (review 6313965046 #1): replacing the latest
+ *  window with a T1-ending page would skip the gap bars entirely,
+ *  so a stop touched only inside the gap would never evaluate.
+ *  Binance/Bitget keep the start-based fetch through the latest bar
+ *  and merge it the same way. The merged sequence is truncated at
+ *  the first timestamp gap after T1, so the cursor only ever
+ *  advances over a contiguous evaluated sequence. If no fetch can
+ *  supply T1, the hold stands — never advance past it. */
 function fetchLadderCandlesAndStart(
   state: LadderPaperState,
   options: LadderPaperTradingOptions,
@@ -2780,34 +2876,48 @@ function fetchLadderCandlesAndStart(
       if (pendingTs !== undefined) {
         const tfMs = timeframeMs(options.timeframe);
         const warmupBars = ladderWarmupBars(options) + 1;
-        const fetchStart = new Date(pendingTs - warmupBars * tfMs);
+        const fetchStartMs = pendingTs - warmupBars * tfMs;
+        const fetchStart = new Date(fetchStartMs);
         const lastTs = candles[candles.length - 1]!.timestamp.getTime();
         // Bybit's gateway cursor is an END boundary (see the doc
-        // above): end = T1 + 1 bar includes T1, and the limit spans
-        // warmupBars + 2 bars ending there. Start-cursor gateways
-        // (Binance/Bitget) fetch forward from fetchStart through the
-        // latest bar instead.
+        // above): page backward from the latest window so the merged
+        // pages cover the warmup, T1, and the whole gap through the
+        // latest bar. Start-cursor gateways (Binance/Bitget) fetch
+        // forward from fetchStart through the latest bar in one call.
         const bybitEndCursor = options.exchange
           .toLowerCase()
           .startsWith("bybit");
-        const targetedCursor = bybitEndCursor
-          ? new Date(pendingTs + tfMs)
-          : fetchStart;
-        const targetedLimit = Math.max(
+        const totalBars = Math.max(
           2,
-          bybitEndCursor
-            ? warmupBars + 2
-            : Math.ceil((lastTs - fetchStart.getTime()) / tfMs) + 2,
+          Math.ceil((lastTs - fetchStartMs) / tfMs) + 2,
         );
-        const targeted = yield* gateway.fetchOHLCV(
-          options.exchange,
-          options.symbol,
-          options.timeframe,
-          targetedLimit,
-          targetedCursor,
+        let merged: ReadonlyArray<CandleLike>;
+        if (bybitEndCursor) {
+          merged = yield* pageLadderBybitCandlesBackward(
+            options,
+            gateway,
+            candles,
+            fetchStartMs,
+            lastTs + tfMs,
+            totalBars,
+          );
+        } else {
+          const targeted = yield* gateway.fetchOHLCV(
+            options.exchange,
+            options.symbol,
+            options.timeframe,
+            totalBars,
+            fetchStart,
+          );
+          merged = mergeLadderCandles([candles, targeted]);
+        }
+        const contiguous = contiguousLadderCandlesFromPending(
+          merged,
+          pendingTs,
+          tfMs,
         );
-        if (targeted.some((c) => c.timestamp.getTime() === pendingTs)) {
-          candles = targeted;
+        if (contiguous !== undefined) {
+          candles = contiguous;
           start = resolveLadderStartIndex(state, options, candles);
         }
       }
@@ -4576,6 +4686,31 @@ function confirmedEntryRung(
   };
 }
 
+/** Cursor for the plain live-execution rollback: the pre-iteration
+ *  cursor whenever the bar's stops were never (fully) processed — a
+ *  repository read failure, any modeled close in the batch, or a
+ *  truncated window whose modeled prefix this rollback discards —
+ *  else the last fetched candle. */
+function ladderRollbackCursorTimestamp(
+  state: LadderPaperState,
+  last: CandleLike,
+  processedThrough: CandleLike | undefined,
+  hasCloses: boolean,
+  failure:
+    | ExchangeError
+    | RiskError
+    | PaperTradingRepositoryError
+    | KillSwitchError,
+): Date | null {
+  const truncatedWindow =
+    processedThrough?.timestamp.getTime() !== last.timestamp.getTime();
+  return failure instanceof PaperTradingRepositoryError ||
+    hasCloses ||
+    truncatedWindow
+    ? state.lastTimestamp
+    : last.timestamp;
+}
+
 function executeLadderLiveEvents(
   options: LadderPaperTradingOptions,
   state: LadderPaperState,
@@ -4586,6 +4721,7 @@ function executeLadderLiveEvents(
   last: CandleLike,
   repo: PaperTradingRepositoryService,
   services: LadderOptionalServices,
+  processedThrough?: CandleLike,
 ): Effect.Effect<
   LadderLiveOutcome | null,
   PaperTradingRepositoryError | KillSwitchError
@@ -5148,13 +5284,25 @@ function executeLadderLiveEvents(
     // including a recovered exit-only candle whose retrying close
     // returned no fill again (#6), which must stay eligible until the
     // venue confirms or the position is verified gone.
+    // A truncated window (modelLadderBars stopped before a pending
+    // exit-only candle absent from the fetched window, so
+    // processedThrough trails the last fetched candle) rolls back to
+    // the PRE-ITERATION cursor too (review 6313965046 #2): the modeled
+    // prefix's effects are discarded by this rollback, so committing
+    // even the prefix would skip re-evaluating them — and committing
+    // the last fetched candle would strand the missing marker behind
+    // the cursor forever. The successful path still commits the
+    // processed prefix via processedThrough in the caller.
     const rolledState = workingToState(
       options,
       w,
-      outcome.failure instanceof PaperTradingRepositoryError ||
-        closes.length > 0
-        ? state.lastTimestamp
-        : last.timestamp,
+      ladderRollbackCursorTimestamp(
+        state,
+        last,
+        processedThrough,
+        closes.length > 0,
+        outcome.failure,
+      ),
       state,
     );
     // Same durability rule as the success path: a rollback write that cannot
@@ -6089,6 +6237,7 @@ export function runLadderPaperTradingIteration(
       last,
       repo,
       services,
+      processedThrough,
     );
     if (liveResult?.holdResult) return liveResult.holdResult;
     const liveRecoveryIds = liveResult?.recoveryIds ?? [];

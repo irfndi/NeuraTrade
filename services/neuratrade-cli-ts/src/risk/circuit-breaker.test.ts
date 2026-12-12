@@ -893,6 +893,47 @@ describe("CircuitBreakerService", () => {
     }
   });
 
+  // Review 6313965046 #3: clamping PnL and baseline exponents
+  // independently fabricates a ratio (-1e-10003 on 1e-10001 became
+  // -1e-10000/1e-10000 = -100% and tripped). The common exponent
+  // shift preserves the difference: both cases below are exactly
+  // -1% at a 2% limit and must stay closed.
+  it("preserves the pnl/baseline exponent difference in mixed mode", async () => {
+    setSystemTime(new Date("2026-08-20T12:00:00.000Z"));
+    try {
+      const crDb = freshDb();
+      const crCb = makeCircuitBreakerService(crDb, 2);
+      // Break-even on baseline 1 anchors money mode; the extreme
+      // baseline change then selects mixed (percentage) mode.
+      await Effect.runPromise(crCb.recordTradeResult(money("0"), money("1")));
+      await Effect.runPromise(
+        crCb.recordTradeResult(money("-1e-10003"), money("1e-10001")),
+      );
+      expect(await Effect.runPromise(crCb.isOpen())).toBe(false);
+      expect(await Effect.runPromise(crCb.currentDailyLossPct())).toBeCloseTo(
+        1,
+        6,
+      );
+      crDb.close();
+
+      // Control inside the old clamp bound: also exactly -1%.
+      const ctlDb = freshDb();
+      const ctlCb = makeCircuitBreakerService(ctlDb, 2);
+      await Effect.runPromise(ctlCb.recordTradeResult(money("0"), money("1")));
+      await Effect.runPromise(
+        ctlCb.recordTradeResult(money("-1e-103"), money("1e-101")),
+      );
+      expect(await Effect.runPromise(ctlCb.isOpen())).toBe(false);
+      expect(await Effect.runPromise(ctlCb.currentDailyLossPct())).toBeCloseTo(
+        1,
+        6,
+      );
+      ctlDb.close();
+    } finally {
+      setSystemTime();
+    }
+  });
+
   // Review 6312368739 #14: a vanished previously-observed open row must
   // NOT be recreated closed by the next break-even close — the apply
   // fails closed and the notification claim rolls back with it.

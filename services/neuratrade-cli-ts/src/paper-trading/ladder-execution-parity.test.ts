@@ -67,6 +67,33 @@ function pausedTwoSidedSeries(): CandleLike[] {
   ];
 }
 
+/**
+ * Profitable held-stop pause case (review 6313965046 #4): bar 1
+ * fills both sides; ~70 benign bars accrue funding on the held
+ * short; bar 70 stops the long at a loss (pause = 3); bar 71 stops
+ * the held short WHILE paused — its funding credit exceeds the
+ * price loss, so the close is net-profitable and must NOT extend
+ * the pause in either engine. Bars 72-73 burn the remaining pause;
+ * bar 74 re-seeds and fills a long that bar 75 takes profit on —
+ * observable only if both engines resume entries on the same bar.
+ */
+function profitablePausedStopSeries() {
+  const series: CandleLike[] = [
+    candle(100, 100, 100, 100, 0),
+    candle(100, 102, 98, 100, 1),
+  ];
+  for (let i = 2; i < 70; i++) {
+    series.push(candle(100, 100, 100, 100, i));
+  }
+  series.push(candle(100, 100, 96.5, 98, 70));
+  series.push(candle(98, 104, 100, 103, 71));
+  series.push(candle(100, 100, 100, 100, 72));
+  series.push(candle(100, 100, 100, 100, 73));
+  series.push(candle(100, 100, 98.9, 99.5, 74));
+  series.push(candle(99.5, 109.5, 99.5, 109, 75));
+  return { series, heldStopBar: 71, refillBar: 74, targetBar: 75 };
+}
+
 /** Downtrend then bounce: fills the short ladder, stops one side out. */
 function stopOutSeries(): CandleLike[] {
   return [
@@ -212,6 +239,53 @@ describe("execution parity: backtest vs incremental engine (golden)", () => {
       }
     });
   }
+
+  it("does not extend a pause when a held short stops at a profit during it", () => {
+    const { series, heldStopBar, refillBar, targetBar } =
+      profitablePausedStopSeries();
+    const opts = baseOptions({
+      stopRatio: 2,
+      targetRatio: 10,
+      gridPauseAfterLossBars: 3,
+      fundingRatePct8h: 2,
+    });
+
+    // Incremental: the held short's stop close is net-profitable
+    // (funding credit included in its pnl) and the pause simply
+    // decrements 3 -> 2 instead of resetting to 3.
+    const w = freshWorkingState(opts.initialCapital);
+    let heldStopPnl: number | undefined;
+    let pausedAfterHeldStop: number | undefined;
+    const replayTargetEntryTimestamps: number[] = [];
+    for (let i = 1; i < series.length; i++) {
+      const events = advanceLadderBar(w, series, i, opts, null);
+      for (const close of events.closes) {
+        if (i === heldStopBar) heldStopPnl = Number(close.pnl);
+        if (close.side === "long" && close.reason === "target") {
+          replayTargetEntryTimestamps.push(close.entryTimestamp);
+        }
+      }
+      if (i === heldStopBar) pausedAfterHeldStop = w.paused;
+    }
+    expect(heldStopPnl).toBeGreaterThan(0);
+    expect(pausedAfterHeldStop).toBe(2);
+    expect(replayTargetEntryTimestamps).toEqual([
+      series[refillBar]!.timestamp.getTime(),
+    ]);
+
+    // Backtest: same observable timing — the bar-74 long fill takes
+    // profit on bar 75, which only happens if its pause also
+    // expired without extension at the profitable held stop.
+    const golden = runLadderGridBacktest(series, opts);
+    const target = golden.trades.find(
+      (t) =>
+        t.side === "long" &&
+        t.exitReason === "target" &&
+        t.entryBar === refillBar,
+    );
+    expect(target).toBeDefined();
+    expect(target?.exitBar).toBe(targetBar);
+  });
 
   it("charges ADVERSE slippage on stop exits (losses are not understated)", () => {
     const opts = baseOptions({ slippageBps: 5 });

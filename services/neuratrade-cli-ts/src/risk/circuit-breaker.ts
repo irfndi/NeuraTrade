@@ -346,28 +346,48 @@ function normalizeFraction(n: bigint, d: bigint): ExactFraction {
 /** Largest |exponent| expanded into a BigInt fraction (review
  *  6313499252 #9): finite Decimals can carry exponents like
  *  1e-9000000000000000 whose expanded 10**exp10 throws a RangeError.
- *  Beyond the bound the value is either far below any realistic
- *  baseline/limit ratio or far above it, so clamping the exponent
- *  preserves every trip decision at bounded cost — this path only
- *  serves mixed/percentage mode; money mode never builds a fraction. */
+ *  Beyond the bound a standalone value is either far below any
+ *  realistic baseline/limit ratio or far above it, so clamping its
+ *  exponent preserves every trip decision at bounded cost — this
+ *  path only serves mixed/percentage mode; money mode never builds
+ *  a fraction. Ratios never clamp the two operands independently
+ *  (review 6313965046 #3): pnlPctFraction preserves their exponent
+ *  DIFFERENCE via one common shift, clamped only as a difference. */
 const MAX_FRACTION_EXP10 = 10000;
 
-/** Exact fraction for a finite Decimal (decimal string -> rational). */
-function decimalToFraction(value: Decimal): ExactFraction {
+/** Decimal string decomposed as signed digits × 10^exp10, exp10 exact. */
+interface DecimalParts {
+  readonly n: bigint;
+  readonly exp10: bigint;
+}
+
+function decimalParts(value: Decimal): DecimalParts | null {
   const m = /^([+-]?)(\d*)(?:\.(\d*))?(?:[eE]([+-]?\d+))?$/.exec(
     value.toString(),
   );
-  if (m === null) return { n: 0n, d: 1n };
+  if (m === null) return null;
   const intPart = m[2] ?? "";
   const fracPart = m[3] ?? "";
   const digits = `${intPart}${fracPart}`.replace(/^0+(?=\d)/, "");
-  const rawExp10 = (m[4] ? Number(m[4]) : 0) - fracPart.length;
-  const exp10 = Math.max(
-    -MAX_FRACTION_EXP10,
-    Math.min(MAX_FRACTION_EXP10, rawExp10),
-  );
   let n = digits === "" ? 0n : BigInt(digits);
   if (m[1] === "-") n = -n;
+  const exp10 = (m[4] ? BigInt(m[4]) : 0n) - BigInt(fracPart.length);
+  return { n, exp10 };
+}
+
+function clampExp10(exp10: bigint): number {
+  const max = BigInt(MAX_FRACTION_EXP10);
+  if (exp10 > max) return MAX_FRACTION_EXP10;
+  if (exp10 < -max) return -MAX_FRACTION_EXP10;
+  return Number(exp10);
+}
+
+/** Exact fraction for a finite Decimal (decimal string -> rational). */
+function decimalToFraction(value: Decimal): ExactFraction {
+  const parts = decimalParts(value);
+  if (parts === null) return { n: 0n, d: 1n };
+  const exp10 = clampExp10(parts.exp10);
+  let n = parts.n;
   let d = 1n;
   if (exp10 >= 0) n *= 10n ** BigInt(exp10);
   else d = 10n ** BigInt(-exp10);
@@ -378,11 +398,24 @@ function addFractions(a: ExactFraction, b: ExactFraction): ExactFraction {
   return normalizeFraction(a.n * b.d + b.n * a.d, a.d * b.d);
 }
 
-/** `pnl * 100 / baseline` as an exact fraction. */
+/** `pnl * 100 / baseline` as an exact fraction. The exponent shift is
+ *  COMMON to both operands (review 6313965046 #3): -1e-10003 on a
+ *  1e-10001 baseline is -1%, never the -100% that clamping each
+ *  exponent to -10000 independently would fabricate. Only the
+ *  difference is bounded, so an extreme-but-equal pair of exponents
+ *  still forms its exact small ratio. */
 function pnlPctFraction(pnl: Decimal, baseline: Decimal): ExactFraction {
-  const p = decimalToFraction(pnl);
-  const b = decimalToFraction(baseline);
-  return normalizeFraction(p.n * 100n * b.d, p.d * b.n);
+  const p = decimalParts(pnl);
+  const b = decimalParts(baseline);
+  if (p === null || b === null || p.n === 0n || b.n === 0n) {
+    return { n: 0n, d: 1n };
+  }
+  const expDiff = clampExp10(p.exp10 - b.exp10);
+  let num = p.n * 100n;
+  let den = b.n;
+  if (expDiff >= 0) num *= 10n ** BigInt(expDiff);
+  else den *= 10n ** BigInt(-expDiff);
+  return normalizeFraction(num, den);
 }
 
 /** Stored TEXT column for one fraction leg; NULL when money mode
@@ -494,7 +527,7 @@ function breakerAccumTotals(
   // Decimal cross-multiplication alone, and the stored fraction
   // columns stay NULL so a later baseline change re-derives the prior
   // ratio from the exact money total + stored baseline (bounded by
-  // decimalToFraction's exponent clamp) instead of a stale fraction.
+  // the common exponent-difference clamp) instead of a stale fraction.
   let pctFraction: ExactFraction | null = null;
   let pctTrips = false;
   if (!moneyMode) {

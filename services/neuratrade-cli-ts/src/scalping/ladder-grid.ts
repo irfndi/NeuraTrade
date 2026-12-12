@@ -22,7 +22,8 @@
  *    so gridMaxGrids is the stop margin BEYOND the deepest rung (matches the
  *    single-position semantics: stop is gridMaxGrids steps from the entry).
  *  - The ladder goes flat when all filled rungs have closed; it then re-seeds
- *    on a later bar. pauseAfterLossBars applies after a ladder stop-out.
+ *    on a later bar. pauseAfterLossBars applies after a ladder stop-out
+ *    that reduces capital net of funding/fees (review 6313965046 #4).
  *  - Optional SMA/EMA trend filter (onlyWithTrend).
  *
  * PnL accounting: each rung is sized positionFraction/N of capital, capital
@@ -63,7 +64,8 @@ export interface LadderOptions {
   readonly gridStepPct: number;
   /** Stop margin (in steps) BEYOND the deepest rung. */
   readonly gridMaxGrids: number;
-  /** Bars to pause after a losing stop-out (0 = no pause). */
+  /** Bars to pause after a stop-out that reduces capital net of
+   *  funding/fees (0 = no pause; review 6313965046 #4). */
   readonly gridPauseAfterLossBars: number;
   /** Round-trip fee percent (maker each side, symmetric baseline). */
   readonly feePct: number;
