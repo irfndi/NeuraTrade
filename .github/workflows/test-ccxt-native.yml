@@ -17,7 +17,7 @@ jobs:
         with:
           # Same pin as validation.yml so this push-triggered workflow exercises
           # the identical runtime the suites are validated against.
-          bun-version: "1.4.2"
+          bun-version: "1.4.5"
       # A fresh checkout has no node_modules: every test importing the CLI's
       # src (e.g. growth-sizing-sweep -> grid-universe.ts -> `effect`) died
       # in ~8s with "Cannot find package 'effect'" — red on every push since
