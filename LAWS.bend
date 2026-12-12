@@ -223,3 +223,604 @@ def armed_kept_under_chop(dd, close_above):
 
 def filled_dominates_gates(ch, owt):
   {==}
+
+# ---------------------------------------------------------------------------
+# I2 — pointwise pre-trade caps, contrapositive (formal pilot slice).
+#
+# Mirrors the INTEGER gate in crates/nt-risk/src/lib.rs (`approve_full`):
+# `position_risk_violations` (position%, notional%, min-orderable%),
+# `drawdown_violations` (drawdown%, daily-loss%), and
+# `trade_count_violations` (trades/day). Caps are parameters, not baked-in
+# defaults, so the laws hold for any cap values.
+#
+# NON-CLAIM: these laws prove statements about this integer (U32) mirror
+# ONLY. They do NOT prove anything about the live TypeScript float guard in
+# services/neuratrade-cli-ts/src/risk/guards.ts (`makeRiskGuard`), whose
+# float division/rounding can differ at boundaries. The mirror also assumes
+# non-negative money inputs (Rust `Money` is signed i64; `pct_of` clamps
+# negative percentages to 0, which U32 cannot represent; pct_risk also
+# saturates above U32.MAX — see its note below).
+#
+# DEFAULT DIVERGENCE (flagged, NOT fixed here): TS live defaults are
+# maxDrawdownPct=5 / maxDailyLossPct=2 (guards.ts `defaultRiskLimits(true)`)
+# while Rust `RiskLimits::live()` ships 15 / 5. The caps below are quantified
+# parameters, so no default is changed by these laws. A second basis
+# divergence: Rust daily loss is (day_start-current)/day_start, TS is
+# -dailyRealizedPnl/startOfDayCapital — the mirror follows Rust.
+#
+# NOT modelled (Rust `approve_full` also requires these for `Ok`, so
+# approve => cap below is the sound direction; cap-violation => reject):
+# capital floor, live-trading switch, symbol/product allowlists, leverage
+# cap, and throughput notes (Rust returns throughput on the Ok path; TS
+# folds it into hard violations — either way it is outside I2's six caps).
+
+# Rust `pct_of(part, whole)`: part*100/whole truncated, 0 when whole<=0.
+# Overflow (CR 6312601015): Bend `U32.mul` wraps at 32 bits, so the naive
+# `U32.div(U32.mul(part, 100), whole)` diverges from Rust's i128 product
+# (part=42949673, whole=100000000 wrapped to 0; Rust computes 42). Bend
+# Base has no U64, so the product is built as a 64-bit (hi, lo) U32 pair
+# from 16-bit limbs (each limb*100 fits U32) and divided by a 64-step
+# shift-subtract loop (Nat fuel); the remainder doubling detects its own
+# U32 overflow (rem >= 2^31) instead of wrapping silently.
+# LIMITATION (explicit): the result type is U32, so a true percentage
+# above U32.MAX (4294967295) saturates at U32.MAX instead of matching
+# Rust's i128 value. The mirror is exact whenever the true percentage
+# fits U32; above that the cap comparisons this pct feeds still see
+# "greater than any cap < U32.MAX".
+def pct_div64_go(fuel: Nat, +whole: U32, +rem: U32, +dhi: U32, +dlo: U32, +qhi: U32, +qlo: U32) -> U32:
+  match fuel:
+    case 0n:
+      Bool.pick(U32, U32.is_ne(qhi, {0 : U32}), {4294967295 : U32}, qlo)
+    case 1n+p:
+      bit_lo = U32.is_ge(dlo, {2147483648 : U32})
+      bit_hi = U32.is_ge(dhi, {2147483648 : U32})
+      bit_qlo = U32.is_ge(qlo, {2147483648 : U32})
+      rem_ovf = U32.is_ge(rem, {2147483648 : U32})
+      +rem_sh = U32.add(U32.shl(rem), Bool.to_u32(bit_hi))
+      +ge = Bool.or(rem_ovf, U32.is_ge(rem_sh, whole))
+      rem2 = Bool.pick(U32, ge, U32.sub(rem_sh, whole), rem_sh)
+      dlo2 = U32.shl(dlo)
+      dhi2 = U32.add(U32.shl(dhi), Bool.to_u32(bit_lo))
+      qlo2 = U32.add(U32.shl(qlo), Bool.to_u32(ge))
+      qhi2 = U32.add(U32.shl(qhi), Bool.to_u32(bit_qlo))
+      pct_div64_go(p, whole, rem2, dhi2, dlo2, qhi2, qlo2)
+
+def pct_risk_nz(+part: U32, whole: U32) -> U32:
+  hi16 = U32.shrn(part, 16n)
+  lo16 = U32.and(part, {65535 : U32})
+  +hi100 = U32.mul(hi16, {100 : U32})
+  +lo100 = U32.mul(lo16, {100 : U32})
+  ahi = U32.shrn(hi100, 16n)
+  alo = U32.and(hi100, {65535 : U32})
+  +dlo = U32.add(U32.mul(alo, {65536 : U32}), lo100)
+  carry = Bool.to_u32(U32.is_lt(dlo, lo100))
+  dhi = U32.add(ahi, carry)
+  pct_div64_go(64n, whole, {0 : U32}, dhi, dlo, {0 : U32}, {0 : U32})
+
+def pct_risk(+part: U32, +whole: U32) -> U32:
+  Bool.pick(U32, U32.is_eq(whole, {0 : U32}), {0 : U32}, pct_risk_nz(part, whole))
+
+# Boundary laws pinning the overflow fix at the CR counterexample and at
+# the saturation limit (concrete cases; symbolic laws cannot reduce).
+law pct_risk_overflow_boundary:
+  { pct_risk({42949673 : U32}, {100000000 : U32}) == {42 : U32} : U32 }
+
+law pct_risk_exact_full:
+  { pct_risk({100000000 : U32}, {100000000 : U32}) == {100 : U32} : U32 }
+
+law pct_risk_saturates_above_u32:
+  { pct_risk({4294967295 : U32}, {1 : U32}) == {4294967295 : U32} : U32 }
+
+def pct_risk_overflow_boundary():
+  {==}
+
+def pct_risk_exact_full():
+  {==}
+
+def pct_risk_saturates_above_u32():
+  {==}
+
+# Rust `leverage.max(1)` in `position_risk_violations`.
+def lev_floor(lev: U32) -> U32:
+  U32.max(lev, {1 : U32})
+
+# Rust `(from - to).max(0)` (drawdown/daily-loss shortfall), saturating.
+def shortfall(+from_v: U32, +to_v: U32) -> U32:
+  Bool.pick(U32, U32.is_ge(to_v, from_v), {0 : U32}, U32.sub(from_v, to_v))
+
+def position_ok(pos_val: U32, lev: U32, capital: U32, max_pos_pct: U32) -> Bool:
+  Bool.not(U32.is_gt(pct_risk(U32.div(pos_val, lev_floor(lev)), capital), max_pos_pct))
+
+def notional_ok(notional_val: U32, capital: U32, max_notional_pct: U32) -> Bool:
+  Bool.not(U32.is_gt(pct_risk(notional_val, capital), max_notional_pct))
+
+def min_orderable_ok(min_orderable: U32, lev: U32, capital: U32, max_pos_pct: U32) -> Bool:
+  Bool.not(U32.is_gt(pct_risk(U32.div(min_orderable, lev_floor(lev)), capital), max_pos_pct))
+
+def drawdown_ok(current: U32, +peak: U32, max_dd_pct: U32) -> Bool:
+  Bool.not(U32.is_gt(pct_risk(shortfall(peak, current), peak), max_dd_pct))
+
+def daily_loss_ok(current: U32, +day_start: U32, max_dl_pct: U32) -> Bool:
+  Bool.not(U32.is_gt(pct_risk(shortfall(day_start, current), day_start), max_dl_pct))
+
+# Rust: violation iff trades_today >= max (note >=, unlike the > caps above).
+def trades_ok(trades_today: U32, max_trades_day: U32) -> Bool:
+  Bool.not(U32.is_ge(trades_today, max_trades_day))
+
+def caps_approve(s_ok: Bool, n_ok: Bool, m_ok: Bool, dd_ok: Bool, dl_ok: Bool, t_ok: Bool) -> Bool:
+  Bool.and(s_ok, Bool.and(n_ok, Bool.and(m_ok, Bool.and(dd_ok, Bool.and(dl_ok, t_ok)))))
+
+def risk_ok(
+  pos_val: U32, notional_val: U32, min_orderable: U32, +lev: U32, +capital: U32,
+  +current: U32, peak: U32, day_start: U32, trades_today: U32,
+  +max_pos_pct: U32, max_notional_pct: U32, max_dd_pct: U32, max_dl_pct: U32, max_trades_day: U32,
+) -> Bool:
+  caps_approve(
+    position_ok(pos_val, lev, capital, max_pos_pct),
+    notional_ok(notional_val, capital, max_notional_pct),
+    min_orderable_ok(min_orderable, lev, capital, max_pos_pct),
+    drawdown_ok(current, peak, max_dd_pct),
+    daily_loss_ok(current, day_start, max_dl_pct),
+    trades_ok(trades_today, max_trades_day),
+  )
+
+# Abstract layer: approve => each component ok, as `ok OR NOT approve`
+# (Bool.or matches its first arg, so splitting the target ok — and, for
+# later components, the earlier oks in binder order — reduces every leaf).
+law approve_requires_position_ok:
+  for s_ok: Bool
+  for n_ok: Bool
+  for m_ok: Bool
+  for dd_ok: Bool
+  for dl_ok: Bool
+  for t_ok: Bool
+  { Bool.or(s_ok, Bool.not(caps_approve(s_ok, n_ok, m_ok, dd_ok, dl_ok, t_ok))) == True{} : Bool }
+
+law approve_requires_notional_ok:
+  for s_ok: Bool
+  for n_ok: Bool
+  for m_ok: Bool
+  for dd_ok: Bool
+  for dl_ok: Bool
+  for t_ok: Bool
+  { Bool.or(n_ok, Bool.not(caps_approve(s_ok, n_ok, m_ok, dd_ok, dl_ok, t_ok))) == True{} : Bool }
+
+law approve_requires_min_orderable_ok:
+  for s_ok: Bool
+  for n_ok: Bool
+  for m_ok: Bool
+  for dd_ok: Bool
+  for dl_ok: Bool
+  for t_ok: Bool
+  { Bool.or(m_ok, Bool.not(caps_approve(s_ok, n_ok, m_ok, dd_ok, dl_ok, t_ok))) == True{} : Bool }
+
+law approve_requires_drawdown_ok:
+  for s_ok: Bool
+  for n_ok: Bool
+  for m_ok: Bool
+  for dd_ok: Bool
+  for dl_ok: Bool
+  for t_ok: Bool
+  { Bool.or(dd_ok, Bool.not(caps_approve(s_ok, n_ok, m_ok, dd_ok, dl_ok, t_ok))) == True{} : Bool }
+
+law approve_requires_daily_loss_ok:
+  for s_ok: Bool
+  for n_ok: Bool
+  for m_ok: Bool
+  for dd_ok: Bool
+  for dl_ok: Bool
+  for t_ok: Bool
+  { Bool.or(dl_ok, Bool.not(caps_approve(s_ok, n_ok, m_ok, dd_ok, dl_ok, t_ok))) == True{} : Bool }
+
+law approve_requires_trades_ok:
+  for s_ok: Bool
+  for n_ok: Bool
+  for m_ok: Bool
+  for dd_ok: Bool
+  for dl_ok: Bool
+  for t_ok: Bool
+  { Bool.or(t_ok, Bool.not(caps_approve(s_ok, n_ok, m_ok, dd_ok, dl_ok, t_ok))) == True{} : Bool }
+
+# Concrete layer: approve => each pct inequality holds (phrased as
+# `not(pct > cap)`, or `not(trades >= max)` for the daily cap), for all
+# numeric inputs. Proofs apply the abstract laws to the concrete ok defs.
+law approve_implies_position_le:
+  for +pos_val: U32
+  for +notional_val: U32
+  for +min_orderable: U32
+  for +lev: U32
+  for +capital: U32
+  for +current: U32
+  for +peak: U32
+  for +day_start: U32
+  for +trades_today: U32
+  for +max_pos_pct: U32
+  for +max_notional_pct: U32
+  for +max_dd_pct: U32
+  for +max_dl_pct: U32
+  for +max_trades_day: U32
+  { Bool.or(Bool.not(U32.is_gt(pct_risk(U32.div(pos_val, lev_floor(lev)), capital), max_pos_pct)), Bool.not(risk_ok(pos_val, notional_val, min_orderable, lev, capital, current, peak, day_start, trades_today, max_pos_pct, max_notional_pct, max_dd_pct, max_dl_pct, max_trades_day))) == True{} : Bool }
+
+law approve_implies_notional_le:
+  for +pos_val: U32
+  for +notional_val: U32
+  for +min_orderable: U32
+  for +lev: U32
+  for +capital: U32
+  for +current: U32
+  for +peak: U32
+  for +day_start: U32
+  for +trades_today: U32
+  for +max_pos_pct: U32
+  for +max_notional_pct: U32
+  for +max_dd_pct: U32
+  for +max_dl_pct: U32
+  for +max_trades_day: U32
+  { Bool.or(Bool.not(U32.is_gt(pct_risk(notional_val, capital), max_notional_pct)), Bool.not(risk_ok(pos_val, notional_val, min_orderable, lev, capital, current, peak, day_start, trades_today, max_pos_pct, max_notional_pct, max_dd_pct, max_dl_pct, max_trades_day))) == True{} : Bool }
+
+law approve_implies_min_orderable_le:
+  for +pos_val: U32
+  for +notional_val: U32
+  for +min_orderable: U32
+  for +lev: U32
+  for +capital: U32
+  for +current: U32
+  for +peak: U32
+  for +day_start: U32
+  for +trades_today: U32
+  for +max_pos_pct: U32
+  for +max_notional_pct: U32
+  for +max_dd_pct: U32
+  for +max_dl_pct: U32
+  for +max_trades_day: U32
+  { Bool.or(Bool.not(U32.is_gt(pct_risk(U32.div(min_orderable, lev_floor(lev)), capital), max_pos_pct)), Bool.not(risk_ok(pos_val, notional_val, min_orderable, lev, capital, current, peak, day_start, trades_today, max_pos_pct, max_notional_pct, max_dd_pct, max_dl_pct, max_trades_day))) == True{} : Bool }
+
+law approve_implies_drawdown_le:
+  for +pos_val: U32
+  for +notional_val: U32
+  for +min_orderable: U32
+  for +lev: U32
+  for +capital: U32
+  for +current: U32
+  for +peak: U32
+  for +day_start: U32
+  for +trades_today: U32
+  for +max_pos_pct: U32
+  for +max_notional_pct: U32
+  for +max_dd_pct: U32
+  for +max_dl_pct: U32
+  for +max_trades_day: U32
+  { Bool.or(Bool.not(U32.is_gt(pct_risk(shortfall(peak, current), peak), max_dd_pct)), Bool.not(risk_ok(pos_val, notional_val, min_orderable, lev, capital, current, peak, day_start, trades_today, max_pos_pct, max_notional_pct, max_dd_pct, max_dl_pct, max_trades_day))) == True{} : Bool }
+
+law approve_implies_daily_loss_le:
+  for +pos_val: U32
+  for +notional_val: U32
+  for +min_orderable: U32
+  for +lev: U32
+  for +capital: U32
+  for +current: U32
+  for +peak: U32
+  for +day_start: U32
+  for +trades_today: U32
+  for +max_pos_pct: U32
+  for +max_notional_pct: U32
+  for +max_dd_pct: U32
+  for +max_dl_pct: U32
+  for +max_trades_day: U32
+  { Bool.or(Bool.not(U32.is_gt(pct_risk(shortfall(day_start, current), day_start), max_dl_pct)), Bool.not(risk_ok(pos_val, notional_val, min_orderable, lev, capital, current, peak, day_start, trades_today, max_pos_pct, max_notional_pct, max_dd_pct, max_dl_pct, max_trades_day))) == True{} : Bool }
+
+law approve_implies_trades_lt:
+  for +pos_val: U32
+  for +notional_val: U32
+  for +min_orderable: U32
+  for +lev: U32
+  for +capital: U32
+  for +current: U32
+  for +peak: U32
+  for +day_start: U32
+  for +trades_today: U32
+  for +max_pos_pct: U32
+  for +max_notional_pct: U32
+  for +max_dd_pct: U32
+  for +max_dl_pct: U32
+  for +max_trades_day: U32
+  { Bool.or(Bool.not(U32.is_ge(trades_today, max_trades_day)), Bool.not(risk_ok(pos_val, notional_val, min_orderable, lev, capital, current, peak, day_start, trades_today, max_pos_pct, max_notional_pct, max_dd_pct, max_dl_pct, max_trades_day))) == True{} : Bool }
+
+# Proofs of the abstract laws. Scrutinies follow binder order; once an
+# earlier ok is False the approval is False regardless of the rest, and
+# once the target ok is True the disjunction is True regardless.
+def approve_requires_position_ok(s_ok, n_ok, m_ok, dd_ok, dl_ok, t_ok):
+  match s_ok:
+    case True{}:
+      {==}
+    case False{}:
+      {==}
+
+def approve_requires_notional_ok(s_ok, n_ok, m_ok, dd_ok, dl_ok, t_ok):
+  match s_ok:
+    case False{}:
+      match n_ok:
+        case True{}:
+          {==}
+        case False{}:
+          {==}
+    case True{}:
+      match n_ok:
+        case True{}:
+          {==}
+        case False{}:
+          {==}
+
+def approve_requires_min_orderable_ok(s_ok, n_ok, m_ok, dd_ok, dl_ok, t_ok):
+  match s_ok:
+    case False{}:
+      match m_ok:
+        case True{}:
+          {==}
+        case False{}:
+          {==}
+    case True{}:
+      match n_ok:
+        case False{}:
+          match m_ok:
+            case True{}:
+              {==}
+            case False{}:
+              {==}
+        case True{}:
+          match m_ok:
+            case True{}:
+              {==}
+            case False{}:
+              {==}
+
+def approve_requires_drawdown_ok(s_ok, n_ok, m_ok, dd_ok, dl_ok, t_ok):
+  match s_ok:
+    case False{}:
+      match dd_ok:
+        case True{}:
+          {==}
+        case False{}:
+          {==}
+    case True{}:
+      match n_ok:
+        case False{}:
+          match dd_ok:
+            case True{}:
+              {==}
+            case False{}:
+              {==}
+        case True{}:
+          match m_ok:
+            case False{}:
+              match dd_ok:
+                case True{}:
+                  {==}
+                case False{}:
+                  {==}
+            case True{}:
+              match dd_ok:
+                case True{}:
+                  {==}
+                case False{}:
+                  {==}
+
+def approve_requires_daily_loss_ok(s_ok, n_ok, m_ok, dd_ok, dl_ok, t_ok):
+  match s_ok:
+    case False{}:
+      match dl_ok:
+        case True{}:
+          {==}
+        case False{}:
+          {==}
+    case True{}:
+      match n_ok:
+        case False{}:
+          match dl_ok:
+            case True{}:
+              {==}
+            case False{}:
+              {==}
+        case True{}:
+          match m_ok:
+            case False{}:
+              match dl_ok:
+                case True{}:
+                  {==}
+                case False{}:
+                  {==}
+            case True{}:
+              match dd_ok:
+                case False{}:
+                  match dl_ok:
+                    case True{}:
+                      {==}
+                    case False{}:
+                      {==}
+                case True{}:
+                  match dl_ok:
+                    case True{}:
+                      {==}
+                    case False{}:
+                      {==}
+
+def approve_requires_trades_ok(s_ok, n_ok, m_ok, dd_ok, dl_ok, t_ok):
+  match s_ok:
+    case False{}:
+      match t_ok:
+        case True{}:
+          {==}
+        case False{}:
+          {==}
+    case True{}:
+      match n_ok:
+        case False{}:
+          match t_ok:
+            case True{}:
+              {==}
+            case False{}:
+              {==}
+        case True{}:
+          match m_ok:
+            case False{}:
+              match t_ok:
+                case True{}:
+                  {==}
+                case False{}:
+                  {==}
+            case True{}:
+              match dd_ok:
+                case False{}:
+                  match t_ok:
+                    case True{}:
+                      {==}
+                    case False{}:
+                      {==}
+                case True{}:
+                  match dl_ok:
+                    case False{}:
+                      match t_ok:
+                        case True{}:
+                          {==}
+                        case False{}:
+                          {==}
+                    case True{}:
+                      match t_ok:
+                        case True{}:
+                          {==}
+                        case False{}:
+                          {==}
+
+# Concrete proofs: instantiate the abstract law with the six ok defs; the
+# goal unfolds (risk_ok -> caps_approve -> position_ok ...) to that type.
+def approve_implies_position_le(pos_val, notional_val, min_orderable, lev, capital, current, peak, day_start, trades_today, max_pos_pct, max_notional_pct, max_dd_pct, max_dl_pct, max_trades_day):
+  approve_requires_position_ok(position_ok(pos_val, lev, capital, max_pos_pct), notional_ok(notional_val, capital, max_notional_pct), min_orderable_ok(min_orderable, lev, capital, max_pos_pct), drawdown_ok(current, peak, max_dd_pct), daily_loss_ok(current, day_start, max_dl_pct), trades_ok(trades_today, max_trades_day))
+
+def approve_implies_notional_le(pos_val, notional_val, min_orderable, lev, capital, current, peak, day_start, trades_today, max_pos_pct, max_notional_pct, max_dd_pct, max_dl_pct, max_trades_day):
+  approve_requires_notional_ok(position_ok(pos_val, lev, capital, max_pos_pct), notional_ok(notional_val, capital, max_notional_pct), min_orderable_ok(min_orderable, lev, capital, max_pos_pct), drawdown_ok(current, peak, max_dd_pct), daily_loss_ok(current, day_start, max_dl_pct), trades_ok(trades_today, max_trades_day))
+
+def approve_implies_min_orderable_le(pos_val, notional_val, min_orderable, lev, capital, current, peak, day_start, trades_today, max_pos_pct, max_notional_pct, max_dd_pct, max_dl_pct, max_trades_day):
+  approve_requires_min_orderable_ok(position_ok(pos_val, lev, capital, max_pos_pct), notional_ok(notional_val, capital, max_notional_pct), min_orderable_ok(min_orderable, lev, capital, max_pos_pct), drawdown_ok(current, peak, max_dd_pct), daily_loss_ok(current, day_start, max_dl_pct), trades_ok(trades_today, max_trades_day))
+
+def approve_implies_drawdown_le(pos_val, notional_val, min_orderable, lev, capital, current, peak, day_start, trades_today, max_pos_pct, max_notional_pct, max_dd_pct, max_dl_pct, max_trades_day):
+  approve_requires_drawdown_ok(position_ok(pos_val, lev, capital, max_pos_pct), notional_ok(notional_val, capital, max_notional_pct), min_orderable_ok(min_orderable, lev, capital, max_pos_pct), drawdown_ok(current, peak, max_dd_pct), daily_loss_ok(current, day_start, max_dl_pct), trades_ok(trades_today, max_trades_day))
+
+def approve_implies_daily_loss_le(pos_val, notional_val, min_orderable, lev, capital, current, peak, day_start, trades_today, max_pos_pct, max_notional_pct, max_dd_pct, max_dl_pct, max_trades_day):
+  approve_requires_daily_loss_ok(position_ok(pos_val, lev, capital, max_pos_pct), notional_ok(notional_val, capital, max_notional_pct), min_orderable_ok(min_orderable, lev, capital, max_pos_pct), drawdown_ok(current, peak, max_dd_pct), daily_loss_ok(current, day_start, max_dl_pct), trades_ok(trades_today, max_trades_day))
+
+def approve_implies_trades_lt(pos_val, notional_val, min_orderable, lev, capital, current, peak, day_start, trades_today, max_pos_pct, max_notional_pct, max_dd_pct, max_dl_pct, max_trades_day):
+  approve_requires_trades_ok(position_ok(pos_val, lev, capital, max_pos_pct), notional_ok(notional_val, capital, max_notional_pct), min_orderable_ok(min_orderable, lev, capital, max_pos_pct), drawdown_ok(current, peak, max_dd_pct), daily_loss_ok(current, day_start, max_dl_pct), trades_ok(trades_today, max_trades_day))
+
+# ---------------------------------------------------------------------------
+# I6 — stop-before-liquidation precondition (formal pilot slice).
+#
+# Mirrors the TS ladder liquidation model (`liquidationPrice`,
+# ladder-grid.ts): l = max(1, leverage); if l <= 1 liquidation is disabled
+# (price 0); else adverse move = max(1%, 1/l - maintenanceMarginRate).
+# Integer-bp mirror: move_bp = max(100, saturating(10000/lev_floor - mm_bp)).
+# nt-ladder does NOT port liquidation (dead at leverage 1, see lib.rs
+# "NOT ported" note), so there is no Rust gate to mirror here; nt-risk has
+# no liquidation concept. Whole-leverage U32 only (TS lev is float).
+#
+# PRECEDENCE FINDING (not hidden): TS ladder `settleBoundaryExit` checks
+# liquidation BEFORE the stop boundary, so code order is liq-first on a
+# candle touching both. `stop_before_liq` below is therefore NOT a claim
+# about TS code order; it is the precondition under which a stop-first
+# ordering is sound: liquidation disabled, or the stop's adverse move is
+# strictly nearer than the liquidation move (so on a monotonic adverse
+# path the stop level is reached first). A tie is NOT before (TS would
+# attribute the close to liquidation).
+#
+# PROVABILITY LIMIT (explicit): symbolic U32 comparisons do not reduce, so
+# the universal `lev <= 1 => disabled` and `liq_move_bp >= 100` are pinned
+# definitionally (liq_move_bp IS `U32.max(raw, 100)`, see
+# liq_move_bp_floor_is_100) plus concrete boundary cases — the checker
+# proves defeq and the concrete values, not symbolic arithmetic. The
+# concrete cases cover lev 0/1/2 (disabled boundary), lev 2 no-mm (5000bp),
+# lev 1000 (raw 10bp floored to 100), and mm eating the move to the floor.
+
+def liq_enabled(lev: U32) -> Bool:
+  U32.is_gt(lev_floor(lev), {1 : U32})
+
+def liq_move_bp(lev: U32, mm_bp: U32) -> U32:
+  U32.max(shortfall(U32.div({10000 : U32}, lev_floor(lev)), mm_bp), {100 : U32})
+
+def stop_before_liq(stop_move_bp: U32, +lev: U32, mm_bp: U32) -> Bool:
+  Bool.or(Bool.not(liq_enabled(lev)), U32.is_lt(stop_move_bp, liq_move_bp(lev, mm_bp)))
+
+law liq_disabled_at_leverage_one:
+  { liq_enabled({1 : U32}) == False{} : Bool }
+
+law liq_disabled_at_leverage_zero:
+  { liq_enabled({0 : U32}) == False{} : Bool }
+
+law liq_enabled_at_leverage_two:
+  { liq_enabled({2 : U32}) == True{} : Bool }
+
+law liq_move_bp_floor_is_100:
+  for lev: U32
+  for mm_bp: U32
+  { liq_move_bp(lev, mm_bp) == U32.max(shortfall(U32.div({10000 : U32}, lev_floor(lev)), mm_bp), {100 : U32}) : U32 }
+
+law liq_move_bp_lev2_no_mm:
+  { liq_move_bp({2 : U32}, {0 : U32}) == {5000 : U32} : U32 }
+
+law liq_move_bp_floor_binds_at_high_lev:
+  { liq_move_bp({1000 : U32}, {0 : U32}) == {100 : U32} : U32 }
+
+law liq_move_bp_mm_eats_move_to_floor:
+  { liq_move_bp({2 : U32}, {4950 : U32}) == {100 : U32} : U32 }
+
+law stop_before_liq_def:
+  for stop_move_bp: U32
+  for lev: U32
+  for mm_bp: U32
+  { stop_before_liq(stop_move_bp, lev, mm_bp) == Bool.or(Bool.not(liq_enabled(lev)), U32.is_lt(stop_move_bp, liq_move_bp(lev, mm_bp))) : Bool }
+
+law stop_before_liq_when_liq_disabled:
+  { stop_before_liq({6000 : U32}, {1 : U32}, {0 : U32}) == True{} : Bool }
+
+law stop_before_liq_when_stop_nearer:
+  { stop_before_liq({1000 : U32}, {2 : U32}, {0 : U32}) == True{} : Bool }
+
+law stop_before_liq_false_when_stop_farther:
+  { stop_before_liq({6000 : U32}, {2 : U32}, {0 : U32}) == False{} : Bool }
+
+law stop_before_liq_false_on_tie:
+  { stop_before_liq({5000 : U32}, {2 : U32}, {0 : U32}) == False{} : Bool }
+
+def liq_disabled_at_leverage_one():
+  {==}
+
+def liq_disabled_at_leverage_zero():
+  {==}
+
+def liq_enabled_at_leverage_two():
+  {==}
+
+def liq_move_bp_floor_is_100(lev, mm_bp):
+  {==}
+
+def liq_move_bp_lev2_no_mm():
+  {==}
+
+def liq_move_bp_floor_binds_at_high_lev():
+  {==}
+
+def liq_move_bp_mm_eats_move_to_floor():
+  {==}
+
+def stop_before_liq_def(stop_move_bp, lev, mm_bp):
+  {==}
+
+def stop_before_liq_when_liq_disabled():
+  {==}
+
+def stop_before_liq_when_stop_nearer():
+  {==}
+
+def stop_before_liq_false_when_stop_farther():
+  {==}
+
+def stop_before_liq_false_on_tie():
+  {==}

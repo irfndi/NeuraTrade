@@ -31,8 +31,11 @@ jobs:
   frontend-quality:
     name: Frontend Quality (Bun services)
     runs-on: ubuntu-latest
+    timeout-minutes: 15
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.2.2
+        with:
+          persist-credentials: false
 
       - name: Set up Bun
         uses: oven-sh/setup-bun@ecf28ddc73e819eb6fa29df6b34ef8921c743461 # v2
@@ -58,7 +61,9 @@ jobs:
         run: cd services/telegram-service && bunx oxfmt@0.62.0 --check .
 
       - name: Run Telegram lint
-        run: cd services/telegram-service && bunx oxlint .
+        # Pinned to services/telegram-service/package.json's oxlint (1.89.0),
+        # mirroring the oxfmt pin above: an unpinned linter track drifts.
+        run: cd services/telegram-service && ./node_modules/.bin/oxlint .
 
       - name: Run Telegram build
         run: cd services/telegram-service && bun run build
@@ -82,7 +87,9 @@ jobs:
         run: cd services/neuratrade-cli-ts && bunx oxfmt@0.62.0 --check .
 
       - name: Run TypeScript CLI lint
-        run: cd services/neuratrade-cli-ts && bunx oxlint .
+        # Pinned to services/neuratrade-cli-ts/package.json's oxlint (1.90.0;
+        # differs from telegram-service's 1.89.0), mirroring oxfmt above.
+        run: cd services/neuratrade-cli-ts && ./node_modules/.bin/oxlint .
 
       - name: Run TypeScript CLI typecheck
         run: cd services/neuratrade-cli-ts && bunx tsc --noEmit
@@ -93,11 +100,14 @@ jobs:
   frontend-tests:
     name: Frontend Tests (Bun services)
     runs-on: ubuntu-latest
+    timeout-minutes: 15
     env:
       ADMIN_API_KEY: ${{ secrets.ADMIN_API_KEY }}
       TELEGRAM_WEBHOOK_SECRET: ${{ secrets.TELEGRAM_WEBHOOK_SECRET }}
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.2.2
+        with:
+          persist-credentials: false
 
       - name: Set up Bun
         uses: oven-sh/setup-bun@ecf28ddc73e819eb6fa29df6b34ef8921c743461 # v2
@@ -169,8 +179,11 @@ jobs:
   frontend-security:
     name: Frontend Security (Bun services)
     runs-on: ubuntu-latest
+    timeout-minutes: 15
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.2.2
+        with:
+          persist-credentials: false
       - name: Set up Bun
         uses: oven-sh/setup-bun@ecf28ddc73e819eb6fa29df6b34ef8921c743461 # v2
         with:
@@ -197,3 +210,17 @@ jobs:
 
       - name: Gate CLI audit on high/critical
         run: ./scripts/bun-audit-gate.sh services/neuratrade-cli-ts
+
+  yaml-lint:
+    name: YAML Lint (workflow definitions)
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.2.2
+        with:
+          persist-credentials: false
+
+      - name: Lint workflow YAML (config .yamllint.yml)
+        # pipx (preinstalled on the runner) avoids PEP 668 externally-managed
+        # pip failures; spec pins the major version.
+        run: pipx run --spec "yamllint>=1,<2" yamllint .github/workflows/

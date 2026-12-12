@@ -18,6 +18,7 @@ jobs:
   autofix:
     name: Auto-fix code issues
     runs-on: ubuntu-latest
+    timeout-minutes: 15
     # workflow_dispatch runs manually (no PR context); otherwise only
     # autofix PRs from this repository, never forks.
     if: github.event_name == 'workflow_dispatch' || github.event.pull_request.head.repo.full_name == github.repository
@@ -34,9 +35,16 @@ jobs:
           bun-version: "1.4.5"
 
       - name: Install Bun dependencies
+        # Both services, frozen lockfile: the format/lint steps below run
+        # over services/** (the committed file_pattern), so neuratrade-cli-ts
+        # needs its deps (oxlint/@oxlint/plugins from its own lockfile) too,
+        # and a non-frozen install could silently drift the toolchain.
         run: |
           if [ -d "services/telegram-service" ]; then
-            cd services/telegram-service && bun install
+            (cd services/telegram-service && bun install --frozen-lockfile)
+          fi
+          if [ -d "services/neuratrade-cli-ts" ]; then
+            (cd services/neuratrade-cli-ts && bun install --frozen-lockfile)
           fi
 
       - name: Install shfmt (pinned release asset)
@@ -55,14 +63,27 @@ jobs:
 
       - name: Run TypeScript/JS formatters
         run: |
+          # Both services: the committed file_pattern is services/**, so
+          # formatting only telegram-service left neuratrade-cli-ts untouched.
+          # Subshell cds keep each block anchored at the repo root.
           if [ -d "services/telegram-service" ]; then
-            cd services/telegram-service
-            # oxfmt failing is a broken formatter, not a finding: fail the job.
-            bunx oxfmt@0.62.0
-            # Pinned to match package.json's oxlint version; `|| echo` stays
-            # because unfixable findings are noise for a format job, not a
-            # reason to fail it.
-            bunx oxlint@1.89.0 --fix . || echo "::warning::oxlint --fix reported findings (non-fatal)"
+            (
+              cd services/telegram-service
+              # oxfmt failing is a broken formatter, not a finding: fail the job.
+              bunx oxfmt@0.62.0
+              # Pinned to telegram-service package.json's oxlint version;
+              # `|| echo` stays because unfixable findings are noise for a
+              # format job, not a reason to fail it.
+              ./node_modules/.bin/oxlint --fix . || echo "::warning::oxlint --fix reported findings (non-fatal)"
+            )
+          fi
+          if [ -d "services/neuratrade-cli-ts" ]; then
+            (
+              cd services/neuratrade-cli-ts
+              bunx oxfmt@0.62.0
+              # Pinned to neuratrade-cli-ts package.json's oxlint (1.90.0).
+              ./node_modules/.bin/oxlint --fix . || echo "::warning::oxlint --fix reported findings (non-fatal)"
+            )
           fi
 
       - name: Format shell scripts
