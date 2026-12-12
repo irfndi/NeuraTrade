@@ -13,7 +13,10 @@ import {
   type FuturesExchangeAdapterService,
 } from "../exchange/futures-adapter.js";
 import { KillSwitch } from "../risk/kill-switch.js";
-import { ExchangeError } from "../exchange/adapter.js";
+import {
+  ExchangeError,
+  definitePreSubmissionRejection,
+} from "../exchange/adapter.js";
 import { makeSimulatedFuturesExchangeAdapterService } from "../exchange/adapters/simulated-futures.js";
 import type { CandleLike } from "../scalping/types.js";
 import { runLadderGridBacktest } from "../scalping/ladder-grid.js";
@@ -4887,6 +4890,128 @@ describe("live 2-candle rolling window — target exits", () => {
     rig.db.close();
   });
 
+  // Review 6313160180 #3: catch-up over TWO candles — T1 fills+stops a
+  // short in the model (starting the loss pause) while the held long
+  // stays open; T2 touches only the long's stop. The short entry is
+  // guard-denied live, so its modeled pause must not skip T2: paused
+  // bars evaluate exits (entries blocked), the long stop executes and
+  // books, and no short trade exists.
+  it("does not let a denied entry's modeled pause skip the next candle's held-rung stop", async () => {
+    const series = [
+      candle(100, 100, 100, 100, 0),
+      candle(100, 108, 104, 100, 1),
+      candle(105, 106, 102, 103, 2),
+    ];
+    const rig = await ladderLiveRig(series);
+    const opts: LadderPaperTradingOptions = {
+      ...baseOptions({
+        rungs: 2,
+        gridPauseAfterLossBars: 3,
+        targetRatio: 10,
+        stopRatio: 2,
+      }),
+      isLive: true,
+      maxPositionPct: 50,
+      productType: "USDT-FUTURES",
+      marginMode: "isolated",
+    };
+    await Effect.runPromise(rig.repo.ensureTables());
+    await Effect.runPromise(
+      rig.repo.saveLadderState({
+        ...freshLadderState(opts),
+        capital: money(100),
+        peakCapital: money(100),
+        longBase: 105,
+        longRungs: [
+          {
+            rungIndex: 1,
+            side: "long",
+            level: 105,
+            step: 1,
+            filled: true,
+            entryPrice: 105,
+            entryBar: 0,
+            entryTimestamp: 0,
+            filledQty: 0.1,
+            entryFillSource: "live" as const,
+            entryOrderId: "seed-held-long-stop2",
+            positionFraction: 0.5,
+          },
+        ],
+        shortBase: 100,
+        shortRungs: [
+          {
+            rungIndex: 1,
+            side: "short",
+            level: 101,
+            step: 1,
+            filled: false,
+            entryPrice: 0,
+            entryBar: 0,
+            entryTimestamp: 0,
+          },
+          {
+            rungIndex: 2,
+            side: "short",
+            level: 102,
+            step: 1,
+            filled: false,
+            entryPrice: 0,
+            entryBar: 0,
+            entryTimestamp: 0,
+          },
+        ],
+        lastTimestamp: series[0]!.timestamp,
+        updatedAt: series[0]!.timestamp,
+      }),
+    );
+    const limitGuard = makeRiskGuard({
+      liveTradingEnabled: true,
+      maxPositionSizePct: 100,
+      maxDailyLossPct: 100,
+      maxDrawdownPct: 100,
+      minCapital: 0,
+      maxTradesPerDay: 0,
+      maxLeverage: 10,
+      allowedProductTypes: ["USDT-FUTURES"],
+    });
+    let closeCalls = 0;
+    const adapter: FuturesExchangeAdapterService = {
+      ...rig.adapter,
+      closePosition: (req) => {
+        closeCalls += 1;
+        return Effect.succeed({
+          orderId: "venue-held-long-stop",
+          symbol: req.symbol,
+          side: req.side,
+          productType: req.productType,
+          marginMode: req.marginMode,
+          filledQty: req.size,
+          filledPrice: req.price ?? money(103),
+          fee: money(0),
+          timestamp: new Date(),
+        });
+      },
+    };
+    const result = await Effect.runPromise(
+      runLadderPaperTradingIteration(opts).pipe(
+        Effect.provideService(PaperTradingRepository, rig.repo),
+        Effect.provideService(MarketDataGateway, rig.gateway),
+        Effect.provideService(RiskGuard, limitGuard),
+        Effect.provideService(FuturesExchangeAdapter, adapter),
+      ),
+    );
+    // Exactly one venue close: the held long's T2 stop. The denied
+    // short's modeled stop never reaches the venue.
+    expect(closeCalls).toBe(1);
+    expect(result.closedThisIteration).toBe(1);
+    const trades = rig.db
+      .query("SELECT side, rung_index FROM ladder_paper_trades")
+      .all() as Array<{ side: string; rung_index: number }>;
+    expect(trades.map((x) => `${x.side}:${x.rung_index}`)).toEqual(["long:1"]);
+    rig.db.close();
+  });
+
   // Review 6312860851 #2: a DEFINITE entry rejection (insufficient
   // margin from the adapter guard, before submission) suppresses the
   // entry but must not abort the bar — the held long's stop on the same
@@ -4894,7 +5019,7 @@ describe("live 2-candle rolling window — target exits", () => {
   // status unknown) keeps the rollback: no exit is sent, the cursor
   // stays pre-candle.
   it("executes held-rung exits after a definite entry rejection but rolls back an ambiguous one", async () => {
-    const scenario = async (rejectReason: string) => {
+    const scenario = async (rejectError: ExchangeError) => {
       const series = [
         candle(100, 100, 100, 100, 0),
         candle(100, 102, 92, 99, 1),
@@ -4963,7 +5088,7 @@ describe("live 2-candle rolling window — target exits", () => {
         ...rig.adapter,
         placeOrder: () => {
           placeAttempts += 1;
-          return Effect.fail(new ExchangeError(rejectReason));
+          return Effect.fail(rejectError);
         },
         closePosition: (req) => {
           closeCalls += 1;
@@ -4998,9 +5123,12 @@ describe("live 2-candle rolling window — target exits", () => {
       return { result, retained, trades, placeAttempts, closeCalls, series };
     };
 
-    // Definite rejection: entry attempted once, held stop still books.
+    // Definite rejection: the adapter's STRUCTURED kind proves no
+    // order executed — entry attempted once, held stop still books.
     const definite = await scenario(
-      "futures guard rejected: insufficient USDT margin: available 1, required ~50 for TEST",
+      definitePreSubmissionRejection(
+        "futures guard rejected: insufficient USDT margin: available 1, required ~50 for TEST",
+      ),
     );
     expect(definite.placeAttempts).toBe(1);
     expect(definite.closeCalls).toBe(1);
@@ -5013,7 +5141,23 @@ describe("live 2-candle rolling window — target exits", () => {
     );
 
     // Ambiguous submission: rollback — no exit sent, cursor pre-candle.
-    const ambiguous = await scenario("network timeout; fill status unknown");
+    const ambiguous = await scenario(
+      new ExchangeError("network timeout; fill status unknown"),
+    );
+    // Review 6313160180 #1: post-ack status-lookup text containing
+    // "invalid" WITHOUT the structured kind must NOT classify as a
+    // definite rejection — the order may have filled, so the bar
+    // rolls back instead of restoring the rung as unfilled.
+    const lookupFailure = await scenario(
+      new ExchangeError(
+        "Bybit API 400 on /v5/order/realtime: invalid order status lookup failed",
+      ),
+    );
+    expect(lookupFailure.closeCalls).toBe(0);
+    expect(lookupFailure.result.action).toBe("hold");
+    expect(lookupFailure.retained?.lastTimestamp?.getTime()).toBe(
+      lookupFailure.series[0]!.timestamp.getTime(),
+    );
     expect(ambiguous.placeAttempts).toBe(1);
     expect(ambiguous.closeCalls).toBe(0);
     expect(ambiguous.result.action).toBe("hold");
@@ -5145,10 +5289,15 @@ describe("live 2-candle rolling window — target exits", () => {
   // venue position from the partial state, so replay would book the old
   // exit over a snapshot that omits a live position.
   it("preserves a replacement rung in the recovery snapshot when the old rung's exit confirms", async () => {
+    // Idle T3 after the T2 replacement entry (review 6313160180 #5):
+    // the graft must stamp the replacement with its CONFIRMED T2 fill
+    // time, not the batch-final T3 — otherwise max-hold runs a candle
+    // late after replay installs the snapshot.
     const series = [
       candle(100, 100, 100, 100, 0),
       candle(100, 102, 92, 99, 1),
       candle(100, 100.5, 98.9, 99.5, 2),
+      candle(100, 100, 100, 100, 3),
     ];
     const rig = await ladderLiveRig(series);
     const opts: LadderPaperTradingOptions = {
@@ -5761,6 +5910,228 @@ describe("live 2-candle rolling window — target exits", () => {
       series[2]!.timestamp.getTime(),
     );
     expect(finalState?.exitOnlyCandles).toBeUndefined();
+    rig.db.close();
+  });
+
+  // Review 6313160180 #2: a retained exit-only candle T1 that falls
+  // OUTSIDE the latest fetched window must be fetched by a targeted
+  // window (startTime at T1 minus warmup) instead of holding forever.
+  // The default fetch returns only the newest two candles; the
+  // targeted fetch returns the window covering T1, its stop executes,
+  // and the marker clears with the cursor committed past it.
+  it("fetches a retained candle outside the latest window by targeted startTime", async () => {
+    const series = [
+      candle(100, 100, 100, 100, 0),
+      candle(100, 100, 92, 99, 1),
+      candle(100, 100, 100, 100, 2),
+      candle(100, 100, 100, 100, 3),
+    ];
+    const rig = await ladderLiveRig(series);
+    const opts: LadderPaperTradingOptions = {
+      ...baseOptions({ rungs: 2 }),
+      isLive: true,
+      maxPositionPct: 50,
+      productType: "USDT-FUTURES",
+      marginMode: "isolated",
+    };
+    await Effect.runPromise(rig.repo.ensureTables());
+    await Effect.runPromise(
+      rig.repo.saveLadderState({
+        ...freshLadderState(opts),
+        capital: money(100),
+        peakCapital: money(100),
+        longBase: 100,
+        longRungs: [
+          {
+            rungIndex: 1,
+            side: "long",
+            level: 99,
+            step: 1,
+            filled: true,
+            entryPrice: 99,
+            entryBar: 0,
+            entryTimestamp: 0,
+            filledQty: 0.1,
+            entryFillSource: "live" as const,
+            entryOrderId: "seed-retained-long",
+            positionFraction: 0.5,
+          },
+        ],
+        shortBase: 100,
+        shortRungs: [
+          {
+            rungIndex: 1,
+            side: "short",
+            level: 101,
+            step: 1,
+            filled: false,
+            entryPrice: 0,
+            entryBar: 0,
+            entryTimestamp: 0,
+          },
+        ],
+        lastTimestamp: series[0]!.timestamp,
+        exitOnlyCandles: [series[1]!.timestamp.getTime()],
+        updatedAt: series[0]!.timestamp,
+      }),
+    );
+    let targetedFetches = 0;
+    const gateway = {
+      ...rig.gateway,
+      fetchOHLCV: (
+        _exchange: string,
+        _symbol: string,
+        _timeframe: string,
+        _limit: number,
+        startTime?: Date,
+      ) => {
+        if (startTime !== undefined) targetedFetches += 1;
+        return Effect.succeed(
+          (startTime === undefined
+            ? series.slice(2)
+            : series.slice(1)) as Candle[],
+        );
+      },
+    };
+    let closeCalls = 0;
+    const adapter: FuturesExchangeAdapterService = {
+      ...rig.adapter,
+      closePosition: (req) => {
+        closeCalls += 1;
+        return Effect.succeed({
+          orderId: "venue-retained-stop",
+          symbol: req.symbol,
+          side: req.side,
+          productType: req.productType,
+          marginMode: req.marginMode,
+          filledQty: req.size,
+          filledPrice: req.price ?? money(93),
+          fee: money(0),
+          timestamp: new Date(),
+        });
+      },
+    };
+    const result = await Effect.runPromise(
+      runLadderPaperTradingIteration(opts).pipe(
+        Effect.provideService(PaperTradingRepository, rig.repo),
+        Effect.provideService(MarketDataGateway, gateway),
+        Effect.provideService(RiskGuard, rig.riskGuard),
+        Effect.provideService(FuturesExchangeAdapter, adapter),
+      ),
+    );
+    expect(targetedFetches).toBe(1);
+    expect(closeCalls).toBe(1);
+    expect(result.closedThisIteration).toBe(1);
+    const finalState = await Effect.runPromise(
+      rig.repo.getLadderState(opts.exchange, opts.symbol, opts.timeframe),
+    );
+    expect(finalState?.lastTimestamp?.getTime()).toBe(
+      series[3]!.timestamp.getTime(),
+    );
+    expect(finalState?.exitOnlyCandles).toBeUndefined();
+    rig.db.close();
+  });
+
+  // Review 6313160180 #4: a recovered candle that is FIRST in the
+  // fetched window has a NaN trend SMA (period 2 warmup). Its exits
+  // must still evaluate (entries blocked, exits independent of the
+  // trend gate) — the marker clears only because the stop actually
+  // executed, never because evaluation was skipped.
+  it("evaluates a recovered candle's exits despite NaN trend warmup", async () => {
+    const series = [
+      candle(100, 100, 100, 100, 0),
+      candle(100, 100, 92, 99, 1),
+      candle(100, 100, 100, 100, 2),
+    ];
+    const rig = await ladderLiveRig(series);
+    const opts: LadderPaperTradingOptions = {
+      ...baseOptions({ rungs: 2, trendFilterPeriod: 2 }),
+      isLive: true,
+      maxPositionPct: 50,
+      productType: "USDT-FUTURES",
+      marginMode: "isolated",
+    };
+    await Effect.runPromise(rig.repo.ensureTables());
+    await Effect.runPromise(
+      rig.repo.saveLadderState({
+        ...freshLadderState(opts),
+        capital: money(100),
+        peakCapital: money(100),
+        longBase: 100,
+        longRungs: [
+          {
+            rungIndex: 1,
+            side: "long",
+            level: 99,
+            step: 1,
+            filled: true,
+            entryPrice: 99,
+            entryBar: 0,
+            entryTimestamp: 0,
+            filledQty: 0.1,
+            entryFillSource: "live" as const,
+            entryOrderId: "seed-nan-long",
+            positionFraction: 0.5,
+          },
+        ],
+        shortBase: 100,
+        shortRungs: [
+          {
+            rungIndex: 1,
+            side: "short",
+            level: 101,
+            step: 1,
+            filled: false,
+            entryPrice: 0,
+            entryBar: 0,
+            entryTimestamp: 0,
+          },
+        ],
+        lastTimestamp: series[0]!.timestamp,
+        exitOnlyCandles: [series[1]!.timestamp.getTime()],
+        updatedAt: series[0]!.timestamp,
+      }),
+    );
+    // The fetched window STARTS at the recovered candle T1 (SMA NaN).
+    const gateway = {
+      ...rig.gateway,
+      fetchOHLCV: () => Effect.succeed(series.slice(1) as Candle[]),
+    };
+    let closeCalls = 0;
+    const adapter: FuturesExchangeAdapterService = {
+      ...rig.adapter,
+      closePosition: (req) => {
+        closeCalls += 1;
+        return Effect.succeed({
+          orderId: "venue-nan-stop",
+          symbol: req.symbol,
+          side: req.side,
+          productType: req.productType,
+          marginMode: req.marginMode,
+          filledQty: req.size,
+          filledPrice: req.price ?? money(93),
+          fee: money(0),
+          timestamp: new Date(),
+        });
+      },
+    };
+    const result = await Effect.runPromise(
+      runLadderPaperTradingIteration(opts).pipe(
+        Effect.provideService(PaperTradingRepository, rig.repo),
+        Effect.provideService(MarketDataGateway, gateway),
+        Effect.provideService(RiskGuard, rig.riskGuard),
+        Effect.provideService(FuturesExchangeAdapter, adapter),
+      ),
+    );
+    expect(closeCalls).toBe(1);
+    expect(result.closedThisIteration).toBe(1);
+    const finalState = await Effect.runPromise(
+      rig.repo.getLadderState(opts.exchange, opts.symbol, opts.timeframe),
+    );
+    expect(finalState?.exitOnlyCandles).toBeUndefined();
+    expect(finalState?.lastTimestamp?.getTime()).toBe(
+      series[2]!.timestamp.getTime(),
+    );
     rig.db.close();
   });
 

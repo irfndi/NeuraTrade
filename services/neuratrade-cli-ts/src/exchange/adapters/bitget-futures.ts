@@ -1,5 +1,5 @@
 import { Effect, Layer } from "effect";
-import { ExchangeError } from "../adapter.js";
+import { ExchangeError, definitePreSubmissionRejection } from "../adapter.js";
 import {
   FuturesExchangeAdapter,
   type FuturesExchangeAdapterService,
@@ -114,9 +114,11 @@ export function makeBitgetFuturesAdapter(
         lastPrice: ticker.lastPrice,
         leverage: String(order.leverage ?? 1),
       }).pipe(
-        Effect.mapError(
-          (err) =>
-            new ExchangeError(`futures guard rejected: ${err.reason}`, err),
+        Effect.mapError((err) =>
+          definitePreSubmissionRejection(
+            `futures guard rejected: ${err.reason}`,
+            err,
+          ),
         ),
       );
       return contract;

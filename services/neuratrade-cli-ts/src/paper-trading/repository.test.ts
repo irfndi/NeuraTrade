@@ -4782,6 +4782,211 @@ describe("PaperTradingRepositorySQLite", () => {
     db.close();
   });
 
+  // Review 6313160180 #9: deriving a PRE-RESEED day's opening after a
+  // later reseed must retain the pre-reseed PnL that belongs to the
+  // derivation interval. Day1 anchor resolves (snapshot), day2's
+  // deferred loss then resolves on day3 AFTER the flat member
+  // reseeded (generation 1): day2 opening = day1 anchor + day1 PnL
+  // (-200), NOT the day1 anchor alone (generation-filtered away).
+  it("retains pre-reseed day PnL when deriving a pre-reseed opening", async () => {
+    const db = new Database(":memory:");
+    const repository = new PaperTradingRepositorySQLite(db);
+    await Effect.runPromise(repository.ensureTables());
+    const pool =
+      "ladder-wl:ladder:bybit-futures:15m:1000:bybit-futures:BTC/USDT:USDT:15m,bybit-futures:ETH/USDT:USDT:15m";
+    const optsFor = (symbol: string) => ({
+      exchange: "bybit-futures",
+      symbol,
+      timeframe: "15m",
+      rungs: 2,
+      gridStepPct: 1,
+      gridMaxGrids: 5,
+      gridPauseAfterLossBars: 0,
+      feePct: 0.05,
+      slippageBps: 0,
+      initialCapital: 500,
+      trendFilterPeriod: 0,
+      leverage: 1,
+    });
+    const mkTrade = (
+      id: string,
+      closedAt: Date,
+      capitalBefore: string,
+      capitalAfter: string,
+      pnl: string,
+    ): LadderPaperTrade => ({
+      id,
+      exchange: "bybit-futures",
+      symbol: "BTC/USDT:USDT",
+      timeframe: "15m",
+      side: "long",
+      rungIndex: 1,
+      entryPrice: money("100"),
+      exitPrice: money("95"),
+      capitalBefore: money(capitalBefore),
+      capitalAfter: money(capitalAfter),
+      pnl: money(pnl),
+      pnlPct: money("-2.4"),
+      exitReason: "stop",
+      openedAt: closedAt,
+      closedAt,
+    });
+    const day1 = new Date("2026-08-20T12:00:00.000Z");
+    const day2 = new Date("2026-08-21T12:00:00.000Z");
+    await Effect.runPromise(
+      repository.recordLadderClose(
+        {
+          ...freshLadderState(optsFor("BTC/USDT:USDT")),
+          capital: money("300"),
+          lastTimestamp: day1,
+          updatedAt: day1,
+        },
+        [mkTrade("day1-loss", day1, "500", "300", "-200")],
+        money("-200"),
+        "ladder:day1-loss",
+        undefined,
+        undefined,
+        pool,
+      ),
+    );
+    await Effect.runPromise(
+      repository.recordLadderClose(
+        {
+          ...freshLadderState(optsFor("BTC/USDT:USDT")),
+          capital: money("283"),
+          lastTimestamp: day2,
+          updatedAt: day2,
+        },
+        [mkTrade("day2-loss", day2, "300", "283", "-17")],
+        money("-17"),
+        "ladder:day2-loss",
+        undefined,
+        undefined,
+        pool,
+      ),
+    );
+    // Day3: BTC flat-reseeds to fresh capital under generation 1.
+    const reseededAt = new Date("2026-08-23T01:00:00.000Z");
+    await Effect.runPromise(
+      repository.saveLadderState({
+        ...freshLadderState(optsFor("BTC/USDT:USDT")),
+        capital: money("500"),
+        peakCapital: money("500"),
+        stateGeneration: 1,
+        generationStartedAt: reseededAt.toISOString(),
+        lastTimestamp: day2,
+        updatedAt: reseededAt,
+      }),
+    );
+    await Effect.runPromise(
+      repository.saveLadderState({
+        ...freshLadderState(optsFor("ETH/USDT:USDT")),
+        lastTimestamp: day2,
+        updatedAt: day2,
+      }),
+    );
+    const resolved = await Effect.runPromise(
+      repository.resolveDeferredBreakerNotifications(pool),
+    );
+    const byId = new Map(resolved.map((n) => [n.id, n]));
+    expect(byId.get("ladder:day1-loss")?.anchorPending).toBe(false);
+    expect(byId.get("ladder:day2-loss")?.anchorPending).toBe(false);
+    const day1Anchor = byId.get("ladder:day1-loss")!.startOfDayCapital;
+    const day2Anchor = byId.get("ladder:day2-loss")!.startOfDayCapital;
+    // Day2 opening carries the day1 loss even though the reseed (day3)
+    // precedes resolution: both anchor dates precede the reseed.
+    expect(day2Anchor.toString()).toBe(day1Anchor.minus(200).toString());
+    db.close();
+  });
+
+  // Review 6313160180 #7: malformed per-account Flow pool keys are
+  // REJECTED — never decoded as raw account names and never fallen
+  // through to the whole Flow ledger. Well-formed encoded keys and
+  // the exact bare "flow" aggregate keep working.
+  it("rejects malformed flow pool keys instead of aggregating", async () => {
+    const db = new Database(":memory:");
+    const repository = new PaperTradingRepositorySQLite(db);
+    await Effect.runPromise(repository.ensureTables());
+    const malformed = "flow:%E0%A4%A:BTC/USDT:USDT";
+    const pnl = await Effect.runPromise(
+      repository.getTodayRealizedPnl(new Date(), malformed).pipe(Effect.result),
+    );
+    expect(pnl._tag).toBe("Failure");
+    const count = await Effect.runPromise(
+      repository.countTradesForDate(new Date(), malformed).pipe(Effect.result),
+    );
+    expect(count._tag).toBe("Failure");
+    const okPnl = await Effect.runPromise(
+      repository.getTodayRealizedPnl(
+        new Date(),
+        flowPoolKey("bybit:futures", "BTC/USDT:USDT"),
+      ),
+    );
+    expect(okPnl.toString()).toBe("0");
+    const aggregate = await Effect.runPromise(
+      repository.getTodayRealizedPnl(new Date(), "flow"),
+    );
+    expect(aggregate.toString()).toBe("0");
+    db.close();
+  });
+
+  // Review 6313160180 #8: the ladder-state decoder accepts ONLY the
+  // current exitOnlyCandles set — the obsolete single-marker field is
+  // ignored entirely, while the set survives normalized (sorted,
+  // deduplicated).
+  it("decodes only the current exit-only candle set, ignoring the legacy marker", async () => {
+    const db = new Database(":memory:");
+    const repository = new PaperTradingRepositorySQLite(db);
+    await Effect.runPromise(repository.ensureTables());
+    const opts = {
+      exchange: "bybit-futures",
+      symbol: "BTC/USDT:USDT",
+      timeframe: "15m",
+      rungs: 2,
+      gridStepPct: 1,
+      gridMaxGrids: 5,
+      gridPauseAfterLossBars: 0,
+      feePct: 0.05,
+      slippageBps: 0,
+      initialCapital: 100,
+      trendFilterPeriod: 0,
+      leverage: 1,
+    };
+    type LadderStateJsonForTest = ReturnType<typeof freshLadderState> & {
+      exitOnlyUntil?: number;
+    };
+    const base = JSON.parse(
+      JSON.stringify(freshLadderState(opts)),
+    ) as LadderStateJsonForTest;
+    const insertState = (extra: {
+      exitOnlyUntil?: number;
+      exitOnlyCandles?: readonly number[];
+    }) => {
+      db.query(
+        `INSERT INTO ladder_paper_state (exchange, symbol, timeframe, state_json, updated_at)
+         VALUES (?, ?, ?, ?, ?)
+         ON CONFLICT(exchange, symbol, timeframe) DO UPDATE SET state_json = excluded.state_json, updated_at = excluded.updated_at`,
+      ).run(
+        "bybit-futures",
+        "BTC/USDT:USDT",
+        "15m",
+        JSON.stringify({ ...base, ...extra }),
+        "2026-08-20T12:00:00.000Z",
+      );
+    };
+    insertState({ exitOnlyUntil: 12345 });
+    const legacyOnly = await Effect.runPromise(
+      repository.getLadderState("bybit-futures", "BTC/USDT:USDT", "15m"),
+    );
+    expect(legacyOnly?.exitOnlyCandles).toBeUndefined();
+    insertState({ exitOnlyCandles: [3000, 1000, 3000, 2000] });
+    const withSet = await Effect.runPromise(
+      repository.getLadderState("bybit-futures", "BTC/USDT:USDT", "15m"),
+    );
+    expect(withSet?.exitOnlyCandles).toEqual([1000, 2000, 3000]);
+    db.close();
+  });
+
   // Review 6311517190 #1/#6: the pool snapshot reads member cash and
   // booked PnL from ONE committed state — after a sibling books a −30
   // loss, capital (1470) and PnL (−30) move together and the opening

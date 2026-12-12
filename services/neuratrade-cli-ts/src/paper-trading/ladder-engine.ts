@@ -1190,7 +1190,17 @@ function createLadderBarContext(
   const trendFilterPeriod = Math.max(0, opts.trendFilterPeriod ?? 0);
   const trend =
     trendSeries !== null && trendSeries.length > i ? trendSeries[i] : NaN;
-  if (trendFilterPeriod > 0 && (trend === null || isNaN(trend))) {
+  // Warmup NaN trend skips the bar for ENTRIES, but a bar whose
+  // entries are already blocked (breaker open / recovered exit-only
+  // candle) must still evaluate held-rung exits (review 6313160180
+  // #4): the trend only gates seeding, and seedLadderSide already
+  // refuses a NaN trend. Skipping here would clear the recovered
+  // candle's exit-only marker without ever checking its stop.
+  if (
+    trendFilterPeriod > 0 &&
+    (trend === null || isNaN(trend)) &&
+    !entriesBlocked
+  ) {
     return undefined;
   }
   const chopGateThreshold = opts.chopGateAdxThreshold ?? 0;
@@ -1241,6 +1251,23 @@ export function advanceLadderBar(
   const events: MutableBarEvents = { fills, closes };
   if (w.paused > 0) {
     w.paused -= 1;
+    // Paused bars block ENTRIES only (review 6313160180 #3): held-rung
+    // exits still evaluate, so a modeled loss pause from an entry the
+    // venue later denies cannot skip a later candle's stop for a rung
+    // that was already open. Seeding and fills stay blocked.
+    const pauseContext = createLadderBarContext(
+      w,
+      candles,
+      i,
+      opts,
+      events,
+      trendSeries,
+      true,
+    );
+    if (pauseContext) {
+      manageLadderSide(pauseContext, "long");
+      manageLadderSide(pauseContext, "short");
+    }
     return { fills, closes };
   }
   const context = createLadderBarContext(
@@ -1734,23 +1761,6 @@ function ladderEntrySuppression(
   return null;
 }
 
-/** True when an adapter placeOrder failure reason proves the order was
- *  rejected before submission (venue/guard rejection), as opposed to an
- *  ambiguous submission whose fill status is unknown. Conservative:
- *  any hint of a transport/unknown outcome disqualifies. */
-function isDefinitePlaceOrderRejection(reason: string): boolean {
-  if (
-    /not filled|timed?\s?out|timeout|network|socket|econn|fetch failed|unknown|not confirmed|unconfirmed/i.test(
-      reason,
-    )
-  ) {
-    return false;
-  }
-  return /guard rejected|insufficient|rejected for|invalid|exceeds|minimum|notional|margin|balance|too (?:large|small)|reduce-?only/i.test(
-    reason,
-  );
-}
-
 /**
  * Execute one bar's fill/close events on the exchange. Fills place limit
  * entries at the rung level (the bar already touched it, so they fill
@@ -1910,8 +1920,15 @@ function executeLadderFillLive(
       // adapter's guard) proves no order filled (#2): mark it definite
       // so the caller suppresses this entry and continues to held-rung
       // exits instead of retrying the same rejection every iteration.
-      // Post-submit failures and unreported quantities stay ambiguous.
-      if (placed._tag === "Failure" && isDefinitePlaceOrderRejection(detail)) {
+      // Definiteness comes ONLY from the adapter's structured
+      // rejectionKind (review 6313160180 #1) — never from error text: a
+      // post-ack status lookup can forward text containing "invalid"
+      // for an order that may have filled. Post-submit failures and
+      // unreported quantities stay ambiguous (rollback path).
+      if (
+        placed._tag === "Failure" &&
+        placed.failure.rejectionKind === "definite-pre-submission"
+      ) {
         return yield* Effect.fail(
           new ExchangeError(
             `${DEFINITE_ENTRY_REJECTION_PREFIX}: ladder rung entry rejected before submission (${detail})`,
@@ -2723,6 +2740,62 @@ function resolveLadderStartIndex(
     : { index: nextIndex };
 }
 
+/** Initial candle fetch plus the retained-candle targeted fetch
+ *  (review 6313160180 #2): when the pending exit-only candle falls
+ *  outside the latest window, fetch a window covering it plus its
+ *  indicator warmup through the latest candle already seen. If the
+ *  targeted fetch cannot supply it, the hold stands — never advance
+ *  past it. */
+function fetchLadderCandlesAndStart(
+  state: LadderPaperState,
+  options: LadderPaperTradingOptions,
+  gateway: MarketDataGatewayService,
+): Effect.Effect<
+  {
+    readonly candles: ReadonlyArray<CandleLike>;
+    readonly start: LadderStartIndex;
+  },
+  MarketDataError
+> {
+  return Effect.gen(function* () {
+    let candles: ReadonlyArray<CandleLike> = yield* gateway.fetchOHLCV(
+      options.exchange,
+      options.symbol,
+      options.timeframe,
+      ladderRequiredCandles(state, options),
+    );
+    if (candles.length === 0) {
+      return { candles, start: { holdNote: "no candles" } };
+    }
+    let start = resolveLadderStartIndex(state, options, candles);
+    if (start.holdNote !== undefined) {
+      const pendingTs = earliestPendingExitOnlyCandle(state);
+      if (pendingTs !== undefined) {
+        const tfMs = timeframeMs(options.timeframe);
+        const warmupBars = ladderWarmupBars(options) + 1;
+        const fetchStart = new Date(pendingTs - warmupBars * tfMs);
+        const lastTs = candles[candles.length - 1]!.timestamp.getTime();
+        const targetedLimit = Math.max(
+          2,
+          Math.ceil((lastTs - fetchStart.getTime()) / tfMs) + 2,
+        );
+        const targeted = yield* gateway.fetchOHLCV(
+          options.exchange,
+          options.symbol,
+          options.timeframe,
+          targetedLimit,
+          fetchStart,
+        );
+        if (targeted.some((c) => c.timestamp.getTime() === pendingTs)) {
+          candles = targeted;
+          start = resolveLadderStartIndex(state, options, candles);
+        }
+      }
+    }
+    return { candles, start };
+  });
+}
+
 function loadLadderOptionalServices(): Effect.Effect<LadderOptionalServices> {
   return Effect.gen(function* () {
     return {
@@ -3324,8 +3397,6 @@ const ladderRecoveryStateSchema = S.Struct({
   stateGeneration: S.optional(S.Finite),
   generationStartedAt: S.optional(S.String),
   exitOnlyCandles: S.optional(S.Array(S.Finite)),
-  // Legacy single marker on pre-set payloads: folded into the set.
-  exitOnlyUntil: S.optional(S.Finite),
   lastTimestamp: S.NullishOr(ladderIsoTimestamp),
   updatedAt: ladderIsoTimestamp,
 });
@@ -3515,10 +3586,7 @@ function parseLadderRecovery(payload: string): LadderRecoveryPayload | null {
         conservativeIntrabar: st.conservativeIntrabar ?? true,
         stateGeneration: st.stateGeneration,
         generationStartedAt: st.generationStartedAt,
-        exitOnlyCandles: mergeLadderExitOnlyCandles(
-          st.exitOnlyCandles,
-          st.exitOnlyUntil,
-        ),
+        exitOnlyCandles: mergeLadderExitOnlyCandles(st.exitOnlyCandles),
         lastTimestamp: st.lastTimestamp ? new Date(st.lastTimestamp) : null,
         updatedAt: new Date(st.updatedAt),
       },
@@ -3570,21 +3638,17 @@ function parseLadderRecovery(payload: string): LadderRecoveryPayload | null {
 
 /** Union of exit-only candle timestamps (reviews 6312860851 #3/#6):
  *  the decoded state's set (the decoder restores markers THERE, on
- *  `parsed.state` — never a top-level payload field), any legacy
- *  single marker, and any extra timestamps. Sorted, deduplicated,
- *  undefined when empty. Merging (never replacing) is what keeps a
- *  later T2 restriction alive when a retry replays an older T1 close. */
+ *  `parsed.state` — never a top-level payload field) and any extra
+ *  timestamps. Sorted, deduplicated, undefined when empty. Merging
+ *  (never replacing) is what keeps a later T2 restriction alive when
+ *  a retry replays an older T1 close. */
 function mergeLadderExitOnlyCandles(
   candles: readonly number[] | undefined,
-  legacyMarker?: number,
   extra?: Iterable<number>,
 ): readonly number[] | undefined {
   const set = new Set<number>();
   for (const ts of candles ?? []) {
     if (Number.isFinite(ts)) set.add(ts);
-  }
-  if (legacyMarker !== undefined && Number.isFinite(legacyMarker)) {
-    set.add(legacyMarker);
   }
   for (const ts of extra ?? []) {
     if (Number.isFinite(ts)) set.add(ts);
@@ -3607,11 +3671,10 @@ function ladderReplayStateWithMarker(
   );
   return {
     ...parsed.state,
-    exitOnlyCandles: mergeLadderExitOnlyCandles(
-      parsed.state.exitOnlyCandles,
-      undefined,
-      [...(alreadyBookedMarkers ?? []), ...recoveredBarTss],
-    ),
+    exitOnlyCandles: mergeLadderExitOnlyCandles(parsed.state.exitOnlyCandles, [
+      ...(alreadyBookedMarkers ?? []),
+      ...recoveredBarTss,
+    ]),
   };
 }
 
@@ -3658,6 +3721,56 @@ function recordReplayedExitOnlyMarkers(
   }
 }
 
+interface LadderRecoveryEntry {
+  readonly id: string;
+  readonly parsed: LadderRecoveryPayload;
+}
+
+/** A completed batch recovery (multi-trade, notificationId carries "|"). */
+function ladderRecoveryIsBatch(entry: LadderRecoveryEntry): boolean {
+  return (
+    entry.parsed.trades.length > 1 || entry.parsed.notificationId.includes("|")
+  );
+}
+
+/** Parse every recovery payload first (fail closed before booking
+ *  anything): a malformed row anywhere latches the kill switch and is
+ *  retained, exactly as the sequential replay behaved. */
+function parseLadderRecoveryEntries(
+  recoveries: ReadonlyArray<{
+    readonly id: string;
+    readonly payload: string;
+  }>,
+  killSwitch: Option.Option<KillSwitchService>,
+): Effect.Effect<
+  | { readonly entries: LadderRecoveryEntry[] }
+  | { readonly failureNote: string },
+  KillSwitchError,
+  never
+> {
+  return Effect.gen(function* () {
+    const entries: LadderRecoveryEntry[] = [];
+    for (const recovery of recoveries) {
+      const parsed = parseLadderRecovery(recovery.payload);
+      if (parsed === null) {
+        yield* Effect.logWarning(
+          `[ladder] confirmed-close recovery ${recovery.id} is unparseable; failing closed`,
+        );
+        if (Option.isSome(killSwitch)) {
+          yield* killSwitch.value.engage(
+            `ladder confirmed-close recovery ${recovery.id} is malformed; manual reconciliation required`,
+          );
+        }
+        return {
+          failureNote: `confirmed-close recovery ${recovery.id} is unparseable — manual reconciliation required`,
+        };
+      }
+      entries.push({ id: recovery.id, parsed });
+    }
+    return { entries };
+  });
+}
+
 function replayLadderConfirmedCloseRecoveries(
   repo: PaperTradingRepositoryService,
   options: LadderPaperTradingOptions,
@@ -3681,36 +3794,21 @@ function replayLadderConfirmedCloseRecoveries(
       options.exchange,
       options.symbol,
     );
-    // Parse everything first (fail closed before booking anything): a
-    // malformed row anywhere in the set latches the kill switch and is
-    // retained, exactly as the sequential replay behaved.
-    const entries: Array<{
-      readonly id: string;
-      readonly parsed: LadderRecoveryPayload;
-    }> = [];
-    for (const recovery of recoveries) {
-      const parsed = parseLadderRecovery(recovery.payload);
-      if (parsed === null) {
-        yield* Effect.logWarning(
-          `[ladder] confirmed-close recovery ${recovery.id} is unparseable; failing closed`,
-        );
-        if (Option.isSome(services.killSwitch)) {
-          yield* services.killSwitch.value.engage(
-            `ladder confirmed-close recovery ${recovery.id} is malformed; manual reconciliation required`,
-          );
-        }
-        return {
-          booked: 0,
-          failureNote: `confirmed-close recovery ${recovery.id} is unparseable — manual reconciliation required`,
-        };
-      }
-      entries.push({ id: recovery.id, parsed });
+    const parsedEntries = yield* parseLadderRecoveryEntries(
+      recoveries,
+      services.killSwitch,
+    );
+    if ("failureNote" in parsedEntries) {
+      return { booked: 0, failureNote: parsedEntries.failureNote };
     }
-    const isBatch = (e: (typeof entries)[number]): boolean =>
-      e.parsed.trades.length > 1 || e.parsed.notificationId.includes("|");
+    const entries = parsedEntries.entries;
+    // No recoveries to replay: skip the marker-seeding state read
+    // (review 6313160180 #3) — an undecodable stored state must not
+    // fail this iteration before the pending breaker drain.
+    if (entries.length === 0) return { booked: 0 };
     const ordered = [
-      ...entries.filter(isBatch),
-      ...entries.filter((e) => !isBatch(e)),
+      ...entries.filter(ladderRecoveryIsBatch),
+      ...entries.filter((e) => !ladderRecoveryIsBatch(e)),
     ];
     const replayFallbackBaselines = yield* resolveLadderBaselines(options);
     const consumed = new Set<string>();
@@ -3740,10 +3838,10 @@ function replayLadderConfirmedCloseRecoveries(
       // A completed batch consumes its covered per-rung rows in the same
       // transaction; compute coverage from the parsed trade-id sets.
       const coveredIds: string[] = [];
-      if (isBatch(entry)) {
+      if (ladderRecoveryIsBatch(entry)) {
         const batchTradeIds = new Set(parsed.trades.map((t) => t.id));
         for (const other of entries) {
-          if (other.id === entry.id || isBatch(other)) continue;
+          if (other.id === entry.id || ladderRecoveryIsBatch(other)) continue;
           if (
             other.parsed.trades.every((t) => batchTradeIds.has(t.id)) &&
             other.parsed.state.timeframe === options.timeframe
@@ -4034,7 +4132,11 @@ function revertExcludedLossPause(
   if (!attribution.excludedPauseTrigger) return;
   if (attribution.retainedPauseTrigger) return;
   if (options.gridPauseAfterLossBars <= 0) return;
-  if (w.paused === options.gridPauseAfterLossBars) w.paused = pausedBefore;
+  // Restore the pre-bar pause unconditionally (review 6313160180 #3):
+  // later modeled bars may already have decremented the excluded
+  // pause (3 -> 2), so an equality check against the full duration
+  // would leave the phantom pause in place.
+  w.paused = pausedBefore;
 }
 
 function reconcileLiveLadderAccounting(
@@ -4384,7 +4486,14 @@ function partialConfirmedEntryRung(
       existingFraction ??
       matchingClose?.positionFraction,
     entryPrice: toNumber(entry.fill.filledPrice),
-    entryTimestamp: matchingClose?.entryTimestamp ?? fallbackTimestamp,
+    // Confirmed fill timestamp first (review 6313160180 #5): in a
+    // catch-up batch the fallback is the BATCH's final candle, which
+    // would stamp a T2 replacement entry with T3 and run its
+    // max-hold exit one candle late after replay.
+    entryTimestamp:
+      entry.entryTimestamp ??
+      matchingClose?.entryTimestamp ??
+      fallbackTimestamp,
     filledQty: toNumber(entry.fill.filledQty),
     entryFillSource: "live",
     entryOrderId: entry.fill.orderId,
@@ -5191,16 +5300,37 @@ function buildLadderIterationResult(
   };
 }
 
+/** Warmup bars the indicator series need before the first processed
+ *  candle (trend SMA period / ADX gate), shared by the initial fetch
+ *  window and the retained-candle targeted fetch. */
+function ladderWarmupBars(options: LadderPaperTradingOptions): number {
+  const adxWarmup = (options.chopGateAdxThreshold ?? 0) > 0 ? 14 * 2 + 2 : 0;
+  return Math.max(options.trendFilterPeriod + 1, adxWarmup) || 2;
+}
+
 function ladderRequiredCandles(
   state: LadderPaperState,
   options: LadderPaperTradingOptions,
 ): number {
   const replayBars = options.replayBars ?? 0;
-  const adxWarmup = (options.chopGateAdxThreshold ?? 0) > 0 ? 14 * 2 + 2 : 0;
-  const tailWarmup = Math.max(options.trendFilterPeriod + 1, adxWarmup) || 2;
+  const tailWarmup = ladderWarmupBars(options);
   return replayBars > 0 && state.lastTimestamp === null
     ? replayBars + options.trendFilterPeriod + 5
     : Math.max(tailWarmup + 1, 2);
+}
+
+/** Earliest retained exit-only candle newer than the cursor, if any. */
+function earliestPendingExitOnlyCandle(
+  state: LadderPaperState,
+): number | undefined {
+  const pending = (state.exitOnlyCandles ?? [])
+    .filter(
+      (ts) =>
+        Number.isFinite(ts) &&
+        (state.lastTimestamp === null || ts > state.lastTimestamp.getTime()),
+    )
+    .sort((a, b) => a - b);
+  return pending[0];
 }
 
 /** Retain a venue-confirmed ladder close as a recovery payload BEFORE the
@@ -5574,6 +5704,56 @@ function isRecoveredBar(
   return recoveredBarSet.has(candle.timestamp.getTime());
 }
 
+/** Model every candle from `startIndex` (no live execution here):
+ *  collects fills/closes, the set of candles whose exits were
+ *  ACTUALLY evaluated (review 6313160180 #4 — a bar skipped by
+ *  indicator warmup never checked its held rungs' stops, so its
+ *  exit-only marker must survive and the cursor must not advance
+ *  past it), and the last fully processed candle. Paused bars DO
+ *  evaluate exits — see advanceLadderBar. Stops before an
+ *  unevaluable recovered candle. */
+function modelLadderBars(
+  w: WorkingState,
+  candles: ReadonlyArray<CandleLike>,
+  startIndex: number,
+  options: LadderPaperTradingOptions,
+  trendSeries: readonly number[] | null,
+  breakerOpen: boolean,
+  recoveredBarSet: ReadonlySet<number>,
+) {
+  const fills: LadderFillEvent[] = [];
+  const closes: LadderCloseEvent[] = [];
+  const evaluatedBarTimestamps = new Set<number>();
+  let processedThrough: CandleLike | undefined;
+  const trendPeriod = Math.max(0, options.trendFilterPeriod ?? 0);
+  for (let i = startIndex; i < candles.length; i++) {
+    const candle = candles[i]!;
+    const recoveredBar = isRecoveredBar(recoveredBarSet, candle);
+    const entriesBlockedForBar = breakerOpen || recoveredBar;
+    const barEvents = advanceLadderBar(
+      w,
+      candles,
+      i,
+      options,
+      trendSeries,
+      entriesBlockedForBar,
+    );
+    const trendValue =
+      trendSeries !== null && trendSeries.length > i ? trendSeries[i]! : NaN;
+    const evaluated = !(
+      trendPeriod > 0 &&
+      Number.isNaN(trendValue) &&
+      !entriesBlockedForBar
+    );
+    if (evaluated) evaluatedBarTimestamps.add(candle.timestamp.getTime());
+    fills.push(...barEvents.fills);
+    closes.push(...barEvents.closes);
+    if (recoveredBar && !evaluated) break;
+    processedThrough = candle;
+  }
+  return { fills, closes, evaluatedBarTimestamps, processedThrough };
+}
+
 /** Post-fetch entry-block decision (review 6312080197 #1/#5/#7):
  *  fresh latch re-read, pending-queue refresh, the caller's
  *  stale-plan entriesBlocked flag, and the pre-fetch guard/drain/
@@ -5776,22 +5956,17 @@ export function runLadderPaperTradingIteration(
       services,
     );
     if (bracketRetry.hold !== null) return bracketRetry.hold;
-    const candles = yield* gateway.fetchOHLCV(
-      options.exchange,
-      options.symbol,
-      options.timeframe,
-      ladderRequiredCandles(state, options),
+    const { candles, start } = yield* fetchLadderCandlesAndStart(
+      state,
+      options,
+      gateway,
     );
-    if (candles.length === 0) {
-      return ladderHoldResult(state, "no candles");
-    }
-    const start = resolveLadderStartIndex(state, options, candles);
     if (start.holdNote) {
       return ladderHoldResult(
         state,
         start.holdNote,
         stateToWorking(state),
-        candles[candles.length - 1].close,
+        candles[candles.length - 1]?.close,
         options,
       );
     }
@@ -5839,26 +6014,19 @@ export function runLadderPaperTradingIteration(
     const trendSeries = ladderTrendSeries(candles, options);
     const openBefore = openRungCount(w);
     const snapshot = cloneWorking(w);
-    let closedThisIteration = 0;
-    const iterationFills: LadderFillEvent[] = [];
-    const iterationCloses: LadderCloseEvent[] = [];
-    for (let i = startIndex; i < candles.length; i++) {
-      // Breaker open: no seeding, no new fills — but filled-rung exits in
-      // the same bar machine still evaluate (finding 2). In live mode this
-      // also means no new entry is sent to the venue, so a rejected entry
-      // can no longer abort the bar before existing exits execute.
-      const barEvents = advanceLadderBar(
-        w,
-        candles,
-        i,
-        options,
-        trendSeries,
-        breakerOpen || isRecoveredBar(recoveredBarSet, candles[i]!),
-      );
-      closedThisIteration += barEvents.closes.length;
-      iterationFills.push(...barEvents.fills);
-      iterationCloses.push(...barEvents.closes);
-    }
+    const modeled = modelLadderBars(
+      w,
+      candles,
+      startIndex,
+      options,
+      trendSeries,
+      breakerOpen,
+      recoveredBarSet,
+    );
+    const iterationFills = modeled.fills;
+    const iterationCloses = modeled.closes;
+    const evaluatedBarTimestamps = modeled.evaluatedBarTimestamps;
+    const processedThrough = modeled.processedThrough;
     const last = candles[candles.length - 1];
 
     const liveResult = yield* executeLadderLiveEvents(
@@ -5879,7 +6047,7 @@ export function runLadderPaperTradingIteration(
     // closes from iterationCloses in place, so its length now equals
     // the booked trades (unchanged in paper mode, where nothing is
     // dropped).
-    closedThisIteration = iterationCloses.length;
+    let closedThisIteration = iterationCloses.length;
 
     // Clear each persisted exit-only restriction only once THIS
     // iteration's commit actually processes its candle (#7/#6/#5):
@@ -5888,11 +6056,14 @@ export function runLadderPaperTradingIteration(
     // untouched for the next retry. A marker whose candle was not in
     // the processed slice (or was already behind the cursor) is never
     // cleared by a newer candle merely arriving.
-    const processedBarTimestamps = new Set(
-      candles.slice(startIndex).map((candle) => candle.timestamp.getTime()),
-    );
+    const processedBarTimestamps = evaluatedBarTimestamps;
     const nextState: LadderPaperState = {
-      ...workingToState(options, w, last.timestamp, state),
+      ...workingToState(
+        options,
+        w,
+        processedThrough?.timestamp ?? state.lastTimestamp,
+        state,
+      ),
       exitOnlyCandles: remainingExitOnlyAfterCommit(
         state,
         processedBarTimestamps,

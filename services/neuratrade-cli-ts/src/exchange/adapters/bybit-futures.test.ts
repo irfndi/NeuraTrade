@@ -673,7 +673,11 @@ describe("BybitFuturesExchangeAdapter", () => {
           .pipe(
             Effect.map((fill) => ({ ok: true as const, fill })),
             Effect.catch((err) =>
-              Effect.succeed({ ok: false as const, reason: err.reason }),
+              Effect.succeed({
+                ok: false as const,
+                reason: err.reason,
+                rejectionKind: err.rejectionKind,
+              }),
             ),
           );
       }),
@@ -683,6 +687,10 @@ describe("BybitFuturesExchangeAdapter", () => {
     if (!outcome.ok) {
       expect(outcome.reason).toContain("bybit guard rejected");
       expect(outcome.reason).toContain("insufficient USDT margin");
+      // Review 6313160180 #1: the guard rejection carries the
+      // STRUCTURED definite kind — ladder suppression relies on it,
+      // never on this reason text.
+      expect(outcome.rejectionKind).toBe("definite-pre-submission");
     }
     // No order reached the exchange.
     expect(calls.join("\n")).not.toContain("placeOrder:BTCUSDT");

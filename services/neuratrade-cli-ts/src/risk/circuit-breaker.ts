@@ -86,6 +86,8 @@ CREATE TABLE IF NOT EXISTS risk_circuit_breaker (
   daily_pnl_money_decimal TEXT,
   daily_baseline_decimal TEXT,
   daily_pnl_mixed_baseline INTEGER NOT NULL DEFAULT 0,
+  daily_pnl_pct_num TEXT,
+  daily_pnl_pct_den TEXT,
   open BOOLEAN NOT NULL DEFAULT 0,
   reason TEXT NOT NULL DEFAULT '',
   updated_at DATETIME NOT NULL,
@@ -213,6 +215,22 @@ export function migrateCircuitBreakerSchema(db: Database): void {
         "ALTER TABLE risk_circuit_breaker ADD COLUMN daily_pnl_mixed_baseline INTEGER NOT NULL DEFAULT 0",
       );
     }
+    // Exact mixed-baseline percentage numerator/denominator (review
+    // 6313160180 #12): per-call Decimal percentages round (20 sig
+    // digits), so an exact 2% boundary like -1/75, -2/375, -1/750
+    // summed to -1.999...9% and never tripped. The ratio sum is kept
+    // as an exact BigInt fraction; the Decimal percentage is display
+    // only.
+    if (!breakerCols.has("daily_pnl_pct_num")) {
+      db.exec(
+        "ALTER TABLE risk_circuit_breaker ADD COLUMN daily_pnl_pct_num TEXT",
+      );
+    }
+    if (!breakerCols.has("daily_pnl_pct_den")) {
+      db.exec(
+        "ALTER TABLE risk_circuit_breaker ADD COLUMN daily_pnl_pct_den TEXT",
+      );
+    }
     // Additive pool migration (review 6310298142 #7): older files keyed
     // the latch by date alone. SQLite cannot alter a PK in place, so
     // swap to PK(date, pool) atomically. Legacy rows ride under BOTH
@@ -241,18 +259,20 @@ export function migrateCircuitBreakerSchema(db: Database): void {
             daily_pnl_money_decimal TEXT,
             daily_baseline_decimal TEXT,
             daily_pnl_mixed_baseline INTEGER NOT NULL DEFAULT 0,
+            daily_pnl_pct_num TEXT,
+            daily_pnl_pct_den TEXT,
             open BOOLEAN NOT NULL DEFAULT 0,
             reason TEXT NOT NULL DEFAULT '',
             updated_at DATETIME NOT NULL,
             PRIMARY KEY (date, pool)
           );
           INSERT OR IGNORE INTO risk_circuit_breaker_new
-            (date, pool, daily_pnl, daily_pnl_decimal, daily_pnl_money_decimal, daily_baseline_decimal, daily_pnl_mixed_baseline, open, reason, updated_at)
-          SELECT date, '', daily_pnl, daily_pnl_decimal, daily_pnl_money_decimal, daily_baseline_decimal, daily_pnl_mixed_baseline, open, reason, updated_at
+            (date, pool, daily_pnl, daily_pnl_decimal, daily_pnl_money_decimal, daily_baseline_decimal, daily_pnl_mixed_baseline, daily_pnl_pct_num, daily_pnl_pct_den, open, reason, updated_at)
+          SELECT date, '', daily_pnl, daily_pnl_decimal, daily_pnl_money_decimal, daily_baseline_decimal, daily_pnl_mixed_baseline, daily_pnl_pct_num, daily_pnl_pct_den, open, reason, updated_at
           FROM risk_circuit_breaker;
           INSERT OR IGNORE INTO risk_circuit_breaker_new
-            (date, pool, daily_pnl, daily_pnl_decimal, daily_pnl_money_decimal, daily_baseline_decimal, daily_pnl_mixed_baseline, open, reason, updated_at)
-          SELECT date, 'grid', daily_pnl, daily_pnl_decimal, daily_pnl_money_decimal, daily_baseline_decimal, daily_pnl_mixed_baseline, open, reason, updated_at
+            (date, pool, daily_pnl, daily_pnl_decimal, daily_pnl_money_decimal, daily_baseline_decimal, daily_pnl_mixed_baseline, daily_pnl_pct_num, daily_pnl_pct_den, open, reason, updated_at)
+          SELECT date, 'grid', daily_pnl, daily_pnl_decimal, daily_pnl_money_decimal, daily_baseline_decimal, daily_pnl_mixed_baseline, daily_pnl_pct_num, daily_pnl_pct_den, open, reason, updated_at
           FROM risk_circuit_breaker;
           INSERT OR IGNORE INTO risk_circuit_breaker_migration_halt
             (date, stamped_at)
@@ -291,8 +311,102 @@ interface BreakerAccumRow {
   daily_pnl_money_decimal: string | null;
   daily_baseline_decimal: string | null;
   daily_pnl_mixed_baseline: number | null;
+  daily_pnl_pct_num: string | null;
+  daily_pnl_pct_den: string | null;
   open: number;
   reason: string;
+}
+
+/** Exact rational (denominator always positive) for ratio sums. */
+interface ExactFraction {
+  readonly n: bigint;
+  readonly d: bigint;
+}
+
+function gcdBigInt(a: bigint, b: bigint): bigint {
+  let x = a < 0n ? -a : a;
+  let y = b < 0n ? -b : b;
+  while (y !== 0n) {
+    const r = x % y;
+    x = y;
+    y = r;
+  }
+  return x === 0n ? 1n : x;
+}
+
+function normalizeFraction(n: bigint, d: bigint): ExactFraction {
+  if (d === 0n) return { n: 0n, d: 1n };
+  if (n === 0n) return { n: 0n, d: 1n };
+  const g = gcdBigInt(n, d);
+  const num = n / g;
+  const den = d / g;
+  return den < 0n ? { n: -num, d: -den } : { n: num, d: den };
+}
+
+/** Exact fraction for a finite Decimal (decimal string -> rational). */
+function decimalToFraction(value: Decimal): ExactFraction {
+  const m = /^([+-]?)(\d*)(?:\.(\d*))?(?:[eE]([+-]?\d+))?$/.exec(
+    value.toString(),
+  );
+  if (m === null) return { n: 0n, d: 1n };
+  const intPart = m[2] ?? "";
+  const fracPart = m[3] ?? "";
+  const digits = `${intPart}${fracPart}`.replace(/^0+(?=\d)/, "");
+  const exp10 = (m[4] ? Number(m[4]) : 0) - fracPart.length;
+  let n = digits === "" ? 0n : BigInt(digits);
+  if (m[1] === "-") n = -n;
+  let d = 1n;
+  if (exp10 >= 0) n *= 10n ** BigInt(exp10);
+  else d = 10n ** BigInt(-exp10);
+  return normalizeFraction(n, d);
+}
+
+function addFractions(a: ExactFraction, b: ExactFraction): ExactFraction {
+  return normalizeFraction(a.n * b.d + b.n * a.d, a.d * b.d);
+}
+
+/** `pnl * 100 / baseline` as an exact fraction. */
+function pnlPctFraction(pnl: Decimal, baseline: Decimal): ExactFraction {
+  const p = decimalToFraction(pnl);
+  const b = decimalToFraction(baseline);
+  return normalizeFraction(p.n * 100n * b.d, p.d * b.n);
+}
+
+function fractionToDecimal(f: ExactFraction): Decimal {
+  return new Decimal(f.n.toString()).div(new Decimal(f.d.toString()));
+}
+
+/** Prior exact percentage for an accumulation row: the stored exact
+ *  fraction when present, else the money leg against its stored
+ *  baseline, else the stored Decimal percentage (legacy rows). */
+function priorPctFraction(
+  row: BreakerAccumRow | null,
+  storedBaseline: Decimal | undefined,
+): ExactFraction {
+  if (
+    row !== null &&
+    row.daily_pnl_pct_num !== null &&
+    row.daily_pnl_pct_num !== undefined &&
+    row.daily_pnl_pct_den !== null &&
+    row.daily_pnl_pct_den !== undefined
+  ) {
+    const den = BigInt(row.daily_pnl_pct_den);
+    if (den !== 0n)
+      return normalizeFraction(BigInt(row.daily_pnl_pct_num), den);
+  }
+  if (
+    row !== null &&
+    row.daily_pnl_money_decimal !== null &&
+    row.daily_pnl_money_decimal !== undefined &&
+    storedBaseline !== undefined &&
+    !storedBaseline.isZero()
+  ) {
+    return pnlPctFraction(
+      new Decimal(row.daily_pnl_money_decimal),
+      storedBaseline,
+    );
+  }
+  return decimalToFraction(row ? new Decimal(row.total_value) : new Decimal(0));
 }
 
 /** Prior money total for an accumulation row (review 6312368739 #15):
@@ -350,22 +464,30 @@ function breakerAccumTotals(
 ) {
   const moneyTotal = priorMoney.plus(pnlMoney);
   const priorPct = row ? new Decimal(row.total_value) : new Decimal(0);
+  // Exact ratio sum (review 6313160180 #12): mixed-baseline mode sums
+  // per-call pnl/baseline ratios as an exact fraction and compares
+  // loss >= limit cross-multiplied — no rounded per-call percentages.
+  const pctFraction = baseline.isZero()
+    ? priorPctFraction(row, storedBaselineOf(row))
+    : addFractions(
+        priorPctFraction(row, storedBaselineOf(row)),
+        pnlPctFraction(pnlMoney, baseline),
+      );
   const pctTotal = moneyMode
     ? baseline.isZero()
       ? priorPct
       : moneyTotal.times(100).div(baseline)
-    : baseline.isZero()
-      ? priorPct
-      : priorPct.plus(pnlMoney.times(100).div(baseline));
+    : fractionToDecimal(pctFraction);
   const moneyTrips =
     moneyMode &&
     moneyTotal.lessThan(0) &&
     moneyTotal.negated().times(100).greaterThanOrEqualTo(baseline.times(limit));
+  const limitFraction = decimalToFraction(limit);
   const pctTrips =
     !moneyMode &&
-    pctTotal.lessThan(0) &&
-    pctTotal.negated().greaterThanOrEqualTo(limit);
-  return { pctTotal, moneyTotal, trips: moneyTrips || pctTrips };
+    pctFraction.n < 0n &&
+    -pctFraction.n * limitFraction.d >= limitFraction.n * pctFraction.d;
+  return { pctTotal, pctFraction, moneyTotal, trips: moneyTrips || pctTrips };
 }
 
 class CircuitBreakerSQLite implements CircuitBreakerService {
@@ -416,7 +538,8 @@ class CircuitBreakerSQLite implements CircuitBreakerService {
     const row = this.db
       .query(
         `SELECT COALESCE(daily_pnl_decimal, CAST(daily_pnl AS TEXT)) AS total_value,
-                daily_pnl_money_decimal, daily_baseline_decimal, daily_pnl_mixed_baseline, open, reason
+                daily_pnl_money_decimal, daily_baseline_decimal, daily_pnl_mixed_baseline,
+                daily_pnl_pct_num, daily_pnl_pct_den, open, reason
          FROM risk_circuit_breaker WHERE date = ? AND pool = ?`,
       )
       .get(targetDate, pool) as BreakerAccumRow | null;
@@ -438,7 +561,7 @@ class CircuitBreakerSQLite implements CircuitBreakerService {
       baseline,
     );
     const priorMoney = priorMoneyForAccumRow(row, baseline);
-    const { pctTotal, moneyTotal, trips } = breakerAccumTotals(
+    const { pctTotal, pctFraction, moneyTotal, trips } = breakerAccumTotals(
       row,
       pnlMoney,
       baseline,
@@ -455,14 +578,16 @@ class CircuitBreakerSQLite implements CircuitBreakerService {
           : "";
     this.db
       .query(
-        `INSERT INTO risk_circuit_breaker (date, pool, daily_pnl, daily_pnl_decimal, daily_pnl_money_decimal, daily_baseline_decimal, daily_pnl_mixed_baseline, open, reason, updated_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, datetime('now'))
+        `INSERT INTO risk_circuit_breaker (date, pool, daily_pnl, daily_pnl_decimal, daily_pnl_money_decimal, daily_baseline_decimal, daily_pnl_mixed_baseline, daily_pnl_pct_num, daily_pnl_pct_den, open, reason, updated_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, datetime('now'))
          ON CONFLICT(date, pool) DO UPDATE SET
            daily_pnl = excluded.daily_pnl,
            daily_pnl_decimal = excluded.daily_pnl_decimal,
            daily_pnl_money_decimal = excluded.daily_pnl_money_decimal,
            daily_baseline_decimal = excluded.daily_baseline_decimal,
            daily_pnl_mixed_baseline = excluded.daily_pnl_mixed_baseline,
+           daily_pnl_pct_num = excluded.daily_pnl_pct_num,
+           daily_pnl_pct_den = excluded.daily_pnl_pct_den,
            open = excluded.open,
            reason = excluded.reason,
            updated_at = excluded.updated_at`,
@@ -475,6 +600,8 @@ class CircuitBreakerSQLite implements CircuitBreakerService {
         moneyMode ? moneyTotal.toString() : null,
         moneyMode ? (storedBaseline ?? baseline).toString() : null,
         mixedBaseline ? 1 : 0,
+        pctFraction.n.toString(),
+        pctFraction.d.toString(),
         open ? 1 : 0,
         reason,
       );

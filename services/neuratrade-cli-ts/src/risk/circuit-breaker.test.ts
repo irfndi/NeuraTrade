@@ -4,6 +4,7 @@ import { Database } from "bun:sqlite";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { existsSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { createRequire } from "node:module";
 import { money } from "../utils/money.js";
 import {
   CircuitBreakerError,
@@ -824,6 +825,25 @@ describe("CircuitBreakerService", () => {
     }
   });
 
+  // Review 6313160180 #12: mixed-baseline ratios are exact — (-1 on
+  // 75) + (-2 on 375) + (-1 on 750) is EXACTLY -2% and must trip. The
+  // rounded Decimal percentage sum landed at -1.999...9% and missed.
+  it("trips on an exact mixed-baseline boundary loss", async () => {
+    setSystemTime(new Date("2026-08-20T12:00:00.000Z"));
+    try {
+      const db = freshDb();
+      const cb = makeCircuitBreakerService(db, 2);
+      await Effect.runPromise(cb.recordTradeResult(-1, 75));
+      await Effect.runPromise(cb.recordTradeResult(-2, 375));
+      expect(await Effect.runPromise(cb.isOpen())).toBe(false);
+      await Effect.runPromise(cb.recordTradeResult(-1, 750));
+      expect(await Effect.runPromise(cb.isOpen())).toBe(true);
+      db.close();
+    } finally {
+      setSystemTime();
+    }
+  });
+
   // Review 6312368739 #14: a vanished previously-observed open row must
   // NOT be recreated closed by the next break-even close — the apply
   // fails closed and the notification claim rolls back with it.
@@ -861,80 +881,108 @@ describe("CircuitBreakerService", () => {
     }
   });
 
-  // Review 6312368739 #16: the apply path takes BEGIN IMMEDIATE before
-  // reading the row, so a briefly-held writer lock waits on
-  // busy_timeout instead of failing SQLITE_BUSY instantly. The holder
-  // is a SEPARATE process: in-process timers cannot fire while the
-  // blocked call holds the event loop.
+  // Review 6312368739 #16 + 6313160180 #10/#11: the apply path takes
+  // BEGIN IMMEDIATE before reading the row, so a briefly-held writer
+  // lock waits on busy_timeout instead of failing SQLITE_BUSY
+  // instantly. Contention must be held across recordTradeResult
+  // itself — service construction completes BEFORE the holder locks,
+  // and the holder releases only after the writer signals it has
+  // attempted the write transaction. The writer child resolves
+  // `effect` from THIS project's installed dependencies (absolute
+  // path), never a bare import from its temp directory.
   it("waits out a briefly held writer lock instead of failing busy", async () => {
     const dir = mkdtempSync(join(tmpdir(), "cb-immediate-"));
     const path = join(dir, "test.db");
     const cbDb = new Database(path);
-    let proc: ReturnType<typeof Bun.spawn> | undefined;
-    let writerProc: ReturnType<typeof Bun.spawn> | undefined;
+    const procs: Array<ReturnType<typeof Bun.spawn>> = [];
     try {
+      // Parent service constructed BEFORE any contention exists.
       const cb = makeCircuitBreakerService(cbDb, 2);
-      const scriptPath = join(dir, "hold.ts");
-      const releasePath = join(dir, "release");
-      // The holder releases ONLY when the parent signals the writer has
-      // attempted (review 6312860851 #14): coordinating on the signal
-      // file instead of a fixed sleep + minimum-elapsed assertion,
-      // which raced the child's sleep start against the parent's read.
-      writeFileSync(
-        scriptPath,
-        `import { Database } from "bun:sqlite";\nimport { existsSync } from "node:fs";\nconst db = new Database(${JSON.stringify(path)});\ndb.exec("BEGIN IMMEDIATE");\nconsole.log("locked");\nfor (let i = 0; i < 500 && !existsSync(${JSON.stringify(releasePath)}); i++) await Bun.sleep(10);\ndb.exec("COMMIT");\ndb.close();\n`,
-      );
-      proc = Bun.spawn(["bun", scriptPath], {
-        stdout: "pipe",
-        stderr: "inherit",
-      });
-      const reader = (
-        proc.stdout as ReadableStream<Uint8Array> | null | undefined
-      )?.getReader();
-      let locked = "";
-      if (reader !== undefined) {
-        const dec = new TextDecoder();
-        while (!locked.includes("locked")) {
-          const chunk = await reader.read();
-          if (chunk.done) break;
-          locked += dec.decode(chunk.value);
-        }
-      }
-      expect(locked).toContain("locked");
-      // The writer runs in its OWN process: recordTradeResult's
-      // BEGIN IMMEDIATE blocks the event loop synchronously, so an
-      // in-process attempt could never signal the holder. The writer
-      // touches an attempt file, the parent releases the holder only
-      // after observing it, and the write must then succeed and open
-      // the breaker — no elapsed-time assertion anywhere (#14).
-      const attemptPath = join(dir, "attempted");
-      const writerScriptPath = join(dir, "write.ts");
+      const effectPath = createRequire(import.meta.url).resolve("effect");
       const breakerModulePath = join(import.meta.dir, "circuit-breaker.ts");
-      // The attempt file is touched BEFORE constructing the service:
-      // construction itself takes BEGIN IMMEDIATE for the schema
-      // migration, so a post-construction signal would never fire
-      // while the holder's lock is held.
+      const waitForFile = async (file: string): Promise<void> => {
+        for (let i = 0; i < 500 && !existsSync(file); i++) {
+          await Bun.sleep(10);
+        }
+        expect(existsSync(file)).toBe(true);
+      };
+      const spawnHolder = async (releasePath: string) => {
+        const scriptPath = join(dir, `hold-${procs.length}.ts`);
+        writeFileSync(
+          scriptPath,
+          `import { Database } from "bun:sqlite";\nimport { existsSync } from "node:fs";\nconst db = new Database(${JSON.stringify(path)});\ndb.exec("BEGIN IMMEDIATE");\nconsole.log("locked");\nfor (let i = 0; i < 1000 && !existsSync(${JSON.stringify(releasePath)}); i++) await Bun.sleep(10);\ndb.exec("COMMIT");\ndb.close();\n`,
+        );
+        const proc = Bun.spawn(["bun", scriptPath], {
+          stdout: "pipe",
+          stderr: "inherit",
+        });
+        procs.push(proc);
+        const reader = (
+          proc.stdout as ReadableStream<Uint8Array> | null | undefined
+        )?.getReader();
+        let locked = "";
+        if (reader !== undefined) {
+          const dec = new TextDecoder();
+          while (!locked.includes("locked")) {
+            const chunk = await reader.read();
+            if (chunk.done) break;
+            locked += dec.decode(chunk.value);
+          }
+        }
+        expect(locked).toContain("locked");
+        return proc;
+      };
+
+      // Phase 1: an IMMEDIATE write transaction waits out the lock.
+      // The writer constructs its service first (no lock held), then
+      // signals readiness; only then does the holder lock. The
+      // holder releases solely on the writer's attempt signal, so
+      // contention provably spans recordTradeResult.
+      const constructedPath = join(dir, "constructed");
+      const goPath = join(dir, "go");
+      const attemptPath = join(dir, "attempted");
+      const releasePath = join(dir, "release");
+      const writerScriptPath = join(dir, "write.ts");
       writeFileSync(
         writerScriptPath,
-        `import { Database } from "bun:sqlite";\nimport { writeFileSync } from "node:fs";\nwriteFileSync(${JSON.stringify(attemptPath)}, "attempting");\nconst { makeCircuitBreakerService } = await import(${JSON.stringify(breakerModulePath)});\nconst { Effect } = await import("effect");\nconst db = new Database(${JSON.stringify(path)});\nconst cb = makeCircuitBreakerService(db, 2);\nawait Effect.runPromise(cb.recordTradeResult(-30, 1000));\ndb.close();\n`,
+        `import { Database } from "bun:sqlite";\nimport { existsSync, writeFileSync } from "node:fs";\nconst { makeCircuitBreakerService } = await import(${JSON.stringify(breakerModulePath)});\nconst { Effect } = await import(${JSON.stringify(effectPath)});\nconst db = new Database(${JSON.stringify(path)});\nconst cb = makeCircuitBreakerService(db, 2);\nwriteFileSync(${JSON.stringify(constructedPath)}, "ready");\nfor (let i = 0; i < 1000 && !existsSync(${JSON.stringify(goPath)}); i++) await Bun.sleep(10);\nwriteFileSync(${JSON.stringify(attemptPath)}, "attempting");\nawait Effect.runPromise(cb.recordTradeResult(-30, 1000));\ndb.close();\n`,
       );
       const writer = Bun.spawn(["bun", writerScriptPath], {
         stdout: "inherit",
         stderr: "inherit",
       });
-      writerProc = writer;
-      for (let i = 0; i < 500 && !existsSync(attemptPath); i++) {
-        await Bun.sleep(10);
-      }
-      expect(existsSync(attemptPath)).toBe(true);
+      procs.push(writer);
+      await waitForFile(constructedPath);
+      const holder = await spawnHolder(releasePath);
+      writeFileSync(goPath, "go");
+      await waitForFile(attemptPath);
       writeFileSync(releasePath, "go");
-      const writerExit = await writer.exited;
-      expect(writerExit).toBe(0);
+      expect(await writer.exited).toBe(0);
       expect(await Effect.runPromise(cb.isOpen())).toBe(true);
-      await proc.exited;
+      await holder.exited;
+
+      // Phase 2 (negative control): a DEFERRED read-then-write under
+      // the same contention FAILS — proving phase 1's success comes
+      // from BEGIN IMMEDIATE, not from a lock that was already gone.
+      const deferredAttemptPath = join(dir, "deferred-attempted");
+      const deferredReleasePath = join(dir, "deferred-release");
+      const deferredScriptPath = join(dir, "deferred.ts");
+      writeFileSync(
+        deferredScriptPath,
+        `import { Database } from "bun:sqlite";\nimport { writeFileSync } from "node:fs";\nconst db = new Database(${JSON.stringify(path)});\ndb.exec("PRAGMA busy_timeout = 200");\nwriteFileSync(${JSON.stringify(deferredAttemptPath)}, "attempting");\ndb.exec("BEGIN");\ndb.query("SELECT COUNT(*) AS c FROM risk_circuit_breaker").get();\nawait Bun.sleep(300);\ndb.exec("UPDATE risk_circuit_breaker SET reason = reason");\ndb.exec("COMMIT");\ndb.close();\n`,
+      );
+      const deferredHolder = await spawnHolder(deferredReleasePath);
+      const deferred = Bun.spawn(["bun", deferredScriptPath], {
+        stdout: "inherit",
+        stderr: "inherit",
+      });
+      procs.push(deferred);
+      await waitForFile(deferredAttemptPath);
+      expect(await deferred.exited).not.toBe(0);
+      writeFileSync(deferredReleasePath, "go");
+      await deferredHolder.exited;
     } finally {
-      proc?.kill();
-      writerProc?.kill();
+      for (const proc of procs) proc.kill();
       cbDb.close();
       rmSync(dir, { recursive: true, force: true });
     }

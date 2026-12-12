@@ -20,7 +20,7 @@
 import { Context, Data, Effect, Layer, Option } from "effect";
 import { createHmac } from "node:crypto";
 import * as S from "effect/Schema";
-import { ExchangeError } from "../adapter.js";
+import { ExchangeError, definitePreSubmissionRejection } from "../adapter.js";
 import {
   FuturesExchangeAdapter,
   type FuturesExchangeAdapterService,
@@ -1130,7 +1130,7 @@ function validateBybitRawQuantity(
 ): Effect.Effect<void, ExchangeError> {
   if (rawQty.lessThanOrEqualTo(0)) {
     return Effect.fail(
-      new ExchangeError(
+      definitePreSubmissionRejection(
         `futures guard rejected: order size ${rawQty.toString()} must be positive for ${symbol}`,
       ),
     );
@@ -1199,7 +1199,7 @@ function checkBybitAvailableMargin(
   const margin = qty.times(price).div(money(leverage));
   return margin.greaterThan(available)
     ? Effect.fail(
-        new ExchangeError(
+        definitePreSubmissionRejection(
           `futures guard rejected: insufficient USDT margin: available ${available.toString()}, required ~${margin.toString()} for ${symbol}`,
         ),
       )
@@ -1273,8 +1273,11 @@ function validateBybitGuardOrder(
     },
     price.toString(),
   ).pipe(
-    Effect.mapError(
-      (err) => new ExchangeError(`bybit guard rejected: ${err.reason}`, err),
+    Effect.mapError((err) =>
+      definitePreSubmissionRejection(
+        `bybit guard rejected: ${err.reason}`,
+        err,
+      ),
     ),
   );
 }
@@ -1533,10 +1536,23 @@ export function makeBybitFuturesAdapter(
       };
       if (request.type === "limit") order.price = price.toString();
       if (request.reduceOnly === true) order.reduceOnly = true;
-      const ack = yield* withError(client.placeOrder(order));
+      // A venue API rejection of the submission itself proves no order
+      // executed (review 6313160180 #1); transport failures stay
+      // ambiguous, and so do the post-ack status lookups in
+      // pollBybitOrderFill — their error text is never classified.
+      const ack = yield* withError(client.placeOrder(order)).pipe(
+        Effect.mapError((err) =>
+          (err.cause as { readonly _tag?: string } | undefined)?._tag ===
+          "BybitApiError"
+            ? definitePreSubmissionRejection(err.reason, err.cause)
+            : err,
+        ),
+      );
       if (!ack.orderId) {
         return yield* Effect.fail(
-          new ExchangeError(`futures order rejected for ${symbol}`),
+          definitePreSubmissionRejection(
+            `futures order rejected for ${symbol}`,
+          ),
         );
       }
 

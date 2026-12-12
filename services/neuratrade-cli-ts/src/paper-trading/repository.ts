@@ -46,7 +46,14 @@ function flowPoolAccount(
   if (!pool.startsWith("flow:")) return undefined;
   const rest = pool.slice("flow:".length);
   const sep = rest.indexOf(":");
-  if (sep <= 0 || sep === rest.length - 1) return undefined;
+  // Malformed per-account keys are REJECTED (review 6313160180 #7):
+  // every producer uses flowPoolKey (percent-encoded), so a key that
+  // does not decode exactly is a bug — never a raw account name, and
+  // never a fall-through to the whole-ledger aggregate. The exact
+  // bare "flow" key above stays the intentional aggregate.
+  if (sep <= 0 || sep === rest.length - 1) {
+    throw new Error(`malformed flow pool key: ${pool}`);
+  }
   const rawExchange = rest.slice(0, sep);
   const rawSymbol = rest.slice(sep + 1);
   try {
@@ -55,9 +62,7 @@ function flowPoolAccount(
       symbol: decodeURIComponent(rawSymbol),
     };
   } catch {
-    // Legacy fallback: a malformed "%" sequence in a pre-encoding key —
-    // decode as the raw components the old join produced.
-    return { exchange: rawExchange, symbol: rawSymbol };
+    throw new Error(`malformed flow pool key: ${pool}`);
   }
 }
 
@@ -237,24 +242,16 @@ interface LadderStateJson {
    *  recovery rows are already consumed); each is cleared only once its
    *  candle actually commits. */
   readonly exitOnlyCandles?: readonly number[];
-  /** Legacy single marker (pre-set rows): folded into exitOnlyCandles on
-   *  decode; never written anymore. */
-  readonly exitOnlyUntil?: number;
 }
 
-/** Union of exit-only candle timestamps: the persisted set plus (for
- *  pre-set rows) the legacy single marker, sorted and deduplicated.
- *  Undefined when both are absent/empty. */
+/** Normalize the persisted exit-only candle set: finite timestamps,
+ *  sorted and deduplicated. Undefined when absent/empty. */
 function mergeExitOnlyCandles(
   candles: readonly number[] | undefined,
-  legacyMarker?: number,
 ): readonly number[] | undefined {
   const set = new Set<number>();
   for (const ts of candles ?? []) {
     if (Number.isFinite(ts)) set.add(ts);
-  }
-  if (legacyMarker !== undefined && Number.isFinite(legacyMarker)) {
-    set.add(legacyMarker);
   }
   return set.size === 0 ? undefined : [...set].sort((a, b) => a - b);
 }
@@ -2855,13 +2852,7 @@ export class PaperTradingRepositorySQLite implements PaperTradingRepositoryServi
           updatedAt: new Date(parsed.updatedAt),
           stateGeneration: parsed.stateGeneration,
           generationStartedAt: parsed.generationStartedAt,
-          // Legacy single-marker rows fold into the set (review
-          // 6312860851 #6): a pre-set persisted state must keep its one
-          // restriction until that candle commits.
-          exitOnlyCandles: mergeExitOnlyCandles(
-            parsed.exitOnlyCandles,
-            parsed.exitOnlyUntil,
-          ),
+          exitOnlyCandles: mergeExitOnlyCandles(parsed.exitOnlyCandles),
         };
       },
       catch: (err) =>
@@ -3384,8 +3375,17 @@ export class PaperTradingRepositorySQLite implements PaperTradingRepositoryServi
       let total = money(0);
       for (const { member, generation, startedAt } of generations) {
         const filter = ladderMemberFilter(pool, [member]);
+        // Generation filtering is relative to the DERIVATION interval
+        // (review 6313160180 #9): an interval that ends at/before the
+        // reseed predates the current generation, so its PnL belongs
+        // to the prior generation and must be retained whole (day-1
+        // anchor derivation after a day-3 reseed keeps the day-1
+        // loss). Current-cash reconstruction (interval extending past
+        // the reseed) keeps the generation filter.
         const genClause =
-          generation > 0
+          generation > 0 &&
+          startedAt !== undefined &&
+          startedAt < `${toDateKey}T00:00:00.000Z`
             ? this.ladderGenerationClause(generation, startedAt)
             : undefined;
         const rows = this.db
