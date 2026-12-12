@@ -277,6 +277,15 @@ describe("execution parity: backtest vs incremental engine (golden)", () => {
     // profit on bar 75, which only happens if its pause also
     // expired without extension at the profitable held stop.
     const golden = runLadderGridBacktest(series, opts);
+    // The held short's profitable stop must actually record on its
+    // bar (review 6314283780 nit): without this, a backtest that
+    // skipped the paused-bar exit could still pass via the long
+    // target alone.
+    const heldStop = golden.trades.find(
+      (t) => t.side === "short" && t.exitReason === "stop",
+    );
+    expect(heldStop).toBeDefined();
+    expect(heldStop?.exitBar).toBe(heldStopBar);
     const target = golden.trades.find(
       (t) =>
         t.side === "long" &&
