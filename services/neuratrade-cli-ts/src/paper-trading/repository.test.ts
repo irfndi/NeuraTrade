@@ -3362,4 +3362,211 @@ describe("PaperTradingRepositorySQLite", () => {
     ).toBe(1);
     db.close();
   });
+
+  // Review 6310696230 (critical): on a pre-booking_pool database the
+  // schema script's CREATE TABLE IF NOT EXISTS leaves the old table
+  // column-less, so the booking_pool INDEX must be created only after
+  // the column migration — otherwise ensureTables (and trading
+  // startup) fails at the same step forever.
+  it("ensureTables succeeds on a pre-booking_pool schema and creates the index after migrating", async () => {
+    const db = new Database(":memory:");
+    db.exec(
+      "CREATE TABLE ladder_paper_trades (id TEXT PRIMARY KEY, exchange TEXT, symbol TEXT, timeframe TEXT, closed_at DATETIME)",
+    );
+    const repository = new PaperTradingRepositorySQLite(db);
+    await Effect.runPromise(repository.ensureTables());
+    const cols = (
+      db.query("PRAGMA table_info(ladder_paper_trades)").all() as Array<{
+        name: string;
+      }>
+    ).map((c) => c.name);
+    expect(cols).toContain("booking_pool");
+    const index = db
+      .query(
+        "SELECT name FROM sqlite_master WHERE type = 'index' AND name = 'idx_ladder_paper_trades_booking_pool'",
+      )
+      .get() as { name: string } | null;
+    expect(index?.name).toBe("idx_ladder_paper_trades_booking_pool");
+    // Idempotent: a second run (restart) also succeeds.
+    await Effect.runPromise(repository.ensureTables());
+    db.close();
+  });
+
+  // Review 6310696230: a dated override labeled with TODAY from a
+  // pre-catch-up snapshot must not win over per-day derivation when
+  // the batch crosses midnight — today opens at yesterday's anchor
+  // plus yesterday's booked PnL (1000 - 200 = 800), so day 2's -17 is
+  // 2.125% of its real opening, not 1.7% of the stale 1000.
+  it("derives the later-day anchor after earlier catch-up losses, ignoring the stale dated override", async () => {
+    const db = new Database(":memory:");
+    const repository = new PaperTradingRepositorySQLite(db);
+    await Effect.runPromise(repository.ensureTables());
+    const pool =
+      "ladder-wl:ladder:bybit-futures:15m:1000:bybit-futures:BTC/USDT:USDT:15m";
+    const mk = (
+      id: string,
+      closedAt: string,
+      pnl: string,
+      capitalBefore: string,
+    ): LadderPaperTrade => ({
+      id,
+      exchange: "bybit-futures",
+      symbol: "BTC/USDT:USDT",
+      timeframe: "15m",
+      side: "long",
+      rungIndex: 1,
+      entryPrice: money("100"),
+      exitPrice: money("95"),
+      capitalBefore: money(capitalBefore),
+      capitalAfter: money(money(capitalBefore).plus(pnl).toString()),
+      pnl: money(pnl),
+      pnlPct: money("-2"),
+      exitReason: "stop",
+      openedAt: new Date("2026-08-20T00:00:00.000Z"),
+      closedAt: new Date(closedAt),
+    });
+    const state = {
+      ...freshLadderState({
+        exchange: "bybit-futures",
+        symbol: "BTC/USDT:USDT",
+        timeframe: "15m",
+        rungs: 2,
+        gridStepPct: 1,
+        gridMaxGrids: 5,
+        gridPauseAfterLossBars: 0,
+        feePct: 0.05,
+        slippageBps: 0,
+        initialCapital: 1000,
+        trendFilterPeriod: 0,
+        leverage: 1,
+      }),
+      lastTimestamp: new Date("2026-08-21T00:15:00.000Z"),
+      updatedAt: new Date("2026-08-21T00:15:00.000Z"),
+    };
+    const committed = await Effect.runPromise(
+      repository.recordLadderClose(
+        state,
+        [
+          mk("catchup-day1", "2026-08-20T23:45:00.000Z", "-200", "1000"),
+          mk("catchup-day2", "2026-08-21T00:15:00.000Z", "-17", "800"),
+        ],
+        money("-217"),
+        "ladder:catchup-stale-override",
+        undefined,
+        money("1000"),
+        pool,
+        // Stale CLI snapshot: pre-batch cash 1000 labeled with day 2.
+        new Map([["2026-08-21", money("1000")]]),
+      ),
+    );
+    const day2 = committed.find((n) => n.date === "2026-08-21");
+    expect(day2?.startOfDayCapital.toString()).toBe("800");
+    expect(
+      (
+        await Effect.runPromise(
+          repository.getStartOfDayCapital(
+            new Date("2026-08-21T12:00:00.000Z"),
+            money("0"),
+            pool,
+          ),
+        )
+      ).toString(),
+    ).toBe("800");
+    db.close();
+  });
+
+  // Review 6310696230: a watchlist close with NO verified combined
+  // opening and no stored anchor must not anchor the day at one
+  // partition's capitalBefore (500). The exit still books; anchor +
+  // breaker notification defer until a verified baseline arrives.
+  // Single-partition pools keep the partition fallback.
+  it("defers watchlist anchor and breaker notification until the combined baseline is verified", async () => {
+    const db = new Database(":memory:");
+    const repository = new PaperTradingRepositorySQLite(db);
+    await Effect.runPromise(repository.ensureTables());
+    const pool =
+      "ladder-wl:ladder:bybit-futures:15m:1000:bybit-futures:BTC/USDT:USDT:15m,bybit-futures:ETH/USDT:USDT:15m";
+    const closedAt = new Date("2026-08-21T00:15:00.000Z");
+    const baseOpts = {
+      exchange: "bybit-futures",
+      symbol: "BTC/USDT:USDT",
+      timeframe: "15m",
+      rungs: 2,
+      gridStepPct: 1,
+      gridMaxGrids: 5,
+      gridPauseAfterLossBars: 0,
+      feePct: 0.05,
+      slippageBps: 0,
+      initialCapital: 500,
+      trendFilterPeriod: 0,
+      leverage: 1,
+    };
+    const state = {
+      ...freshLadderState(baseOpts),
+      capital: money("488"),
+      lastTimestamp: closedAt,
+      updatedAt: closedAt,
+    };
+    const mkTrade = (id: string, pnl: string): LadderPaperTrade => ({
+      id,
+      exchange: "bybit-futures",
+      symbol: "BTC/USDT:USDT",
+      timeframe: "15m",
+      side: "long",
+      rungIndex: 1,
+      entryPrice: money("100"),
+      exitPrice: money("95"),
+      capitalBefore: money("500"),
+      capitalAfter: money(money("500").plus(pnl).toString()),
+      pnl: money(pnl),
+      pnlPct: money("-2.4"),
+      exitReason: "stop",
+      openedAt: new Date("2026-08-21T00:00:00.000Z"),
+      closedAt,
+    });
+    // No baseline inputs: the -12 exit books WITHOUT anchoring at 500.
+    const deferred = await Effect.runPromise(
+      repository.recordLadderClose(
+        state,
+        [mkTrade("wl-unverified-loss", "-12")],
+        money("-12"),
+        "ladder:wl-unverified-loss",
+        undefined,
+        undefined,
+        pool,
+      ),
+    );
+    expect(deferred).toHaveLength(0);
+    expect(
+      await Effect.runPromise(
+        repository.getAnchoredStartOfDayCapital?.(closedAt, pool),
+      ),
+    ).toBeNull();
+    expect(
+      await Effect.runPromise(repository.listPendingBreakerNotifications()),
+    ).toHaveLength(0);
+    // The trade itself booked (exit never blocked by accounting).
+    expect(
+      (
+        await Effect.runPromise(repository.getTodayRealizedPnl(closedAt, pool))
+      ).toString(),
+    ).toBe("-12");
+    // Verified combined opening (800) arrives: the NEXT close anchors
+    // the day correctly at 800 — the deferred partition anchor never
+    // latched.
+    const verified = await Effect.runPromise(
+      repository.recordLadderClose(
+        state,
+        [mkTrade("wl-verified-loss", "-1")],
+        money("-1"),
+        "ladder:wl-verified-loss",
+        undefined,
+        money("800"),
+        pool,
+      ),
+    );
+    expect(verified).toHaveLength(1);
+    expect(verified[0]?.startOfDayCapital.toString()).toBe("800");
+    db.close();
+  });
 });

@@ -1,7 +1,13 @@
-import { describe, expect, it } from "bun:test";
+import { describe, expect, it, setSystemTime } from "bun:test";
 import { Effect } from "effect";
 import { Database } from "bun:sqlite";
-import { makeCircuitBreakerService } from "./circuit-breaker.js";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import {
+  CircuitBreakerError,
+  makeCircuitBreakerService,
+  migrateCircuitBreakerSchema,
+} from "./circuit-breaker.js";
 
 function freshDb() {
   return new Database(":memory:");
@@ -303,25 +309,114 @@ describe("CircuitBreakerService", () => {
   // the loss. A 2% trip under watchlist pool A must not halt disjoint
   // pool B (or the legacy unscoped pool) in the same SQLite file.
   it("scopes the latch and daily loss to the booking pool", async () => {
+    // Pin the UTC clock for construction + write + reads (review
+    // 6310696230): a midnight crossing between the write and isOpen
+    // would land the write on the previous day and flake the test.
+    setSystemTime(new Date("2026-08-20T12:00:00.000Z"));
+    try {
+      const db = freshDb();
+      const cb = makeCircuitBreakerService(db, 2);
+      await Effect.runPromise(
+        cb.recordTradeResult(-12, 500, "pool-a-loss", undefined, "ladder-wl:A"),
+      );
+      expect(await Effect.runPromise(cb.isOpen("ladder-wl:A"))).toBe(true);
+      expect(await Effect.runPromise(cb.isOpen("ladder-wl:B"))).toBe(false);
+      expect(await Effect.runPromise(cb.isOpen())).toBe(false);
+      expect(
+        await Effect.runPromise(cb.currentDailyLossPct("ladder-wl:A")),
+      ).toBeCloseTo(2.4, 10);
+      expect(
+        await Effect.runPromise(cb.currentDailyLossPct("ladder-wl:B")),
+      ).toBe(0);
+      expect(await Effect.runPromise(cb.getReason("ladder-wl:A"))).toContain(
+        "Daily loss",
+      );
+      expect(await Effect.runPromise(cb.getReason("ladder-wl:B"))).toBe("");
+      db.close();
+    } finally {
+      setSystemTime();
+    }
+  });
+
+  // Review 6310696230: an authorized reset must be able to clear a
+  // SCOPED latch (grid/ladder), retaining that pool's accumulated PnL;
+  // the legacy unscoped reset keeps working for legacy callers.
+  it("resets a scoped pool latch when authorized, retaining its PnL", async () => {
     const db = freshDb();
     const cb = makeCircuitBreakerService(db, 2);
     await Effect.runPromise(
-      cb.recordTradeResult(-12, 500, "pool-a-loss", undefined, "ladder-wl:A"),
+      cb.recordTradeResult(-12, 500, "grid-loss", undefined, "grid"),
     );
-    expect(await Effect.runPromise(cb.isOpen("ladder-wl:A"))).toBe(true);
-    expect(await Effect.runPromise(cb.isOpen("ladder-wl:B"))).toBe(false);
-    expect(await Effect.runPromise(cb.isOpen())).toBe(false);
-    expect(
-      await Effect.runPromise(cb.currentDailyLossPct("ladder-wl:A")),
-    ).toBeCloseTo(2.4, 10);
-    expect(await Effect.runPromise(cb.currentDailyLossPct("ladder-wl:B"))).toBe(
-      0,
+    expect(await Effect.runPromise(cb.isOpen("grid"))).toBe(true);
+    // Unauthorized scoped reset still refuses.
+    await expect(
+      Effect.runPromise(cb.reset({ pool: "grid" })),
+    ).rejects.toBeInstanceOf(CircuitBreakerError);
+    expect(await Effect.runPromise(cb.isOpen("grid"))).toBe(true);
+    await Effect.runPromise(
+      cb.reset({ authorized: true, pool: "grid", by: "ops-test" }),
     );
-    expect(await Effect.runPromise(cb.getReason("ladder-wl:A"))).toContain(
-      "Daily loss",
+    expect(await Effect.runPromise(cb.isOpen("grid"))).toBe(false);
+    expect(await Effect.runPromise(cb.currentDailyLossPct("grid"))).toBeCloseTo(
+      2.4,
+      10,
     );
-    expect(await Effect.runPromise(cb.getReason("ladder-wl:B"))).toBe("");
+    const audits = db
+      .query(
+        "SELECT pool, cleared_by FROM risk_circuit_breaker_resets WHERE pool = 'grid'",
+      )
+      .all() as Array<{ pool: string; cleared_by: string }>;
+    expect(audits).toHaveLength(1);
+    expect(audits[0]?.cleared_by).toBe("ops-test");
     db.close();
+  });
+
+  // Review 6310696230 (two-connection migration race): after the first
+  // connection migrates an old date-only file and opens a scoped grid
+  // trip, a second connection's migration must re-check the schema
+  // under the lock, observe `pool`, and skip the swap — a stale swap
+  // would copy rows into '' and mask the scoped grid row. Also pins
+  // the legacy carry-over: pre-upgrade rows (the shared latch every
+  // engine read) land in BOTH '' and "grid".
+  it("second-connection migration preserves scoped rows and legacy latch", async () => {
+    const path = join(
+      tmpdir(),
+      `cb-migration-race-${process.pid}-${Date.now()}.db`,
+    );
+    const conn1 = new Database(path);
+    conn1.exec(`
+      CREATE TABLE risk_circuit_breaker (
+        date TEXT NOT NULL PRIMARY KEY,
+        daily_pnl REAL NOT NULL DEFAULT 0,
+        open BOOLEAN NOT NULL DEFAULT 0,
+        reason TEXT NOT NULL DEFAULT '',
+        updated_at DATETIME NOT NULL
+      );
+    `);
+    const today = new Date().toISOString().slice(0, 10);
+    conn1
+      .query(
+        "INSERT INTO risk_circuit_breaker (date, daily_pnl, open, reason, updated_at) VALUES (?, -1, 1, 'legacy trip', datetime('now'))",
+      )
+      .run(today);
+    migrateCircuitBreakerSchema(conn1);
+    const cb1 = makeCircuitBreakerService(conn1, 2);
+    // Legacy open latch carried into both buckets by the swap.
+    expect(await Effect.runPromise(cb1.isOpen())).toBe(true);
+    expect(await Effect.runPromise(cb1.isOpen("grid"))).toBe(true);
+    // Second connection migrates AFTER a fresh scoped grid loss lands.
+    await Effect.runPromise(
+      cb1.recordTradeResult(-12, 500, "grid-scoped-loss", undefined, "grid"),
+    );
+    const conn2 = new Database(path);
+    migrateCircuitBreakerSchema(conn2);
+    const cb2 = makeCircuitBreakerService(conn2, 2);
+    expect(await Effect.runPromise(cb2.isOpen("grid"))).toBe(true);
+    expect(
+      await Effect.runPromise(cb2.currentDailyLossPct("grid")),
+    ).toBeGreaterThanOrEqual(2);
+    conn2.close();
+    conn1.close();
   });
 
   it("stays open after a loss-then-profit recovery (latch semantics)", async () => {

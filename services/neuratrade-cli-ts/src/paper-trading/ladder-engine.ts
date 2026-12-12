@@ -185,15 +185,33 @@ export interface LadderPaperTradingOptions {
    * capitalBefore, which would double-count the loss percent. Unset
    * (single-symbol runs) = the partition IS the account.
    */
-  readonly combinedDailyBaselineCapital?: number;
+  readonly combinedDailyBaselineCapital?: Decimal | string | number;
   /**
    * Per-UTC-day combined opening cash, keyed by YYYY-MM-DD (review
    * 6310298142 #6): a catch-up batch spanning midnight must anchor each
    * day with ITS opening balance, not one scalar for every day. Days
    * absent here fall back to the scalar (first day) or a
    * repository-derived opening (previous anchor + booked PnL).
+   * Decimal/string values stay exact — never round-tripped via Number.
    */
-  readonly combinedDailyBaselineByDate?: ReadonlyMap<string, number>;
+  readonly combinedDailyBaselineByDate?: ReadonlyMap<
+    string,
+    Decimal | string | number
+  >;
+  /**
+   * Live combined-baseline resolver (review 6310696230): invoked at
+   * close-commit time so the anchor reflects pool state AFTER any
+   * sibling recovery replayed during this iteration — a value captured
+   * when the options were built goes stale while members run
+   * concurrently. Returns undefined when any member balance cannot be
+   * verified (fail closed: no substituted allocation). Takes
+   * precedence over the static fields above when set.
+   */
+  readonly combinedDailyBaselineProvider?: () => Effect.Effect<
+    LadderCombinedBaseline | undefined,
+    never,
+    never
+  >;
   /**
    * Daily-loss pool identity (review 6309770193 #1): the baseline anchor,
    * daily PnL and trade count are scoped HERE, not the shared "ladder"
@@ -300,24 +318,61 @@ export interface LadderPaperIterationResult {
   readonly note: string;
 }
 
-/** Combined-baseline Decimal for the day anchor/guard, when configured. */
-function ladderCombinedBaseline(
-  options: LadderPaperTradingOptions,
-): Decimal | undefined {
-  return options.combinedDailyBaselineCapital !== undefined
-    ? money(options.combinedDailyBaselineCapital)
-    : undefined;
+/** Resolved combined watchlist opening cash: scalar for the first day
+ *  of a batch plus optional per-UTC-day values (review 6310696230). */
+export interface LadderCombinedBaseline {
+  readonly capital?: Decimal | string | number;
+  readonly byDate?: ReadonlyMap<string, Decimal | string | number>;
 }
 
-/** Per-day combined opening balances (Decimal) from the options map. */
-function ladderBaselineByDate(
+interface ResolvedLadderBaselines {
+  readonly capital?: Decimal;
+  readonly byDate?: ReadonlyMap<string, Decimal>;
+}
+
+/**
+ * Resolve the combined baseline AT COMMIT TIME (review 6310696230): the
+ * provider (when configured) re-reads live member state now — after any
+ * sibling recovery replayed during this concurrent iteration — instead
+ * of a snapshot captured when the options were built. A provider
+ * failure resolves to "unverified" (both fields undefined), never a
+ * substituted allocation.
+ */
+function resolveLadderBaselines(
   options: LadderPaperTradingOptions,
+): Effect.Effect<ResolvedLadderBaselines, never, never> {
+  return Effect.gen(function* () {
+    if (options.combinedDailyBaselineProvider !== undefined) {
+      const provided = yield* options
+        .combinedDailyBaselineProvider()
+        .pipe(Effect.result);
+      if (provided._tag === "Failure" || provided.success === undefined) {
+        return {};
+      }
+      return {
+        capital:
+          provided.success.capital === undefined
+            ? undefined
+            : money(provided.success.capital),
+        byDate: decimalBaselineMap(provided.success.byDate),
+      };
+    }
+    return {
+      capital:
+        options.combinedDailyBaselineCapital === undefined
+          ? undefined
+          : money(options.combinedDailyBaselineCapital),
+      byDate: decimalBaselineMap(options.combinedDailyBaselineByDate),
+    };
+  });
+}
+
+function decimalBaselineMap(
+  map: ReadonlyMap<string, Decimal | string | number> | undefined,
 ): ReadonlyMap<string, Decimal> | undefined {
-  if (options.combinedDailyBaselineByDate === undefined) return undefined;
+  if (map === undefined) return undefined;
   const byDate = new Map<string, Decimal>();
-  for (const [dateKey, value] of options.combinedDailyBaselineByDate) {
-    byDate.set(dateKey, money(value));
-  }
+  for (const [dateKey, value] of map) byDate.set(dateKey, money(value));
   return byDate.size > 0 ? byDate : undefined;
 }
 
@@ -1539,9 +1594,17 @@ function executeLadderFillLive(
   productType: FuturesProductType,
   marginMode: FuturesMarginMode,
   gateway?: MarketDataGatewayService,
+  onConfirmedEntry?: (
+    fill: LadderFillEvent,
+    confirmed: FuturesOrderFill,
+  ) => Effect.Effect<
+    void,
+    ExchangeError | RiskError | PaperTradingRepositoryError | KillSwitchError,
+    never
+  >,
 ): Effect.Effect<
   FuturesOrderFill,
-  ExchangeError | RiskError | PaperTradingRepositoryError,
+  ExchangeError | RiskError | PaperTradingRepositoryError | KillSwitchError,
   never
 > {
   return Effect.gen(function* () {
@@ -1584,6 +1647,7 @@ function executeLadderFillLive(
     // bar loop so held-rung stops still execute this iteration (#3/C);
     // this remains the backstop for a read that breaks between the two.
     const todayPnl = yield* repo.getTodayRealizedPnl(iterationDate, dailyPool);
+    const resolvedBaseline = (yield* resolveLadderBaselines(options)).capital;
     yield* riskGuard.check({
       isLive: true,
       capital: toNumber(w.capital),
@@ -1591,7 +1655,7 @@ function executeLadderFillLive(
       startOfDayCapital: toNumber(
         yield* repo.getStartOfDayCapital(
           iterationDate,
-          ladderCombinedBaseline(options) ?? w.capital,
+          resolvedBaseline ?? w.capital,
           dailyPool,
         ),
       ),
@@ -1661,6 +1725,13 @@ function executeLadderFillLive(
           `ladder rung fill confirmed empty (0/${orderQty.toString()}) — rolling the bar back`,
         ),
       );
+    }
+    // Persist the confirmed entry BEFORE attaching venue stops (review
+    // 6310696230): a crash during the setTradingStop wait must leave the
+    // retained fill durable, so the retry reconciles the bracket and
+    // never re-sends the entry order.
+    if (onConfirmedEntry !== undefined) {
+      yield* onConfirmedEntry(fill, confirmed);
     }
     if (adapter.setTradingStop !== undefined) {
       const { takeProfit, stopLoss } = liveBracketPrices(
@@ -1785,6 +1856,10 @@ function executeLadderBarLive(
     const orderableFills = fills.filter((fill) => fill.qty > 0);
     const entries: LadderLiveEntry[] = [];
     for (const fill of orderableFills) {
+      // The persistence callback runs INSIDE executeLadderFillLive,
+      // right after the fill confirms and before venue stops attach
+      // (review 6310696230): a later rung's failure — or a crash during
+      // setTradingStop — must never discard an earlier venue fill.
       const confirmed = yield* executeLadderFillLive(
         fill,
         w,
@@ -1795,20 +1870,13 @@ function executeLadderBarLive(
         productType,
         marginMode,
         gateway,
+        onConfirmedEntry,
       );
       entries.push({
         side: fill.side,
         rungIndex: fill.rungIndex,
         fill: confirmed,
       });
-      // Persist EACH confirmed entry before the next rung is attempted
-      // (review 6310298142 #3): a later rung's read failure must never
-      // discard an earlier venue fill — the callback retains it in
-      // persisted state so the retry replays it locally instead of
-      // re-sending the order.
-      if (onConfirmedEntry !== undefined) {
-        yield* onConfirmedEntry(fill, confirmed);
-      }
     }
     const exits: (FuturesOrderFill | null)[] = [];
     // A close is only a real reduce-only order when the rung it reduces was
@@ -1971,15 +2039,19 @@ function forceReseedLadderState(
     // Same combined baseline + pool as the ordinary close path (review
     // 6309770193 #2/#6): a force-reseed close that is the day's first
     // close anchors the day with the combined opening cash, not this
-    // partition's capitalBefore.
+    // partition's capitalBefore. The dated map rides along too
+    // (review 6310696230) — scalar-only here anchored the force-close
+    // day at the scalar before a normal close could use its dated value.
+    const resolvedBaselines = yield* resolveLadderBaselines(options);
     yield* repo.recordLadderClose(
       state,
       trades,
       w.capital.minus(previous.capital),
       `ladder:${trades.map((t) => t.id).join("|")}`,
       undefined,
-      ladderCombinedBaseline(options),
+      resolvedBaselines.capital,
       ladderDailyLossPool(options),
+      resolvedBaselines.byDate,
     );
     return {
       state,
@@ -2159,6 +2231,36 @@ interface LadderGuardResult {
   readonly entryReadFailure?: string;
 }
 
+/** Entry block reason when a watchlist pool's combined opening balance
+ *  is unverified and no day anchor is stored (review 6310696230). */
+function watchlistBaselineBlock(
+  options: LadderPaperTradingOptions,
+  repo: PaperTradingRepositoryService,
+): Effect.Effect<string | undefined, never, never> {
+  return Effect.gen(function* () {
+    const pool = ladderDailyLossPool(options);
+    if (!pool.startsWith("ladder-wl:")) return undefined;
+    const resolved = yield* resolveLadderBaselines(options);
+    const todayKey = new Date().toISOString().slice(0, 10);
+    const hasTodayBaseline = resolved.byDate?.has(todayKey) ?? false;
+    if (resolved.capital !== undefined || hasTodayBaseline) return undefined;
+    const storedResult =
+      repo.getAnchoredStartOfDayCapital === undefined
+        ? null
+        : yield* repo
+            .getAnchoredStartOfDayCapital(new Date(), pool)
+            .pipe(Effect.result);
+    if (
+      storedResult === null ||
+      storedResult._tag === "Failure" ||
+      storedResult.success === null
+    ) {
+      return "combined watchlist baseline unverified (a member booked balance is unreadable) — new entries blocked until verified";
+    }
+    return undefined;
+  });
+}
+
 function guardLadderIteration(
   options: LadderPaperTradingOptions,
   state: LadderPaperState,
@@ -2193,10 +2295,11 @@ function guardLadderIteration(
       const pnlProbe = yield* repo
         .getTodayRealizedPnl(probeDate, dailyPool)
         .pipe(Effect.result);
+      const resolvedBaseline = (yield* resolveLadderBaselines(options)).capital;
       const baselineProbe = yield* repo
         .getStartOfDayCapital(
           probeDate,
-          ladderCombinedBaseline(options) ?? w.capital,
+          resolvedBaseline ?? w.capital,
           dailyPool,
         )
         .pipe(Effect.result);
@@ -2206,6 +2309,14 @@ function guardLadderIteration(
           break;
         }
       }
+    }
+    // Watchlist baseline verification (review 6310696230): a
+    // "ladder-wl:" pool with neither a verified combined opening
+    // balance nor a stored day anchor must not admit new entries —
+    // a close booked now would anchor the whole watchlist. Filled-rung
+    // exits still evaluate via entriesBlocked (entryReadFailure).
+    if (entryReadFailure === undefined) {
+      entryReadFailure = yield* watchlistBaselineBlock(options, repo);
     }
     // Pool-scoped latch (review 6310298142 #7): only a trip booked
     // under THIS watchlist's pool blocks its entries; the kill switch
@@ -2800,6 +2911,7 @@ function replayLadderConfirmedCloseRecoveries(
       ...entries.filter(isBatch),
       ...entries.filter((e) => !isBatch(e)),
     ];
+    const replayFallbackBaselines = yield* resolveLadderBaselines(options);
     const consumed = new Set<string>();
     let booked = 0;
     for (const entry of ordered) {
@@ -2837,9 +2949,9 @@ function replayLadderConfirmedCloseRecoveries(
         parsed.notificationId,
         "ladder confirmed close still cannot be booked",
         [entry.id, ...coveredIds],
-        parsed.baselineCapital ?? ladderCombinedBaseline(options),
+        parsed.baselineCapital ?? replayFallbackBaselines.capital,
         parsed.dailyLossPool ?? ladderDailyLossPool(options),
-        parsed.baselineByDate ?? ladderBaselineByDate(options),
+        parsed.baselineByDate ?? replayFallbackBaselines.byDate,
       );
       if (committed === null) {
         if (Option.isSome(services.killSwitch)) {
@@ -3098,6 +3210,90 @@ interface UnretainedConfirmedEntryRef {
   current: UnretainedConfirmedEntry | null;
 }
 
+/** Overlay this bar's seeded ladder geometry (bases, armed rungs,
+ *  pause) from the post-bar working state onto a pre-bar snapshot,
+ *  for the confirmed-entry persist (review 6310696230). Theoretical
+ *  fills not yet confirmed stay armed-but-unfilled; snapshot-filled
+ *  rungs stay filled even when the bar closed them theoretically
+ *  (their venue close has not been sent yet). */
+function overlayEntryGeometry(
+  entryW: WorkingState,
+  w: WorkingState,
+  fills: readonly LadderFillEvent[],
+): void {
+  const fillKeys = new Set(fills.map((f) => `${f.side}:${f.rungIndex}`));
+  for (const side of ["long", "short"] as const) {
+    if (sideBase(w, side) > 0) setSideBase(entryW, side, sideBase(w, side));
+    for (const rung of sideRungs(w, side)) {
+      const unsentTheoretical =
+        rung.filled && fillKeys.has(`${side}:${rung.rungIndex}`);
+      const merged = unsentTheoretical
+        ? {
+            ...rung,
+            filled: false,
+            entryPrice: 0,
+            entryBar: 0,
+            entryTimestamp: 0,
+            filledQty: undefined,
+            entryFillSource: undefined,
+            entryOrderId: undefined,
+            entryFee: undefined,
+          }
+        : { ...rung };
+      const list = sideRungs(entryW, side);
+      const at = list.findIndex((r) => r.rungIndex === rung.rungIndex);
+      if (at >= 0) {
+        if (!list[at]!.filled) list[at] = merged;
+      } else {
+        list.push(merged);
+      }
+    }
+    sideRungs(entryW, side).sort((a, b) => a.rungIndex - b.rungIndex);
+  }
+  entryW.paused = w.paused;
+}
+
+/** Restore a side's base (and armed ladder) when both the pre-bar
+ *  snapshot and post-bar state lost it — the bar seeded then reset
+ *  the side. Derives base/step from the confirmed fill (review
+ *  6310696230). */
+function ensureEntrySideGeometry(
+  entryW: WorkingState,
+  w: WorkingState,
+  fill: LadderFillEvent,
+  options: LadderPaperTradingOptions,
+): void {
+  if (sideBase(entryW, fill.side) !== 0) return;
+  const theoretical = sideRungs(w, fill.side).find(
+    (r) => r.rungIndex === fill.rungIndex && r.filled,
+  );
+  // Step fallback chain: theoretical rung, then any rung overlaid into
+  // entryW (the other side seeded on the same candle shares the step),
+  // then the level-derived approximation.
+  const step =
+    theoretical?.step ??
+    sideRungs(entryW, fill.side)[0]?.step ??
+    sideRungs(entryW, fill.side === "long" ? "short" : "long")[0]?.step ??
+    fill.level * (options.gridStepPct / 100);
+  const base =
+    fill.side === "long"
+      ? fill.level + fill.rungIndex * step
+      : fill.level - fill.rungIndex * step;
+  setSideBase(entryW, fill.side, base);
+  if (sideRungs(entryW, fill.side).length === 0) {
+    setSideRungs(
+      entryW,
+      fill.side,
+      buildSideRungs(
+        fill.side,
+        base,
+        step,
+        Math.max(1, Math.floor(options.rungs ?? 1)),
+      ),
+    );
+  }
+}
+
 function executeLadderLiveEvents(
   options: LadderPaperTradingOptions,
   state: LadderPaperState,
@@ -3319,6 +3515,7 @@ function executeLadderLiveEvents(
           last.timestamp,
           state,
         );
+        const exitBaselines = yield* resolveLadderBaselines(options);
         const saved = yield* repo
           .saveConfirmedCloseRecovery({
             id: recoveryId,
@@ -3331,8 +3528,8 @@ function executeLadderLiveEvents(
               trade.pnl,
               notificationId,
               {
-                baselineCapital: ladderCombinedBaseline(options),
-                baselineByDate: ladderBaselineByDate(options),
+                baselineCapital: exitBaselines.capital,
+                baselineByDate: exitBaselines.byDate,
                 dailyLossPool: ladderDailyLossPool(options),
               },
             ),
@@ -3360,7 +3557,18 @@ function executeLadderLiveEvents(
     // the next rung is attempted. A later rung failure therefore
     // cannot roll back an earlier venue fill; the retry loads the
     // retained rung as filled and never re-sends its order.
+    //
+    // The snapshot is PRE-BAR: overlay the ladder GEOMETRY seeded by
+    // this bar's candles from `w` (long/short bases, every armed rung,
+    // pause — review 6310696230) so the persisted snapshot is the
+    // complete post-seed ladder, not a lone filled rung in an empty
+    // ladder. Theoretical fills not yet confirmed at the venue stay
+    // ARMED BUT UNFILLED; snapshot-filled rungs this bar closed
+    // theoretically stay filled (their venue close has not sent yet).
+    // Capital/wins/losses stay snapshot values — no theoretical close
+    // is booked by an entry persist.
     const entryW = cloneWorking(snapshot);
+    overlayEntryGeometry(entryW, w, fills);
     let persistedEntryCount = 0;
     const unretainedEntryRef: UnretainedConfirmedEntryRef = {
       current: null,
@@ -3374,12 +3582,13 @@ function executeLadderLiveEvents(
       never
     > =>
       Effect.gen(function* () {
-        const list =
-          fill.side === "long" ? entryW.longRungs : entryW.shortRungs;
         const wList = fill.side === "long" ? w.longRungs : w.shortRungs;
         const theoretical = wList.find(
           (r) => r.rungIndex === fill.rungIndex && r.filled,
         );
+        ensureEntrySideGeometry(entryW, w, fill, options);
+        const list =
+          fill.side === "long" ? entryW.longRungs : entryW.shortRungs;
         const matchingClose = closes.find(
           (c) => c.side === fill.side && c.rungIndex === fill.rungIndex,
         );
@@ -3751,6 +3960,7 @@ function persistLadderFailedCloseRecovery(
   return Effect.gen(function* () {
     const recoveryId = `ladder-close:${notificationId}`;
     let recoverySaved = false;
+    const failedBaselines = yield* resolveLadderBaselines(options);
     if (repo.saveConfirmedCloseRecovery !== undefined) {
       const saved = yield* repo
         .saveConfirmedCloseRecovery({
@@ -3764,8 +3974,8 @@ function persistLadderFailedCloseRecovery(
             breakerPnl,
             notificationId,
             {
-              baselineCapital: ladderCombinedBaseline(options),
-              baselineByDate: ladderBaselineByDate(options),
+              baselineCapital: failedBaselines.capital,
+              baselineByDate: failedBaselines.byDate,
               dailyLossPool: ladderDailyLossPool(options),
             },
           ),
@@ -4004,6 +4214,7 @@ export function runLadderPaperTradingIteration(
       );
       const breakerPnl = w.capital.minus(snapshot.capital);
       const notificationId = `ladder:${trades.map((t) => t.id).join("|")}`;
+      const bookingBaselines = yield* resolveLadderBaselines(options);
       const committed = yield* recordLadderCloseWithRetry(
         repo,
         services.killSwitch,
@@ -4015,9 +4226,9 @@ export function runLadderPaperTradingIteration(
         // Per-rung recovery rows are consumed inside THIS transaction
         // (#7) — until it commits they remain the replay evidence.
         liveRecoveryIds,
-        ladderCombinedBaseline(options),
+        bookingBaselines.capital,
         ladderDailyLossPool(options),
-        ladderBaselineByDate(options),
+        bookingBaselines.byDate,
       );
       if (committed === null) {
         return yield* persistLadderFailedCloseRecovery(

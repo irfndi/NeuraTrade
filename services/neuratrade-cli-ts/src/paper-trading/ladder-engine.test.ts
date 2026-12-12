@@ -774,11 +774,15 @@ describe("runLadderPaperTradingIteration (persistence + resume)", () => {
         "bybit-futures",
       ),
     );
-    let placeOrderCalls = 0;
+    // Record WHICH rung each order targeted (review 6310696230): the
+    // order price is the rung level (99 = rung 1, 98 = rung 2) — an
+    // aggregate count cannot distinguish a duplicate rung-1 order from
+    // rung 2's legitimate first order on retry.
+    const placedOrderPrices: string[] = [];
     const adapter: FuturesExchangeAdapterService = {
       ...base,
       placeOrder: (req) => {
-        placeOrderCalls += 1;
+        placedOrderPrices.push(req.price?.toString() ?? "");
         return base.placeOrder(req);
       },
     };
@@ -826,7 +830,9 @@ describe("runLadderPaperTradingIteration (persistence + resume)", () => {
       );
     const first = await run();
     expect(first.note).toContain("rolled back");
-    expect(placeOrderCalls).toBe(1);
+    // Only rung 1's order (level 99) was sent; rung 2 died on its PnL
+    // read before any order.
+    expect(placedOrderPrices).toEqual(["99"]);
     // The confirmed fill is retained in persisted state with its
     // venue order id — the rollback must not drop it locally.
     const persisted = await Effect.runPromise(
@@ -836,20 +842,165 @@ describe("runLadderPaperTradingIteration (persistence + resume)", () => {
     expect(filled).toHaveLength(1);
     expect(filled[0]?.entryOrderId).toBeTruthy();
     const retainedOrderId = filled[0]!.entryOrderId;
-    // Retry with reads recovered: the retained rung is replayed from
-    // state (its target close books) and NO second entry order for it
-    // is sent to the venue.
+    // Review 6310696230: the retained snapshot carries the seeded
+    // GEOMETRY (base 100, rung 2 armed but unfilled at level 98) —
+    // persisting into the pre-seed snapshot left base 0 and dropped
+    // rung 2, so the retry could never send its first order.
+    expect(persisted?.longBase).toBe(100);
+    const rung2 = (persisted?.longRungs ?? []).find((r) => r.rungIndex === 2);
+    expect(rung2?.filled).toBe(false);
+    expect(rung2?.level).toBe(98);
+    // Retry with reads recovered: rung 1 is NOT re-sent (its retained
+    // fill replays locally), rung 2 sends its first order exactly once,
+    // and both target closes book with rung 1 keeping its original
+    // entry order id.
     armed = false;
     const second = await run();
-    expect(placeOrderCalls).toBe(1);
+    expect(placedOrderPrices).toEqual(["99", "98"]);
     expect(second.action).toBe("closed");
     const trades = db
       .query(
-        "SELECT entry_order_id FROM ladder_paper_trades ORDER BY entry_order_id",
+        "SELECT rung_index, entry_order_id FROM ladder_paper_trades ORDER BY rung_index",
       )
-      .all() as Array<{ entry_order_id: string | null }>;
-    expect(trades).toHaveLength(1);
+      .all() as Array<{ rung_index: number; entry_order_id: string | null }>;
+    expect(trades).toHaveLength(2);
+    expect(trades[0]!.rung_index).toBe(1);
     expect(trades[0]!.entry_order_id).toBe(retainedOrderId ?? "");
+    expect(trades[1]!.rung_index).toBe(2);
+    expect(trades[1]!.entry_order_id).toBeTruthy();
+    expect(trades[1]!.entry_order_id).not.toBe(retainedOrderId ?? "");
+    db.close();
+  });
+
+  // Review 6310696230: the confirmed entry must be PERSISTED before
+  // venue stops attach — if the process dies during setTradingStop,
+  // the retained fill is already durable (retry reconciles the
+  // bracket, never re-sends the entry).
+  it("persists the confirmed entry before attaching venue stops", async () => {
+    const db = new Database(":memory:");
+    const repo = new PaperTradingRepositorySQLite(db);
+    await Effect.runPromise(repo.ensureTables());
+    const gateway = {
+      fetchTick: () => Effect.fail({ reason: "n" } as never),
+      fetchOHLCV: () => Effect.succeed(oneSidedLongSeries() as Candle[]),
+      fetchOrderBook: () => Effect.fail({ reason: "n" } as never),
+      fetchSymbols: () => Effect.fail({ reason: "n" } as never),
+      fetchDemoSymbols: () => Effect.fail({ reason: "n" } as never),
+      fetch24hrVolumes: () => Effect.succeed({}),
+      fetchFundingRates: () => Effect.succeed([]),
+    };
+    const riskGuard = makeRiskGuard({
+      liveTradingEnabled: true,
+      maxPositionSizePct: 100,
+      maxDailyLossPct: 100,
+      maxDrawdownPct: 100,
+      minCapital: 0,
+      maxTradesPerDay: Number.MAX_SAFE_INTEGER,
+      maxLeverage: 10,
+      allowedProductTypes: ["USDT-FUTURES"],
+    });
+    const base = await Effect.runPromise(
+      makeSimulatedFuturesExchangeAdapterService(
+        gateway,
+        { USDT: 1000 },
+        "bybit-futures",
+      ),
+    );
+    let persistedAtStop: readonly string[] = [];
+    const adapter: FuturesExchangeAdapterService = {
+      ...base,
+      setTradingStop: () =>
+        Effect.gen(function* () {
+          const res = yield* repo
+            .getLadderState("bybit", "TEST", "15m")
+            .pipe(Effect.result);
+          persistedAtStop =
+            res._tag === "Success"
+              ? (res.success?.longRungs ?? [])
+                  .filter((r) => r.filled)
+                  .map((r) => r.entryOrderId ?? "")
+              : [];
+        }),
+    };
+    const breaker: CircuitBreakerService = {
+      recordTradeResult: () => Effect.void,
+      isOpen: () => Effect.succeed(false),
+      getReason: () => Effect.succeed(""),
+      currentDailyLossPct: () => Effect.succeed(0),
+      reset: () => Effect.void,
+    };
+    const opts: LadderPaperTradingOptions = {
+      ...baseOptions({ rungs: 1 }),
+      isLive: true,
+      maxPositionPct: 50,
+      productType: "USDT-FUTURES",
+      marginMode: "isolated",
+    };
+    await Effect.runPromise(
+      runLadderPaperTradingIteration(opts).pipe(
+        Effect.provideService(PaperTradingRepository, repo),
+        Effect.provideService(MarketDataGateway, gateway),
+        Effect.provideService(RiskGuard, riskGuard),
+        Effect.provideService(FuturesExchangeAdapter, adapter),
+        Effect.provideService(CircuitBreaker, breaker),
+      ),
+    );
+    // At bracket-attach time the fill was ALREADY persisted.
+    expect(persistedAtStop).toHaveLength(1);
+    expect(persistedAtStop[0]).toBeTruthy();
+    db.close();
+  });
+
+  // Review 6310696230: the combined baseline resolves at CLOSE-COMMIT
+  // time via the provider — a sibling recovery replayed while this
+  // member waited for candles (1000 → verified 800) must anchor the
+  // day at 800, not the pre-recovery snapshot captured at build time.
+  it("resolves the combined baseline at commit time after a sibling recovery", async () => {
+    const db = new Database(":memory:");
+    const repo = new PaperTradingRepositorySQLite(db);
+    await Effect.runPromise(repo.ensureTables());
+    let combined = "1000";
+    const gateway = {
+      fetchTick: () => Effect.fail({ reason: "n" } as never),
+      fetchOHLCV: () => {
+        // Sibling member A replays yesterday's $200 loss (commits)
+        // while member B is still fetching candles.
+        combined = "800";
+        return Effect.succeed(oneSidedLongSeries() as Candle[]);
+      },
+      fetchOrderBook: () => Effect.fail({ reason: "n" } as never),
+      fetchSymbols: () => Effect.fail({ reason: "n" } as never),
+      fetchDemoSymbols: () => Effect.fail({ reason: "n" } as never),
+      fetch24hrVolumes: () => Effect.succeed({}),
+      fetchFundingRates: () => Effect.succeed([]),
+    };
+    const pool =
+      "ladder-wl:ladder:bybit-futures:15m:1000:bybit-futures:TEST:15m";
+    const opts: LadderPaperTradingOptions = {
+      ...baseOptions({ rungs: 1, initialCapital: 500 }),
+      dailyLossPool: pool,
+      combinedDailyBaselineProvider: () =>
+        Effect.succeed({ capital: money(combined) }),
+    };
+    const result = await Effect.runPromise(
+      runLadderPaperTradingIteration(opts).pipe(
+        Effect.provideService(PaperTradingRepository, repo),
+        Effect.provideService(MarketDataGateway, gateway),
+      ),
+    );
+    expect(result.action).toBe("closed");
+    const pending = await Effect.runPromise(
+      repo.listPendingBreakerNotifications(),
+    );
+    expect(pending).toHaveLength(1);
+    expect(pending[0]?.startOfDayCapital.toString()).toBe("800");
+    expect(
+      (
+        await Effect.runPromise(
+          repo.getAnchoredStartOfDayCapital?.(new Date(0), pool),
+        )
+      )?.toString(),
+    ).toBe("800");
     db.close();
   });
 
@@ -1944,6 +2095,67 @@ describe("ladder config-mismatch force-reseed", () => {
       repo.listPendingBreakerNotifications(),
     );
     expect(pending[0]?.startOfDayCapital.toString()).toBe("1000");
+    db.close();
+  });
+
+  // Review 6310696230: the force-reseed booking path must forward the
+  // DATED baseline map (not just the scalar) — scalar 1000 with a
+  // verified dated 800 for the force-close day anchors at 800.
+  it("anchors a force-reseed close with the dated baseline over the scalar", async () => {
+    const db = new Database(":memory:");
+    const repo = new PaperTradingRepositorySQLite(db);
+    await Effect.runPromise(repo.ensureTables());
+    const staleOpts = baseOptions({ gridMaxGrids: 2 });
+    const staleState: LadderPaperState = {
+      ...freshLadderState(staleOpts),
+      longRungs: [
+        {
+          rungIndex: 1,
+          side: "long",
+          level: 99,
+          step: 1,
+          filled: true,
+          entryPrice: 99,
+          entryBar: 1,
+          entryTimestamp: 1000 * 60 * 15,
+        },
+      ],
+      longBase: 100,
+      capital: money(99),
+      peakCapital: money(100),
+    };
+    await Effect.runPromise(repo.saveLadderState(staleState));
+    const opts: LadderPaperTradingOptions = {
+      ...baseOptions(),
+      gridMaxGrids: 3,
+      configMismatchAction: "force-reseed",
+      combinedDailyBaselineCapital: "1000",
+      combinedDailyBaselineByDate: new Map([["1970-01-01", money("800")]]),
+    };
+    const gateway = {
+      fetchTick: () => Effect.fail({ reason: "not used" } as never),
+      fetchOHLCV: () =>
+        Effect.succeed([
+          candle(100, 100, 100, 100, 0),
+          candle(100, 99, 97, 97, 1),
+        ] as Candle[]),
+      fetchOrderBook: () => Effect.fail({ reason: "not used" } as never),
+      fetchSymbols: () => Effect.fail({ reason: "not used" } as never),
+      fetchDemoSymbols: () => Effect.fail({ reason: "not used" } as never),
+      fetch24hrVolumes: () => Effect.succeed({}),
+      fetchFundingRates: () => Effect.succeed([]),
+    };
+    const result = await Effect.runPromise(
+      runLadderPaperTradingIteration(opts).pipe(
+        Effect.provideService(PaperTradingRepository, repo),
+        Effect.provideService(MarketDataGateway, gateway),
+      ),
+    );
+    expect(result.action).toBe("closed");
+    const pending = await Effect.runPromise(
+      repo.listPendingBreakerNotifications(),
+    );
+    expect(pending[0]?.startOfDayCapital.toString()).toBe("800");
     db.close();
   });
 

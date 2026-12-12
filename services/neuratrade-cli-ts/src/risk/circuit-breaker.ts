@@ -68,6 +68,10 @@ export interface CircuitBreakerResetOptions {
   readonly authorized?: boolean;
   /** Free-form operator/process identity recorded in the audit row. */
   readonly by?: string;
+  /** Scoped pool to reset (review 6310696230): "grid" / "ladder-wl:<id>"
+   *  clear that pool's latch; omitted = the legacy unscoped '' bucket
+   *  every pre-pool caller used. */
+  readonly pool?: string;
 }
 
 export const CircuitBreaker =
@@ -140,36 +144,44 @@ interface DailyBreakerRow {
   reason: string;
 }
 
-class CircuitBreakerSQLite implements CircuitBreakerService {
-  constructor(
-    private readonly db: Database,
-    private readonly maxDailyLossPct: number,
-  ) {
-    this.db.exec(ensureTableSQL);
-    // Additive migration: exact Decimal accumulation column on older files.
-    // Reads prefer it (COALESCE fallback to the REAL mirror for legacy rows).
+/** Idempotent breaker-schema migration, safe to run from every
+ *  connection (exported for the two-connection race regression test). */
+export function migrateCircuitBreakerSchema(db: Database): void {
+  db.exec(ensureTableSQL);
+  db.exec("PRAGMA busy_timeout = 5000;");
+  // Schema inspection + migration run UNDER one BEGIN IMMEDIATE write
+  // lock (review 6310696230): a decision inspected before the lock can
+  // go stale while a second connection migrates and opens a scoped
+  // breaker — the stale swap then copied every row into '' and masked
+  // the scoped row. Re-reading the schema inside the lock makes the
+  // second connection observe the pool column and skip the swap.
+  try {
+    db.exec("BEGIN IMMEDIATE");
     const breakerCols = new Set(
       (
-        this.db
-          .query("PRAGMA table_info(risk_circuit_breaker)")
-          .all() as Array<{
+        db.query("PRAGMA table_info(risk_circuit_breaker)").all() as Array<{
           name: string;
         }>
       ).map((c) => c.name),
     );
+    // Additive migration: exact Decimal accumulation column on older
+    // files. Reads prefer it (COALESCE fallback to the REAL mirror).
     if (!breakerCols.has("daily_pnl_decimal")) {
-      this.db.exec(
+      db.exec(
         "ALTER TABLE risk_circuit_breaker ADD COLUMN daily_pnl_decimal TEXT",
       );
     }
     // Additive pool migration (review 6310298142 #7): older files keyed
     // the latch by date alone. SQLite cannot alter a PK in place, so
-    // swap to PK(date, pool) atomically, carrying legacy rows under the
-    // unscoped '' pool (the bucket every pre-pool caller read).
+    // swap to PK(date, pool) atomically. Legacy rows ride under BOTH
+    // the unscoped '' pool (its pre-pool readers: paper/futures/flow)
+    // and "grid" (review 6310696230): pre-scoping every engine —
+    // grid-engine included — read and tripped the one shared latch,
+    // so a halt latched before the upgrade must keep blocking grid
+    // entries that day; the copy happens once here, in the existing
+    // swap, with no ongoing '' fallback read afterwards.
     if (!breakerCols.has("pool")) {
-      try {
-        this.db.exec(`
-          BEGIN IMMEDIATE;
+      db.exec(`
           CREATE TABLE risk_circuit_breaker_new (
             date TEXT NOT NULL,
             pool TEXT NOT NULL DEFAULT '',
@@ -184,33 +196,45 @@ class CircuitBreakerSQLite implements CircuitBreakerService {
             (date, pool, daily_pnl, daily_pnl_decimal, open, reason, updated_at)
           SELECT date, '', daily_pnl, daily_pnl_decimal, open, reason, updated_at
           FROM risk_circuit_breaker;
+          INSERT OR IGNORE INTO risk_circuit_breaker_new
+            (date, pool, daily_pnl, daily_pnl_decimal, open, reason, updated_at)
+          SELECT date, 'grid', daily_pnl, daily_pnl_decimal, open, reason, updated_at
+          FROM risk_circuit_breaker;
           DROP TABLE risk_circuit_breaker;
           ALTER TABLE risk_circuit_breaker_new RENAME TO risk_circuit_breaker;
-          COMMIT;
         `);
-      } catch (err) {
-        try {
-          this.db.exec("ROLLBACK");
-        } catch {
-          // No transaction was active; surface the original failure.
-        }
-        throw err;
-      }
     }
-    this.db.exec(ensureResetTableSQL);
+    db.exec(ensureResetTableSQL);
     const resetCols = new Set(
       (
-        this.db
+        db
           .query("PRAGMA table_info(risk_circuit_breaker_resets)")
           .all() as Array<{ name: string }>
       ).map((c) => c.name),
     );
     if (!resetCols.has("pool")) {
-      this.db.exec(
+      db.exec(
         "ALTER TABLE risk_circuit_breaker_resets ADD COLUMN pool TEXT NOT NULL DEFAULT ''",
       );
     }
-    this.db.exec(ensureAppliedTableSQL);
+    db.exec(ensureAppliedTableSQL);
+    db.exec("COMMIT");
+  } catch (err) {
+    try {
+      db.exec("ROLLBACK");
+    } catch {
+      // No transaction was active; surface the original failure.
+    }
+    throw err;
+  }
+}
+
+class CircuitBreakerSQLite implements CircuitBreakerService {
+  constructor(
+    private readonly db: Database,
+    private readonly maxDailyLossPct: number,
+  ) {
+    migrateCircuitBreakerSchema(this.db);
     // Anchor today's row so a missing row is genuine unknown state (see the
     // fail-closed contract above), not an ambiguity about the day boundary.
     this.db.query(ensureTodayRowSQL).run(todayKey());
@@ -464,13 +488,20 @@ class CircuitBreakerSQLite implements CircuitBreakerService {
   ): Effect.Effect<void, CircuitBreakerError, never> {
     return Effect.try({
       try: () => {
-        const existing = this.readRow();
+        const pool = options?.pool ?? "";
+        const existing = this.readRow(pool);
         if (existing === null) {
-          // Today's row is anchored at construction; a missing row here is
-          // unknown state, not a fresh day.
-          throw new Error(
-            "today's circuit-breaker row is missing; refusing to reset unknown state",
-          );
+          if (this.rowVanished(pool)) {
+            // Today's row was observed in this process and has vanished:
+            // unknown state, not a fresh day.
+            throw new Error(
+              "today's circuit-breaker row is missing; refusing to reset unknown state",
+            );
+          }
+          // A scoped pool with no row today has nothing accumulated and
+          // no latch to clear (the '' row is seeded at construction, so
+          // the legacy path above still refuses unknown state).
+          return;
         }
         if (existing.open && options?.authorized !== true) {
           throw new Error(
@@ -485,11 +516,12 @@ class CircuitBreakerSQLite implements CircuitBreakerService {
         this.db
           .query(
             `INSERT INTO risk_circuit_breaker_resets
-               (date, daily_pnl, was_open, reason, cleared_at, cleared_by)
-             VALUES (?, ?, ?, ?, datetime('now'), ?)`,
+               (date, pool, daily_pnl, was_open, reason, cleared_at, cleared_by)
+             VALUES (?, ?, ?, ?, ?, datetime('now'), ?)`,
           )
           .run(
             todayKey(),
+            pool,
             existing.dailyPnl,
             existing.open ? 1 : 0,
             existing.reason,
@@ -501,10 +533,10 @@ class CircuitBreakerSQLite implements CircuitBreakerService {
           .query(
             `UPDATE risk_circuit_breaker
              SET open = 0, reason = '', updated_at = datetime('now')
-             WHERE date = ? AND pool = ''`,
+             WHERE date = ? AND pool = ?`,
           )
-          .run(todayKey());
-        this.observedRowKeys.add(`${todayKey()}|`);
+          .run(todayKey(), pool);
+        this.observedRowKeys.add(`${todayKey()}|${pool}`);
         // Audit trail: a reset re-enables trading, so it must be visible in
         // logs even though the breaker itself has no logger dependency.
         console.warn(

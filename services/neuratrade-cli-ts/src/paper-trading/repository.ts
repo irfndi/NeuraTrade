@@ -564,6 +564,16 @@ export interface PaperTradingRepositoryService {
     pool?: string,
   ) => Effect.Effect<Decimal, PaperTradingRepositoryError, never>;
 
+  /** The STORED day anchor for a pool, or null when no close has anchored
+   *  the day yet (review 6310696230): unlike getStartOfDayCapital this
+   *  never substitutes a caller fallback, so the ladder guard can tell a
+   *  verified stored anchor from an unverified baseline. Optional for
+   *  legacy fakes; production implements it. */
+  readonly getAnchoredStartOfDayCapital?: (
+    date: Date,
+    pool?: string,
+  ) => Effect.Effect<Decimal | null, PaperTradingRepositoryError, never>;
+
   /**
    * Record a flow-trade exit and persist the FLAT flow state (with
    * `capitalAfter`) in ONE transaction. Required, not optional: the close
@@ -1132,8 +1142,6 @@ CREATE TABLE IF NOT EXISTS ladder_paper_trades (
 
 CREATE INDEX IF NOT EXISTS idx_ladder_paper_trades_symbol
   ON ladder_paper_trades(exchange, symbol, timeframe);
-CREATE INDEX IF NOT EXISTS idx_ladder_paper_trades_booking_pool
-  ON ladder_paper_trades(booking_pool, closed_at DESC);
 CREATE INDEX IF NOT EXISTS idx_ladder_paper_trades_closed_at
   ON ladder_paper_trades(closed_at DESC);
 
@@ -1505,6 +1513,14 @@ export class PaperTradingRepositorySQLite implements PaperTradingRepositoryServi
           const [table, column, type] = tableColumn.split(" ");
           addColumn(`ALTER TABLE ${table} ADD COLUMN ${column} ${type}`);
         }
+        // Review 6310696230 (critical): the booking_pool index is created
+        // only AFTER the column migration above — on an existing database
+        // the CREATE TABLE IF NOT EXISTS left the table without the
+        // column, so indexing it in the schema script failed startup
+        // forever ("no such column: booking_pool").
+        this.db.exec(
+          "CREATE INDEX IF NOT EXISTS idx_ladder_paper_trades_booking_pool ON ladder_paper_trades(booking_pool, closed_at DESC)",
+        );
 
         this.migrateStartOfDayCapitalTable();
 
@@ -2381,6 +2397,21 @@ export class PaperTradingRepositorySQLite implements PaperTradingRepositoryServi
     });
   }
 
+  getAnchoredStartOfDayCapital(
+    date: Date,
+    pool: string = "paper",
+  ): Effect.Effect<Decimal | null, PaperTradingRepositoryError, never> {
+    return Effect.try({
+      try: () =>
+        this.startOfDayCapitalValue(date.toISOString().slice(0, 10), pool),
+      catch: (err) =>
+        new PaperTradingRepositoryError(
+          `Failed to load anchored start-of-day capital: ${err instanceof Error ? err.message : String(err)}`,
+          err,
+        ),
+    });
+  }
+
   getGridState(
     exchange: string,
     symbol: string,
@@ -2969,10 +3000,18 @@ export class PaperTradingRepositorySQLite implements PaperTradingRepositoryServi
   }
 
   /**
-   * Resolve one day group's anchor value (review 6310298142 #6): an
-   * explicit per-date opening balance wins; later days in a batch
-   * derive their opening from the previous day's anchor plus the pool
-   * PnL booked since; the scalar baseline applies to the first day.
+   * Resolve one day group's anchor value (review 6310298142 #6, corrected
+   * by review 6310696230): a LATER day in a batch derives its opening
+   * from the previous day's anchor plus the pool PnL booked since —
+   * a dated override for that day must NOT win, because the caller's
+   * snapshot predates the batch (it cannot include the earlier-day
+   * closes booked moments ago in this same transaction). The dated /
+   * scalar overrides apply to the FIRST day only. Returns undefined
+   * when a watchlist pool has neither a verified opening balance nor a
+   * stored anchor: the close still books, but its breaker calculation
+   * defers (no anchor row, no notification) instead of anchoring the
+   * whole watchlist at one partition's capitalBefore. Single-partition
+   * pools keep the partition fallback (the partition IS the account).
    */
   private resolveLadderDayAnchorValue(
     group: {
@@ -2984,15 +3023,22 @@ export class PaperTradingRepositorySQLite implements PaperTradingRepositoryServi
     baselineCapital: Decimal | undefined,
     baselineByDate: ReadonlyMap<string, Decimal> | undefined,
     pool: string,
-  ): Decimal {
-    const byDate = baselineByDate?.get(group.dateKey);
-    if (byDate !== undefined) return byDate;
+  ): Decimal | undefined {
     if (prevAnchor !== undefined && prevDateKey !== undefined) {
       return prevAnchor.plus(
         this.ladderPoolPnlBetween(pool, prevDateKey, group.dateKey),
       );
     }
-    return baselineCapital ?? group.firstCapitalBefore;
+    const byDate = baselineByDate?.get(group.dateKey);
+    if (byDate !== undefined) return byDate;
+    if (baselineCapital !== undefined) return baselineCapital;
+    if (
+      pool.startsWith("ladder-wl:") &&
+      this.startOfDayCapitalValue(group.dateKey, pool) === null
+    ) {
+      return undefined;
+    }
+    return group.firstCapitalBefore;
   }
 
   /** Anchor EVERY UTC day in a ladder batch from its first close. */
@@ -3134,12 +3180,13 @@ export class PaperTradingRepositorySQLite implements PaperTradingRepositoryServi
               // the breaker notification baseline are scoped to THIS
               // watchlist's pool, never the shared "ladder" pool.
               //
-              // Per-day opening balance (review 6310298142 #6): an
-              // explicit per-date value wins; a scalar baseline applies
-              // to the first (earliest) day only; later days derive
+              // Per-day opening balance (review 6310298142 #6, corrected
+              // by 6310696230): dated/scalar overrides apply to the
+              // first (earliest) day only — a caller snapshot labeled
+              // with a later day's date predates this batch and cannot
+              // include its earlier-day closes. Later days derive
               // their opening from the previous day's anchor plus the
-              // pool PnL booked since — never the same scalar for every
-              // day of a midnight-spanning catch-up.
+              // pool PnL booked since.
               const anchorValue = this.resolveLadderDayAnchorValue(
                 group,
                 prevAnchor,
@@ -3148,6 +3195,17 @@ export class PaperTradingRepositorySQLite implements PaperTradingRepositoryServi
                 baselineByDate,
                 pool,
               );
+              if (anchorValue === undefined) {
+                // Watchlist close with no verified combined opening and
+                // no stored anchor (review 6310696230): the trade rows
+                // and state above stay booked, but no anchor is written
+                // and no breaker notification is queued — its loss
+                // percent is deferred until the opening balance is
+                // verified, instead of latching against one partition.
+                prevAnchor = undefined;
+                prevDateKey = group.dateKey;
+                continue;
+              }
               this.ensureStartOfDayCapital(group.dateKey, anchorValue, pool);
               const baseline =
                 this.startOfDayCapitalValue(group.dateKey, pool) ?? anchorValue;

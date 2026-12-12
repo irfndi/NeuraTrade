@@ -2,7 +2,9 @@ import { describe, expect, it } from "bun:test";
 import { money } from "../utils/money.js";
 import {
   allocateLadderPortfolioCapital,
+  clearLadderBookedCapital,
   ladderCombinedOpeningCash,
+  markLadderBookedCapitalUnavailable,
   missingLadderBookedMembers,
   planLadderPortfolioRebalance,
   refreshLadderBookedCapital,
@@ -223,6 +225,23 @@ describe("ladder shared portfolio", () => {
     ).toBe(true);
     expect(booked.get("A")?.toString()).toBe("300");
     expect(unavailable.has("A")).toBe(false);
+  });
+
+  // Review 6310696230: a FAILED post-recovery reload keeps the last
+  // value for diagnostics but marks it unavailable for accounting; a
+  // SUCCESSFUL no-state reload clears the entry (allocation fallback).
+  it("marks failed reloads unavailable and clears verified no-state members", () => {
+    const booked = new Map<string, ReturnType<typeof money>>([
+      ["A", money("500")],
+      ["B", money("500")],
+    ]);
+    const unavailable = new Set<string>();
+    markLadderBookedCapitalUnavailable(unavailable, "A");
+    expect(booked.get("A")?.toString()).toBe("500");
+    expect(unavailable.has("A")).toBe(true);
+    clearLadderBookedCapital(booked, unavailable, "B");
+    expect(booked.has("B")).toBe(false);
+    expect(unavailable.has("B")).toBe(false);
   });
 
   it("rebalance respects explicit weights", () => {

@@ -159,6 +159,33 @@ export function refreshLadderBookedCapital(
 }
 
 /**
+ * A FAILED booked-balance reload (review 6310696230): keep the last value
+ * for diagnostics but mark it unavailable for accounting, so the combined
+ * baseline fails closed instead of silently reusing the stale balance.
+ */
+export function markLadderBookedCapitalUnavailable(
+  unavailableKeys: Set<string>,
+  key: string,
+): void {
+  unavailableKeys.add(key);
+}
+
+/**
+ * A SUCCESSFUL reload that found no persisted state (review 6310696230):
+ * the member genuinely has no booked balance, so drop the cached entry
+ * entirely — the combined baseline then uses the allocation fallback,
+ * which is correct for a never-booked member (unlike a failed read).
+ */
+export function clearLadderBookedCapital(
+  bookedCapital: Map<string, Decimal>,
+  unavailableKeys: Set<string>,
+  key: string,
+): void {
+  bookedCapital.delete(key);
+  unavailableKeys.delete(key);
+}
+
+/**
  * Combined watchlist opening cash (review 6309770193 #8/B): the sum of
  * each partition's last BOOKED capital (seeded from persisted member
  * state at startup, updated only on booked results), falling back to
