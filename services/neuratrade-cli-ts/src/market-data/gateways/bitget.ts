@@ -11,6 +11,13 @@ import {
   toBitgetFuturesSymbol,
   type BitgetProductType,
 } from "../../services/bitget-client.js";
+import {
+  contentLengthOf,
+  readJsonBody,
+  recordByteFetchError,
+  recordByteResponse,
+  requestByteLength,
+} from "../byte-ledger.js";
 
 const BASE_URL = "https://api.bitget.com";
 const DEFAULT_TIMEOUT_MS = 30_000;
@@ -57,22 +64,34 @@ function getJSON<T>(
   return Effect.gen(function* () {
     const controller = new AbortController();
     const timer = setTimeout(() => controller.abort(), timeoutMs);
+    const url = `${BASE_URL}${path}`;
+    const headers = { Accept: "application/json", ...extraHeaders };
+    const requestBytes = requestByteLength(url, headers);
 
     const response = yield* Effect.tryPromise({
       try: () =>
-        fetch(`${BASE_URL}${path}`, {
+        fetch(url, {
           method: "GET",
           signal: controller.signal,
-          headers: { Accept: "application/json", ...extraHeaders },
+          headers,
         }),
-      catch: (err) =>
-        new MarketDataError(
+      catch: (err) => {
+        recordByteFetchError({ surface: "bitget", url, requestBytes });
+        return new MarketDataError(
           `Bitget network error for ${path}: ${err instanceof Error ? err.message : String(err)}`,
           err,
-        ),
+        );
+      },
     }).pipe(Effect.ensuring(Effect.sync(() => clearTimeout(timer))));
 
     if (!response.ok) {
+      recordByteResponse({
+        surface: "bitget",
+        url,
+        requestBytes,
+        response,
+        responseBytes: contentLengthOf(response) ?? 0,
+      });
       return yield* Effect.fail(
         new MarketDataError(
           `Bitget HTTP ${response.status} for ${path}`,
@@ -83,7 +102,16 @@ function getJSON<T>(
     }
 
     const envelope = yield* Effect.tryPromise({
-      try: () => response.json() as Promise<BitgetEnvelope<T>>,
+      try: () =>
+        readJsonBody<BitgetEnvelope<T>>(response, (responseBytes) =>
+          recordByteResponse({
+            surface: "bitget",
+            url,
+            requestBytes,
+            response,
+            responseBytes,
+          }),
+        ),
       catch: (err) =>
         new MarketDataError(
           `Bitget JSON parse error for ${path}: ${err instanceof Error ? err.message : String(err)}`,

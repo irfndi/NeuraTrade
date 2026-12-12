@@ -5,6 +5,13 @@ import {
   validateCandlePrices,
   validateDepthLevels,
 } from "../gateway.js";
+import {
+  contentLengthOf,
+  readJsonBody,
+  recordByteFetchError,
+  recordByteResponse,
+  requestByteLength,
+} from "../byte-ledger.js";
 
 const BASE_URL = "https://api.binance.com";
 const FUTURES_BASE_URL = "https://fapi.binance.com";
@@ -52,22 +59,34 @@ function getJSON<T>(
   return Effect.gen(function* () {
     const controller = new AbortController();
     const timer = setTimeout(() => controller.abort(), timeoutMs);
+    const url = `${baseUrl}${path}`;
+    const headers = { Accept: "application/json" };
+    const requestBytes = requestByteLength(url, headers);
 
     const response = yield* Effect.tryPromise({
       try: () =>
-        fetch(`${baseUrl}${path}`, {
+        fetch(url, {
           method: "GET",
           signal: controller.signal,
-          headers: { Accept: "application/json" },
+          headers,
         }),
-      catch: (err) =>
-        new MarketDataError(
+      catch: (err) => {
+        recordByteFetchError({ surface: "binance", url, requestBytes });
+        return new MarketDataError(
           `Binance network error for ${path}: ${err instanceof Error ? err.message : String(err)}`,
           err,
-        ),
+        );
+      },
     }).pipe(Effect.ensuring(Effect.sync(() => clearTimeout(timer))));
 
     if (!response.ok) {
+      recordByteResponse({
+        surface: "binance",
+        url,
+        requestBytes,
+        response,
+        responseBytes: contentLengthOf(response) ?? 0,
+      });
       return yield* Effect.fail(
         new MarketDataError(
           `Binance HTTP ${response.status} for ${path}`,
@@ -78,7 +97,16 @@ function getJSON<T>(
     }
 
     return yield* Effect.tryPromise({
-      try: () => response.json() as Promise<T>,
+      try: () =>
+        readJsonBody<T>(response, (responseBytes) =>
+          recordByteResponse({
+            surface: "binance",
+            url,
+            requestBytes,
+            response,
+            responseBytes,
+          }),
+        ),
       catch: (err) =>
         new MarketDataError(
           `Binance JSON parse error for ${path}: ${err instanceof Error ? err.message : String(err)}`,

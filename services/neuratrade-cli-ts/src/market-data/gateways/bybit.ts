@@ -5,6 +5,13 @@ import {
   validateCandlePrices,
   validateDepthLevels,
 } from "../gateway.js";
+import {
+  contentLengthOf,
+  readJsonBody,
+  recordByteFetchError,
+  recordByteResponse,
+  requestByteLength,
+} from "../byte-ledger.js";
 
 export const BYBIT_TESTNET_BASE_URL = "https://api-testnet.bybit.com";
 export const BYBIT_MAINNET_BASE_URL = "https://api.bybit.com";
@@ -86,22 +93,34 @@ function getJSON<T>(
   return Effect.gen(function* () {
     const controller = new AbortController();
     const timer = setTimeout(() => controller.abort(), timeoutMs);
+    const url = `${baseUrl}${path}`;
+    const headers = { Accept: "application/json", ...extraHeaders };
+    const requestBytes = requestByteLength(url, headers);
 
     const response = yield* Effect.tryPromise({
       try: () =>
-        fetch(`${baseUrl}${path}`, {
+        fetch(url, {
           method: "GET",
           signal: controller.signal,
-          headers: { Accept: "application/json", ...extraHeaders },
+          headers,
         }),
-      catch: (err) =>
-        new MarketDataError(
+      catch: (err) => {
+        recordByteFetchError({ surface: "bybit", url, requestBytes });
+        return new MarketDataError(
           `Bybit network error for ${path}: ${err instanceof Error ? err.message : String(err)}`,
           err,
-        ),
+        );
+      },
     }).pipe(Effect.ensuring(Effect.sync(() => clearTimeout(timer))));
 
     if (!response.ok) {
+      recordByteResponse({
+        surface: "bybit",
+        url,
+        requestBytes,
+        response,
+        responseBytes: contentLengthOf(response) ?? 0,
+      });
       return yield* Effect.fail(
         new MarketDataError(
           `Bybit HTTP ${response.status} for ${path}`,
@@ -112,7 +131,16 @@ function getJSON<T>(
     }
 
     const envelope = yield* Effect.tryPromise({
-      try: () => response.json() as Promise<BybitEnvelope<T>>,
+      try: () =>
+        readJsonBody<BybitEnvelope<T>>(response, (responseBytes) =>
+          recordByteResponse({
+            surface: "bybit",
+            url,
+            requestBytes,
+            response,
+            responseBytes,
+          }),
+        ),
       catch: (err) =>
         new MarketDataError(
           `Bybit JSON parse error for ${path}: ${err instanceof Error ? err.message : String(err)}`,
