@@ -358,12 +358,16 @@ export interface LadderPaperState {
   readonly stateGeneration?: number;
   /** ISO timestamp when the current generation was seeded. */
   readonly generationStartedAt?: string;
-  /** Exit-only restriction for a recovered candle (review 6312368739
-   *  #7): epoch-ms of the candle partially consumed by a confirmed-close
-   *  replay whose cursor stayed pre-candle. Persisted with the replayed
-   *  state so the restriction survives failures between replay and the
-   *  candle's commit; cleared when that candle commits. */
-  readonly exitOnlyUntil?: number;
+  /** Exit-only restrictions for recovered candles (reviews 6312368739
+   *  #7, 6312860851 #6): epoch-ms timestamps of EVERY candle partially
+   *  consumed by a confirmed-close replay whose cursor stayed
+   *  pre-candle. A catch-up iteration can confirm closes on several
+   *  candles before stopping, so a single last-write-wins marker would
+   *  lose all but the last restriction. Persisted with the replayed
+   *  state so the restrictions survive failures between replay and each
+   *  candle's commit; each timestamp is removed only when a commit
+   *  actually processes that candle. */
+  readonly exitOnlyCandles?: readonly number[];
 }
 
 /**

@@ -1418,6 +1418,72 @@ describe("PaperTradingRepositorySQLite", () => {
     db.close();
   });
 
+  // Review 6312860851 #12: the Flow pool key must round-trip components
+  // containing the separator — exchange `bybit:futures` + symbol
+  // `BTC/USDT:USDT`. The raw join decoded as exchange `bybit` / symbol
+  // `futures:BTC/USDT:USDT`, so the account's own loss and (via the
+  // exact-key anchor) its opening read as a DIFFERENT account.
+  it("round-trips flow pool keys with separators in exchange and symbol", async () => {
+    const db = new Database(":memory:");
+    const repository = new PaperTradingRepositorySQLite(db);
+    await Effect.runPromise(repository.ensureTables());
+    const closedAt = new Date("2026-08-03T01:00:00.000Z");
+    const exchange = "bybit:futures";
+    const symbol = "BTC/USDT:USDT";
+    await Effect.runPromise(
+      repository.recordFlowClose(
+        {
+          id: "flow-separator-1",
+          exchange,
+          symbol,
+          timeframe: "5m",
+          side: "LONG",
+          entryPrice: 60_000,
+          exitPrice: 59_400,
+          qty: 0.01,
+          capitalBefore: 1000,
+          capitalAfter: 980,
+          pnl: -20,
+          pnlDecimal: "-20",
+          pnlPct: -2,
+          pnlPctDecimal: "-2",
+          capitalBeforeDecimal: "1000",
+          capitalAfterDecimal: "980",
+          exitReason: "stop",
+          openedAt: new Date(closedAt.getTime() - 600_000),
+          closedAt,
+        },
+        exchange,
+        symbol,
+      ),
+    );
+    const pool = flowPoolKey(exchange, symbol);
+    expect(
+      (
+        await Effect.runPromise(repository.getTodayRealizedPnl(closedAt, pool))
+      ).toString(),
+    ).toBe("-20");
+    expect(
+      (
+        await Effect.runPromise(
+          repository.getStartOfDayCapital(closedAt, money("100"), pool),
+        )
+      ).toString(),
+    ).toBe("1000");
+    // The mis-decoded account must see none of it.
+    expect(
+      (
+        await Effect.runPromise(
+          repository.getTodayRealizedPnl(
+            closedAt,
+            flowPoolKey("bybit", "futures:BTC/USDT:USDT"),
+          ),
+        )
+      ).toString(),
+    ).toBe("0");
+    db.close();
+  });
+
   // Exact flow capital reload: the Decimal string survives even when the
   // REAL mirror rounds (1099.999999996 stored, 1100 displayed).
   it("reloads flow capitalDecimal exactly", async () => {
@@ -4619,6 +4685,100 @@ describe("PaperTradingRepositorySQLite", () => {
         )
       )?.toString(),
     ).toBe("1000");
+    db.close();
+  });
+
+  // Review 6312860851 #7: a deferred day whose member RESEEDED between
+  // booking the deferred loss and anchor resolution must not combine
+  // post-reseed cash (500 fresh) with the pre-reseed generation's -12
+  // ledger PnL — that reconstructed the opening at 1012 instead of the
+  // correct post-reseed 1000. Generation-aware derivation excludes the
+  // superseded generation's PnL from the snapshot.
+  it("does not reconstruct a deferred anchor from reseeded cash plus pre-reseed PnL", async () => {
+    const db = new Database(":memory:");
+    const repository = new PaperTradingRepositorySQLite(db);
+    await Effect.runPromise(repository.ensureTables());
+    const pool =
+      "ladder-wl:ladder:bybit-futures:15m:1000:bybit-futures:BTC/USDT:USDT:15m,bybit-futures:ETH/USDT:USDT:15m";
+    const closedAt = new Date("2026-08-21T00:15:00.000Z");
+    const optsFor = (symbol: string) => ({
+      exchange: "bybit-futures",
+      symbol,
+      timeframe: "15m",
+      rungs: 2,
+      gridStepPct: 1,
+      gridMaxGrids: 5,
+      gridPauseAfterLossBars: 0,
+      feePct: 0.05,
+      slippageBps: 0,
+      initialCapital: 500,
+      trendFilterPeriod: 0,
+      leverage: 1,
+    });
+    const state = {
+      ...freshLadderState(optsFor("BTC/USDT:USDT")),
+      capital: money("488"),
+      lastTimestamp: closedAt,
+      updatedAt: closedAt,
+    };
+    const trade: LadderPaperTrade = {
+      id: "drain-reseed-loss",
+      exchange: "bybit-futures",
+      symbol: "BTC/USDT:USDT",
+      timeframe: "15m",
+      side: "long",
+      rungIndex: 1,
+      entryPrice: money("100"),
+      exitPrice: money("95"),
+      capitalBefore: money("500"),
+      capitalAfter: money("488"),
+      pnl: money("-12"),
+      pnlPct: money("-2.4"),
+      exitReason: "stop",
+      openedAt: new Date("2026-08-21T00:00:00.000Z"),
+      closedAt,
+    };
+    await Effect.runPromise(
+      repository.recordLadderClose(
+        state,
+        [trade],
+        money("-12"),
+        "ladder:drain-reseed-loss",
+        undefined,
+        undefined,
+        pool,
+      ),
+    );
+    // Deferred (ETH unsettled). BTC then goes flat and RESEEDS to fresh
+    // 500 under generation 1 — exactly what loadLadderState writes on a
+    // flat config mismatch.
+    const reseededAt = new Date("2026-08-21T01:00:00.000Z");
+    await Effect.runPromise(
+      repository.saveLadderState({
+        ...freshLadderState(optsFor("BTC/USDT:USDT")),
+        capital: money("500"),
+        peakCapital: money("500"),
+        stateGeneration: 1,
+        generationStartedAt: reseededAt.toISOString(),
+        lastTimestamp: closedAt,
+        updatedAt: reseededAt,
+      }),
+    );
+    // ETH settles the day; the drain alone must now finalize at the
+    // post-reseed opening 1000 (500 fresh + 500), NOT 1012.
+    await Effect.runPromise(
+      repository.saveLadderState({
+        ...freshLadderState(optsFor("ETH/USDT:USDT")),
+        lastTimestamp: closedAt,
+        updatedAt: closedAt,
+      }),
+    );
+    const resolved = await Effect.runPromise(
+      repository.resolveDeferredBreakerNotifications(pool),
+    );
+    expect(resolved.map((n) => n.id)).toEqual(["ladder:drain-reseed-loss"]);
+    expect(resolved[0]?.startOfDayCapital.toString()).toBe("1000");
+    expect(resolved[0]?.anchorPending).toBe(false);
     db.close();
   });
 

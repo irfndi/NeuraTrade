@@ -85,6 +85,7 @@ CREATE TABLE IF NOT EXISTS risk_circuit_breaker (
   daily_pnl_decimal TEXT,
   daily_pnl_money_decimal TEXT,
   daily_baseline_decimal TEXT,
+  daily_pnl_mixed_baseline INTEGER NOT NULL DEFAULT 0,
   open BOOLEAN NOT NULL DEFAULT 0,
   reason TEXT NOT NULL DEFAULT '',
   updated_at DATETIME NOT NULL,
@@ -200,6 +201,18 @@ export function migrateCircuitBreakerSchema(db: Database): void {
         "ALTER TABLE risk_circuit_breaker ADD COLUMN daily_baseline_decimal TEXT",
       );
     }
+    // Mixed-baseline mode marker (review 6312860851 #8): once a pool/day
+    // has seen two different baselines, its row stays in percentage mode
+    // for the rest of the day. Without a durable marker the cleared
+    // money/baseline pair is indistinguishable from a legacy percentage
+    // row, and the legacy reconversion rebuilds money from the rounded
+    // stored percentage (-2% reconstructed as -5.999...9x against a 300
+    // baseline never trips).
+    if (!breakerCols.has("daily_pnl_mixed_baseline")) {
+      db.exec(
+        "ALTER TABLE risk_circuit_breaker ADD COLUMN daily_pnl_mixed_baseline INTEGER NOT NULL DEFAULT 0",
+      );
+    }
     // Additive pool migration (review 6310298142 #7): older files keyed
     // the latch by date alone. SQLite cannot alter a PK in place, so
     // swap to PK(date, pool) atomically. Legacy rows ride under BOTH
@@ -227,18 +240,19 @@ export function migrateCircuitBreakerSchema(db: Database): void {
             daily_pnl_decimal TEXT,
             daily_pnl_money_decimal TEXT,
             daily_baseline_decimal TEXT,
+            daily_pnl_mixed_baseline INTEGER NOT NULL DEFAULT 0,
             open BOOLEAN NOT NULL DEFAULT 0,
             reason TEXT NOT NULL DEFAULT '',
             updated_at DATETIME NOT NULL,
             PRIMARY KEY (date, pool)
           );
           INSERT OR IGNORE INTO risk_circuit_breaker_new
-            (date, pool, daily_pnl, daily_pnl_decimal, daily_pnl_money_decimal, daily_baseline_decimal, open, reason, updated_at)
-          SELECT date, '', daily_pnl, daily_pnl_decimal, daily_pnl_money_decimal, daily_baseline_decimal, open, reason, updated_at
+            (date, pool, daily_pnl, daily_pnl_decimal, daily_pnl_money_decimal, daily_baseline_decimal, daily_pnl_mixed_baseline, open, reason, updated_at)
+          SELECT date, '', daily_pnl, daily_pnl_decimal, daily_pnl_money_decimal, daily_baseline_decimal, daily_pnl_mixed_baseline, open, reason, updated_at
           FROM risk_circuit_breaker;
           INSERT OR IGNORE INTO risk_circuit_breaker_new
-            (date, pool, daily_pnl, daily_pnl_decimal, daily_pnl_money_decimal, daily_baseline_decimal, open, reason, updated_at)
-          SELECT date, 'grid', daily_pnl, daily_pnl_decimal, daily_pnl_money_decimal, daily_baseline_decimal, open, reason, updated_at
+            (date, pool, daily_pnl, daily_pnl_decimal, daily_pnl_money_decimal, daily_baseline_decimal, daily_pnl_mixed_baseline, open, reason, updated_at)
+          SELECT date, 'grid', daily_pnl, daily_pnl_decimal, daily_pnl_money_decimal, daily_baseline_decimal, daily_pnl_mixed_baseline, open, reason, updated_at
           FROM risk_circuit_breaker;
           INSERT OR IGNORE INTO risk_circuit_breaker_migration_halt
             (date, stamped_at)
@@ -276,6 +290,7 @@ interface BreakerAccumRow {
   total_value: string;
   daily_pnl_money_decimal: string | null;
   daily_baseline_decimal: string | null;
+  daily_pnl_mixed_baseline: number | null;
   open: number;
   reason: string;
 }
@@ -297,6 +312,20 @@ function priorMoneyForAccumRow(
   return new Decimal(row.total_value).times(baseline).div(100);
 }
 
+/** Accumulation mode for one row (review 6312860851 #8): mixed-baseline
+ *  mode is entered the first time this pool/day sees a baseline
+ *  different from the stored one, and is durable in the row itself —
+ *  once mixed, the cleared money/baseline pair must never be misread
+ *  as a legacy percentage row eligible for money reconversion. */
+function accumMode(row: BreakerAccumRow | null, baseline: Decimal) {
+  const storedBaseline = storedBaselineOf(row);
+  const baselineUnchanged =
+    storedBaseline === undefined || storedBaseline.equals(baseline);
+  const mixedBaseline =
+    row?.daily_pnl_mixed_baseline === 1 || !baselineUnchanged;
+  return { storedBaseline, mixedBaseline, moneyMode: !mixedBaseline };
+}
+
 /** Stored first baseline for a pool/day, when the money leg has one. */
 function storedBaselineOf(row: BreakerAccumRow | null): Decimal | undefined {
   if (row === null) return undefined;
@@ -304,31 +333,36 @@ function storedBaselineOf(row: BreakerAccumRow | null): Decimal | undefined {
   return text === null || text === undefined ? undefined : new Decimal(text);
 }
 
-/** Percentage total + trip decision for one accumulation (review
- *  6312368739 #15): same-baseline trips cross-multiply the money
- *  total; a changed baseline falls back to the accumulated
- *  percentage leg (ratios preserved, never per-close float rounding). */
+/** Percentage total + trip decision for one accumulation (reviews
+ *  6312368739 #15, 6312860851 #8): single-baseline rows trip by
+ *  cross-multiplying the exact money total; rows that have EVER seen a
+ *  second baseline (`moneyMode=false`) stay in percentage mode for the
+ *  rest of the day — reconverting their stored percentage back into
+ *  money against a later baseline rebuilds a rounded total
+ *  (-5.999...9 for a true -2% on 300) that misses the trip. */
 function breakerAccumTotals(
   row: BreakerAccumRow | null,
   pnlMoney: Decimal,
   baseline: Decimal,
   limit: Decimal,
-  baselineUnchanged: boolean,
+  moneyMode: boolean,
   priorMoney: Decimal,
 ) {
   const moneyTotal = priorMoney.plus(pnlMoney);
   const priorPct = row ? new Decimal(row.total_value) : new Decimal(0);
-  const pctTotal = baselineUnchanged
+  const pctTotal = moneyMode
     ? baseline.isZero()
       ? priorPct
       : moneyTotal.times(100).div(baseline)
-    : priorPct.plus(pnlMoney.times(100).div(baseline));
+    : baseline.isZero()
+      ? priorPct
+      : priorPct.plus(pnlMoney.times(100).div(baseline));
   const moneyTrips =
-    baselineUnchanged &&
+    moneyMode &&
     moneyTotal.lessThan(0) &&
     moneyTotal.negated().times(100).greaterThanOrEqualTo(baseline.times(limit));
   const pctTrips =
-    !baselineUnchanged &&
+    !moneyMode &&
     pctTotal.lessThan(0) &&
     pctTotal.negated().greaterThanOrEqualTo(limit);
   return { pctTotal, moneyTotal, trips: moneyTrips || pctTrips };
@@ -382,7 +416,7 @@ class CircuitBreakerSQLite implements CircuitBreakerService {
     const row = this.db
       .query(
         `SELECT COALESCE(daily_pnl_decimal, CAST(daily_pnl AS TEXT)) AS total_value,
-                daily_pnl_money_decimal, daily_baseline_decimal, open, reason
+                daily_pnl_money_decimal, daily_baseline_decimal, daily_pnl_mixed_baseline, open, reason
          FROM risk_circuit_breaker WHERE date = ? AND pool = ?`,
       )
       .get(targetDate, pool) as BreakerAccumRow | null;
@@ -399,16 +433,17 @@ class CircuitBreakerSQLite implements CircuitBreakerService {
       );
     }
     const limit = new Decimal(String(this.maxDailyLossPct));
-    const storedBaseline = storedBaselineOf(row);
-    const baselineUnchanged =
-      storedBaseline === undefined || storedBaseline.equals(baseline);
+    const { storedBaseline, mixedBaseline, moneyMode } = accumMode(
+      row,
+      baseline,
+    );
     const priorMoney = priorMoneyForAccumRow(row, baseline);
     const { pctTotal, moneyTotal, trips } = breakerAccumTotals(
       row,
       pnlMoney,
       baseline,
       limit,
-      baselineUnchanged,
+      moneyMode,
       priorMoney,
     );
     const open = wasOpen || row?.open === 1 || trips;
@@ -420,13 +455,14 @@ class CircuitBreakerSQLite implements CircuitBreakerService {
           : "";
     this.db
       .query(
-        `INSERT INTO risk_circuit_breaker (date, pool, daily_pnl, daily_pnl_decimal, daily_pnl_money_decimal, daily_baseline_decimal, open, reason, updated_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, datetime('now'))
+        `INSERT INTO risk_circuit_breaker (date, pool, daily_pnl, daily_pnl_decimal, daily_pnl_money_decimal, daily_baseline_decimal, daily_pnl_mixed_baseline, open, reason, updated_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, datetime('now'))
          ON CONFLICT(date, pool) DO UPDATE SET
            daily_pnl = excluded.daily_pnl,
            daily_pnl_decimal = excluded.daily_pnl_decimal,
            daily_pnl_money_decimal = excluded.daily_pnl_money_decimal,
            daily_baseline_decimal = excluded.daily_baseline_decimal,
+           daily_pnl_mixed_baseline = excluded.daily_pnl_mixed_baseline,
            open = excluded.open,
            reason = excluded.reason,
            updated_at = excluded.updated_at`,
@@ -436,8 +472,9 @@ class CircuitBreakerSQLite implements CircuitBreakerService {
         pool,
         pctTotal.toNumber(),
         pctTotal.toString(),
-        baselineUnchanged ? moneyTotal.toString() : null,
-        baselineUnchanged ? (storedBaseline ?? baseline).toString() : null,
+        moneyMode ? moneyTotal.toString() : null,
+        moneyMode ? (storedBaseline ?? baseline).toString() : null,
+        mixedBaseline ? 1 : 0,
         open ? 1 : 0,
         reason,
       );

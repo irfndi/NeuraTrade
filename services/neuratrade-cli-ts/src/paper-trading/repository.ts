@@ -30,9 +30,14 @@ function normalizeCapitalPool(pool?: string): string | undefined {
  *  lives in `flow_trade_state` keyed by (exchange, symbol), so its day
  *  anchor, realized PnL and trade count must scope to that SAME account
  *  — two flow runs sharing one database must never share an opening
- *  balance or ledger total. Bare "flow" stays the legacy aggregate. */
+ *  balance or ledger total. Bare "flow" stays the legacy aggregate.
+ *
+ *  Components are percent-encoded separately (review 6312860851 #12):
+ *  an exchange like `bybit:futures` or a symbol like `BTC/USDT:USDT`
+ *  must round-trip through the key — a raw join is ambiguous the moment
+ *  either component contains the separator. */
 export function flowPoolKey(exchange: string, symbol: string): string {
-  return `flow:${exchange}:${symbol}`;
+  return `flow:${encodeURIComponent(exchange)}:${encodeURIComponent(symbol)}`;
 }
 
 function flowPoolAccount(
@@ -42,7 +47,18 @@ function flowPoolAccount(
   const rest = pool.slice("flow:".length);
   const sep = rest.indexOf(":");
   if (sep <= 0 || sep === rest.length - 1) return undefined;
-  return { exchange: rest.slice(0, sep), symbol: rest.slice(sep + 1) };
+  const rawExchange = rest.slice(0, sep);
+  const rawSymbol = rest.slice(sep + 1);
+  try {
+    return {
+      exchange: decodeURIComponent(rawExchange),
+      symbol: decodeURIComponent(rawSymbol),
+    };
+  } catch {
+    // Legacy fallback: a malformed "%" sequence in a pre-encoding key —
+    // decode as the raw components the old join produced.
+    return { exchange: rawExchange, symbol: rawSymbol };
+  }
 }
 
 /** Ledger table each named pool books its closes into (literal whitelist). */
@@ -214,12 +230,33 @@ interface LadderStateJson {
   /** Reseed generation (review 6312080197 #8); absent on legacy rows. */
   readonly stateGeneration?: number;
   readonly generationStartedAt?: string;
-  /** Exit-only restriction for a recovered candle (review 6312368739
-   *  #7): epoch-ms of the candle whose confirmed closes were replayed
-   *  while its cursor stayed pre-candle. Persisted so the restriction
-   *  survives an OHLCV failure in the same iteration (the recovery row
-   *  is already consumed); cleared once that candle commits. */
+  /** Exit-only restrictions for recovered candles (reviews 6312368739
+   *  #7, 6312860851 #6): epoch-ms of EVERY candle whose confirmed closes
+   *  were replayed while its cursor stayed pre-candle. Persisted so the
+   *  restrictions survive an OHLCV failure in the same iteration (the
+   *  recovery rows are already consumed); each is cleared only once its
+   *  candle actually commits. */
+  readonly exitOnlyCandles?: readonly number[];
+  /** Legacy single marker (pre-set rows): folded into exitOnlyCandles on
+   *  decode; never written anymore. */
   readonly exitOnlyUntil?: number;
+}
+
+/** Union of exit-only candle timestamps: the persisted set plus (for
+ *  pre-set rows) the legacy single marker, sorted and deduplicated.
+ *  Undefined when both are absent/empty. */
+function mergeExitOnlyCandles(
+  candles: readonly number[] | undefined,
+  legacyMarker?: number,
+): readonly number[] | undefined {
+  const set = new Set<number>();
+  for (const ts of candles ?? []) {
+    if (Number.isFinite(ts)) set.add(ts);
+  }
+  if (legacyMarker !== undefined && Number.isFinite(legacyMarker)) {
+    set.add(legacyMarker);
+  }
+  return set.size === 0 ? undefined : [...set].sort((a, b) => a - b);
 }
 
 /** Decoded generation fields of a persisted ladder state row. */
@@ -2818,7 +2855,13 @@ export class PaperTradingRepositorySQLite implements PaperTradingRepositoryServi
           updatedAt: new Date(parsed.updatedAt),
           stateGeneration: parsed.stateGeneration,
           generationStartedAt: parsed.generationStartedAt,
-          exitOnlyUntil: parsed.exitOnlyUntil,
+          // Legacy single-marker rows fold into the set (review
+          // 6312860851 #6): a pre-set persisted state must keep its one
+          // restriction until that candle commits.
+          exitOnlyCandles: mergeExitOnlyCandles(
+            parsed.exitOnlyCandles,
+            parsed.exitOnlyUntil,
+          ),
         };
       },
       catch: (err) =>
@@ -3318,6 +3361,54 @@ export class PaperTradingRepositorySQLite implements PaperTradingRepositoryServi
     toDateKey: string,
   ): Decimal {
     const members = ladderPoolMembers(pool);
+    // Generation-aware per-member read (review 6312860851 #7): once a
+    // member has reseeded, PnL booked under a SUPERSEDED generation must
+    // not enter derivations against post-reseed cash. The deferred-anchor
+    // reconstruction is the load-bearing case — a member that booked -10,
+    // went flat and reseeded to fresh capital would otherwise resolve its
+    // deferred day at 1000 - (-10) = 1010 instead of the post-reseed
+    // opening 1000. Members still on generation 0 keep the single-query
+    // read; the generation clause is the same boundary the checkpoints
+    // and member-PnL reads use (#12 tagged trades).
+    const generations =
+      members === undefined
+        ? undefined
+        : members.map((member) => ({
+            member,
+            ...this.ladderMemberGeneration(member),
+          }));
+    if (
+      generations !== undefined &&
+      generations.some((g) => g.generation > 0)
+    ) {
+      let total = money(0);
+      for (const { member, generation, startedAt } of generations) {
+        const filter = ladderMemberFilter(pool, [member]);
+        const genClause =
+          generation > 0
+            ? this.ladderGenerationClause(generation, startedAt)
+            : undefined;
+        const rows = this.db
+          .query(
+            `SELECT COALESCE(pnl_decimal, CAST(pnl AS TEXT)) AS pnl_value
+             FROM ladder_paper_trades
+             WHERE closed_at >= ? AND closed_at < ?
+               AND exchange = ? AND symbol = ? AND timeframe = ?
+               AND ${filter.clause}${genClause === undefined ? "" : ` AND ${genClause.clause}`}`,
+          )
+          .all(
+            `${fromDateKey}T00:00:00.000Z`,
+            `${toDateKey}T00:00:00.000Z`,
+            member.exchange,
+            member.symbol,
+            member.timeframe,
+            ...filter.params,
+            ...(genClause === undefined ? [] : genClause.params),
+          ) as Array<{ pnl_value: string }>;
+        for (const row of rows) total = total.plus(new Decimal(row.pnl_value));
+      }
+      return total;
+    }
     const filter =
       members === undefined ? undefined : ladderMemberFilter(pool, members);
     const rows = this.db

@@ -3,7 +3,7 @@ import { Effect } from "effect";
 import { Database } from "bun:sqlite";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { money } from "../utils/money.js";
 import {
   CircuitBreakerError,
@@ -762,32 +762,66 @@ describe("CircuitBreakerService", () => {
   // cross-multiply against baseline*limit — -1/-4/-1 on a 300 baseline
   // at 2% trip (per-close percentages summed to -1.999...9% and missed).
   it("trips on split losses whose money total reaches the limit", async () => {
-    const db = freshDb();
-    const cb = makeCircuitBreakerService(db, 2);
-    await Effect.runPromise(cb.recordTradeResult(-1, 300));
-    await Effect.runPromise(cb.recordTradeResult(-4, 300));
-    expect(await Effect.runPromise(cb.isOpen())).toBe(false);
-    await Effect.runPromise(cb.recordTradeResult(-1, 300));
-    expect(await Effect.runPromise(cb.isOpen())).toBe(true);
-    expect(await Effect.runPromise(cb.currentDailyLossPct())).toBe(2);
-    db.close();
+    // Pin the UTC clock (review 6312860851 #13): an unpinned run that
+    // straddles UTC midnight splits the writes across two days and the
+    // breaker correctly never trips for either.
+    setSystemTime(new Date("2026-08-20T12:00:00.000Z"));
+    try {
+      const db = freshDb();
+      const cb = makeCircuitBreakerService(db, 2);
+      await Effect.runPromise(cb.recordTradeResult(-1, 300));
+      await Effect.runPromise(cb.recordTradeResult(-4, 300));
+      expect(await Effect.runPromise(cb.isOpen())).toBe(false);
+      await Effect.runPromise(cb.recordTradeResult(-1, 300));
+      expect(await Effect.runPromise(cb.isOpen())).toBe(true);
+      expect(await Effect.runPromise(cb.currentDailyLossPct())).toBe(2);
+      db.close();
+    } finally {
+      setSystemTime();
+    }
   });
 
   // Review 6312368739 A4: exact Decimal inputs survive delivery —
   // -20.00000000012 on 1000.000000006 is exactly 2% and must trip (the
   // old toNumber drain rounded both sides below the threshold).
   it("trips on an exact-boundary Decimal loss passed through the drain API", async () => {
-    const db = freshDb();
-    const cb = makeCircuitBreakerService(db, 2);
-    await Effect.runPromise(
-      cb.recordTradeResult(
-        money("-20.00000000012"),
-        money("1000.000000006"),
-        "exact-boundary-loss",
-      ),
-    );
-    expect(await Effect.runPromise(cb.isOpen())).toBe(true);
-    db.close();
+    setSystemTime(new Date("2026-08-20T12:00:00.000Z"));
+    try {
+      const db = freshDb();
+      const cb = makeCircuitBreakerService(db, 2);
+      await Effect.runPromise(
+        cb.recordTradeResult(
+          money("-20.00000000012"),
+          money("1000.000000006"),
+          "exact-boundary-loss",
+        ),
+      );
+      expect(await Effect.runPromise(cb.isOpen())).toBe(true);
+      db.close();
+    } finally {
+      setSystemTime();
+    }
+  });
+
+  // Review 6312860851 #8: once a pool/day sees a second baseline it
+  // stays in percentage mode. (-1 on 75) + (0 on 60) + (-2 on 300) is
+  // exactly -2% and must trip; the old path cleared money/baseline at
+  // the second call, then reconverted the rounded stored percentage
+  // against 300 (-5.999...9) and missed the trip.
+  it("keeps percentage mode after a baseline change within the pool/day", async () => {
+    setSystemTime(new Date("2026-08-20T12:00:00.000Z"));
+    try {
+      const db = freshDb();
+      const cb = makeCircuitBreakerService(db, 2);
+      await Effect.runPromise(cb.recordTradeResult(-1, 75));
+      await Effect.runPromise(cb.recordTradeResult(0, 60));
+      expect(await Effect.runPromise(cb.isOpen())).toBe(false);
+      await Effect.runPromise(cb.recordTradeResult(-2, 300));
+      expect(await Effect.runPromise(cb.isOpen())).toBe(true);
+      db.close();
+    } finally {
+      setSystemTime();
+    }
   });
 
   // Review 6312368739 #14: a vanished previously-observed open row must
@@ -837,12 +871,18 @@ describe("CircuitBreakerService", () => {
     const path = join(dir, "test.db");
     const cbDb = new Database(path);
     let proc: ReturnType<typeof Bun.spawn> | undefined;
+    let writerProc: ReturnType<typeof Bun.spawn> | undefined;
     try {
       const cb = makeCircuitBreakerService(cbDb, 2);
       const scriptPath = join(dir, "hold.ts");
+      const releasePath = join(dir, "release");
+      // The holder releases ONLY when the parent signals the writer has
+      // attempted (review 6312860851 #14): coordinating on the signal
+      // file instead of a fixed sleep + minimum-elapsed assertion,
+      // which raced the child's sleep start against the parent's read.
       writeFileSync(
         scriptPath,
-        `import { Database } from "bun:sqlite";\nconst db = new Database(${JSON.stringify(path)});\ndb.exec("BEGIN IMMEDIATE");\nconsole.log("locked");\nawait Bun.sleep(600);\ndb.exec("COMMIT");\ndb.close();\n`,
+        `import { Database } from "bun:sqlite";\nimport { existsSync } from "node:fs";\nconst db = new Database(${JSON.stringify(path)});\ndb.exec("BEGIN IMMEDIATE");\nconsole.log("locked");\nfor (let i = 0; i < 500 && !existsSync(${JSON.stringify(releasePath)}); i++) await Bun.sleep(10);\ndb.exec("COMMIT");\ndb.close();\n`,
       );
       proc = Bun.spawn(["bun", scriptPath], {
         stdout: "pipe",
@@ -861,15 +901,42 @@ describe("CircuitBreakerService", () => {
         }
       }
       expect(locked).toContain("locked");
-      const started = Date.now();
-      await Effect.runPromise(cb.recordTradeResult(-30, 1000));
-      expect(Date.now() - started).toBeGreaterThanOrEqual(200);
+      // The writer runs in its OWN process: recordTradeResult's
+      // BEGIN IMMEDIATE blocks the event loop synchronously, so an
+      // in-process attempt could never signal the holder. The writer
+      // touches an attempt file, the parent releases the holder only
+      // after observing it, and the write must then succeed and open
+      // the breaker — no elapsed-time assertion anywhere (#14).
+      const attemptPath = join(dir, "attempted");
+      const writerScriptPath = join(dir, "write.ts");
+      const breakerModulePath = join(import.meta.dir, "circuit-breaker.ts");
+      // The attempt file is touched BEFORE constructing the service:
+      // construction itself takes BEGIN IMMEDIATE for the schema
+      // migration, so a post-construction signal would never fire
+      // while the holder's lock is held.
+      writeFileSync(
+        writerScriptPath,
+        `import { Database } from "bun:sqlite";\nimport { writeFileSync } from "node:fs";\nwriteFileSync(${JSON.stringify(attemptPath)}, "attempting");\nconst { makeCircuitBreakerService } = await import(${JSON.stringify(breakerModulePath)});\nconst { Effect } = await import("effect");\nconst db = new Database(${JSON.stringify(path)});\nconst cb = makeCircuitBreakerService(db, 2);\nawait Effect.runPromise(cb.recordTradeResult(-30, 1000));\ndb.close();\n`,
+      );
+      const writer = Bun.spawn(["bun", writerScriptPath], {
+        stdout: "inherit",
+        stderr: "inherit",
+      });
+      writerProc = writer;
+      for (let i = 0; i < 500 && !existsSync(attemptPath); i++) {
+        await Bun.sleep(10);
+      }
+      expect(existsSync(attemptPath)).toBe(true);
+      writeFileSync(releasePath, "go");
+      const writerExit = await writer.exited;
+      expect(writerExit).toBe(0);
       expect(await Effect.runPromise(cb.isOpen())).toBe(true);
       await proc.exited;
     } finally {
       proc?.kill();
+      writerProc?.kill();
       cbDb.close();
       rmSync(dir, { recursive: true, force: true });
     }
-  });
+  }, 30_000);
 });
