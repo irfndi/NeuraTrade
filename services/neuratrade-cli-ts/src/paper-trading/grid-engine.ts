@@ -607,6 +607,7 @@ function guardKilledGridState(
   state: GridPaperState,
   repo: PaperTradingRepositoryService,
   killSwitch: KillSwitchService,
+  isLive: boolean = false,
 ): Effect.Effect<
   GridStateResolution,
   PaperTradingRepositoryError | KillSwitchError
@@ -617,7 +618,14 @@ function guardKilledGridState(
     // retry-booked recovery reloads killed:false while the switch is
     // still latched, and paper mode skips live reconciliation. This
     // guard runs AFTER recovery replay, so booking stays ahead of it.
+    // Review 6309770193 #4/E: in LIVE mode this guard must NOT return
+    // before reconciliation — a fill whose local state-save failed can
+    // leave side:null/killed:false while the venue holds a position
+    // under an engaged switch, and reconcileGridLiveState is what
+    // adopts that position (its own kill-switch check then blocks
+    // entries). Paper mode keeps the early hold (no venue to adopt).
     if (state.side === null && (yield* killSwitch.isEngaged())) {
+      if (isLive) return { state };
       return {
         state,
         earlyResult: gridHoldResult(state, "kill switch active"),
@@ -625,6 +633,7 @@ function guardKilledGridState(
     }
     if (!state.killed) return { state };
     if (yield* killSwitch.isEngaged()) {
+      if (isLive) return { state };
       return {
         state,
         earlyResult: gridHoldResult(state, "kill switch active"),
@@ -2440,6 +2449,7 @@ export function runGridPaperTradingIteration(
       stateAfterRecovery,
       repo,
       killSwitch,
+      options.isLive ?? false,
     );
     if (guardedState.earlyResult) return guardedState.earlyResult;
     const state = guardedState.state;

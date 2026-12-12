@@ -835,6 +835,34 @@ function usableFlowProtection(value: number | null | undefined): boolean {
   );
 }
 
+/**
+ * Engine-generated zero stop (review 6309770193 #12/F): a LONG entry at
+ * `entryPrice` with ATR15 `atr` gets stop = entry − 1.25×ATR at open
+ * (flow-trade entry path), which is ≤ 0 when the ATR exceeds the price
+ * and clamps to 0 in the persisted state. Such a zero stop is a real
+ * engine state (the time exit still protects the remainder), so replay
+ * accepts it ONLY when the derivation recomputes to ≤ 0 for LONG.
+ * SHORT entries derive entry + 1.25×ATR > 0, so a zero SHORT stop is
+ * never engine-generated and stays rejected, as are null/negative stops.
+ */
+function engineZeroFlowStop(held: FlowRecoveryDecoded["heldState"]): boolean {
+  if (held === undefined || held.stopPrice !== 0) return false;
+  if (held.side !== "LONG") return false;
+  const entry = held.entryPrice;
+  const atr = held.atr;
+  return (
+    entry !== undefined &&
+    entry !== null &&
+    Number.isFinite(entry) &&
+    entry > 0 &&
+    atr !== undefined &&
+    atr !== null &&
+    Number.isFinite(atr) &&
+    atr > 0 &&
+    entry - ATR_STOP_MULT * atr <= 0
+  );
+}
+
 function validFlowRecoveryHeldState(
   decoded: FlowRecoveryDecoded,
   expectedExchange?: string,
@@ -854,17 +882,35 @@ function validFlowRecoveryHeldState(
   ) {
     return false;
   }
-  if (held.qty === undefined || held.qty === null || held.qty < 0) return false;
-  if (held.side !== "LONG" && held.side !== "SHORT") return false;
-  // Held protection (#14): a remaining position (qty > 0) needs a usable
-  // stop AND exit deadline — a null stop never triggers and a null
-  // deadline disables the time exit, stranding the venue position.
-  if (held.qty > 0) {
-    return (
-      usableFlowProtection(held.stopPrice) && usableFlowProtection(held.exitAt)
-    );
+  // Review 6309770193 #9/F: a partial recovery must leave a REAL
+  // remainder — qty 0 is the "close" path's flat state, never a held
+  // partial (booking qty 0 would consume the row while the venue may
+  // still hold the remainder, and the next exit would send size 0).
+  if (
+    held.qty === undefined ||
+    held.qty === null ||
+    !Number.isFinite(held.qty) ||
+    held.qty <= 0
+  ) {
+    return false;
   }
-  return true;
+  if (held.side !== "LONG" && held.side !== "SHORT") return false;
+  // Review 6309770193 #10/F: the held side must match the partial
+  // trade's side — booking a SHORT snapshot for a LONG partial would
+  // consume the row and strand the venue LONG behind a mismatch kill.
+  if (held.side !== t.side) return false;
+  // Review 6309770193 #11/F: the held entry price anchors the remainder's
+  // PnL; a null/nonpositive entry would book the next fill at its exit
+  // price and erase the loss. Require a positive finite entry price.
+  if (!usableFlowProtection(held.entryPrice)) return false;
+  // Held protection (#14): a remaining position needs a usable stop AND
+  // exit deadline — a null stop never triggers and a null deadline
+  // disables the time exit, stranding the venue position. The sole
+  // exception is the engine-generated LONG zero stop above (#12/F).
+  return (
+    (usableFlowProtection(held.stopPrice) || engineZeroFlowStop(held)) &&
+    usableFlowProtection(held.exitAt)
+  );
 }
 
 function validFlowRecoverySemantics(

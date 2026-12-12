@@ -38,10 +38,83 @@ function capitalPoolTradeTable(pool: string): string {
     case "ladder":
       return "ladder_paper_trades";
     default:
+      // Per-watchlist ladder pools (review 6309770193 #1): "ladder-wl:<id>"
+      // and single-partition "ladder:<exchange>:<symbol>:<timeframe>" both
+      // book into the ladder ledger; membership filtering happens in the
+      // PnL/count reads below.
+      if (pool.startsWith("ladder:") || pool.startsWith("ladder-wl:")) {
+        return "ladder_paper_trades";
+      }
       // Unknown pool keys read the shared signal ledger rather than every
       // ledger (fail toward the account every caller actually transforms).
       return "paper_trades";
   }
+}
+
+interface LadderPoolMember {
+  readonly exchange: string;
+  readonly symbol: string;
+  readonly timeframe: string;
+}
+
+/**
+ * Parse the member set encoded in a per-watchlist ladder pool key
+ * (review 6309770193 #1). Two key shapes exist:
+ *  - "ladder-wl:<portfolioId>" where portfolioId is
+ *    "ladder:<exchange>:<timeframe>:<capital>:<key,key,...>" and each key
+ *    is "<exchange>:<symbol>:<timeframe>" (the CLI's ladderPortfolioId).
+ *  - "ladder:<exchange>:<symbol>:<timeframe>" (single-partition runs; the
+ *    symbol itself may contain ":", so exchange is the first segment and
+ *    timeframe the last).
+ * The legacy bare "ladder" pool returns undefined (every ladder trade).
+ */
+function ladderPoolMembers(pool: string): LadderPoolMember[] | undefined {
+  const parseKey = (key: string): LadderPoolMember | undefined => {
+    const first = key.indexOf(":");
+    const last = key.lastIndexOf(":");
+    if (first <= 0 || last <= first) return undefined;
+    return {
+      exchange: key.slice(0, first),
+      symbol: key.slice(first + 1, last),
+      timeframe: key.slice(last + 1),
+    };
+  };
+  if (pool.startsWith("ladder-wl:")) {
+    const portfolioId = pool.slice("ladder-wl:".length);
+    const parts = portfolioId.split(":");
+    // "ladder", exchange, timeframe, capital, then the comma-joined keys
+    // (which themselves contain ":"). Re-join everything after the 4th
+    // segment, then split members on ",".
+    const keysText = parts.slice(4).join(":");
+    const members = keysText
+      .split(",")
+      .map((key) => parseKey(key.trim()))
+      .filter((m): m is LadderPoolMember => m !== undefined);
+    return members.length > 0 ? members : undefined;
+  }
+  if (pool.startsWith("ladder:")) {
+    const member = parseKey(pool.slice("ladder:".length));
+    return member === undefined ? undefined : [member];
+  }
+  return undefined;
+}
+
+interface LadderMemberFilter {
+  readonly clause: string;
+  readonly params: readonly string[];
+}
+
+/** SQL fragment + bind params restricting a ladder ledger read to members. */
+function ladderMemberFilter(
+  members: readonly LadderPoolMember[],
+): LadderMemberFilter {
+  const clause = members
+    .map(() => "(exchange = ? AND symbol = ? AND timeframe = ?)")
+    .join(" OR ");
+  return {
+    clause,
+    params: members.flatMap((m) => [m.exchange, m.symbol, m.timeframe]),
+  };
 }
 
 /** Persisted JSON shape of a ladder rung (mirrors LadderPaperRungState). */
@@ -628,6 +701,14 @@ export interface PaperTradingRepositoryService {
      * so its denominator must be the combined account capital.
      */
     baselineCapital?: Decimal,
+    /**
+     * Daily-loss pool this watchlist anchors/reads under (review
+     * 6309770193 #1): "ladder-wl:<portfolioId>" for watchlists, the
+     * per-partition "ladder:<exchange>:<symbol>:<timeframe>" for
+     * single-symbol runs. Omitted = legacy shared "ladder" pool (direct
+     * repository callers/tests).
+     */
+    pool?: string,
   ) => Effect.Effect<
     readonly BreakerNotificationPending[],
     PaperTradingRepositoryError,
@@ -2098,6 +2179,23 @@ export class PaperTradingRepositorySQLite implements PaperTradingRepositoryServi
         const dateKey = date.toISOString().slice(0, 10);
         const dayStart = `${dateKey}T00:00:00.000Z`;
         const nextDayStart = `${new Date(Date.parse(dayStart) + 86_400_000).toISOString().slice(0, 10)}T00:00:00.000Z`;
+        // Per-watchlist ladder pools (review 6309770193 #1): count only
+        // this watchlist's member partitions, never a sibling watchlist's.
+        const ladderMembers =
+          scoped === undefined ? undefined : ladderPoolMembers(scoped);
+        if (ladderMembers !== undefined) {
+          const filter = ladderMemberFilter(ladderMembers);
+          const row = this.db
+            .query(
+              `SELECT COUNT(*) AS count
+               FROM ladder_paper_trades
+               WHERE closed_at >= ? AND closed_at < ? AND (${filter.clause})`,
+            )
+            .get(dayStart, nextDayStart, ...filter.params) as {
+            count: number;
+          } | null;
+          return row?.count ?? 0;
+        }
         const row = this.db
           .query(
             `SELECT COUNT(*) AS count
@@ -2135,13 +2233,24 @@ export class PaperTradingRepositorySQLite implements PaperTradingRepositoryServi
         // guard must see its own ladder ledger (previously excluded).
         // Omitted pool keeps the legacy aggregate for reporting callers.
         const scoped = normalizeCapitalPool(pool);
-        const readPnlRows = (table: string): Decimal => {
+        const readPnlRows = (
+          table: string,
+          members?: readonly LadderPoolMember[],
+        ): Decimal => {
+          // Per-watchlist ladder pools sum only their own member
+          // partitions (review 6309770193 #1).
+          const filter =
+            members === undefined ? undefined : ladderMemberFilter(members);
           const rows = this.db
             .query(
               `SELECT COALESCE(pnl_decimal, CAST(pnl AS TEXT)) AS pnl_value
-               FROM ${table} WHERE closed_at >= ? AND closed_at < ?`,
+               FROM ${table} WHERE closed_at >= ? AND closed_at < ?${filter === undefined ? "" : ` AND (${filter.clause})`}`,
             )
-            .all(dayStart, nextDayStart) as Array<{ pnl_value: string }>;
+            .all(
+              dayStart,
+              nextDayStart,
+              ...(filter === undefined ? [] : filter.params),
+            ) as Array<{ pnl_value: string }>;
           return rows.reduce(
             (total, row) => total.plus(new Decimal(row.pnl_value)),
             money(0),
@@ -2169,9 +2278,11 @@ export class PaperTradingRepositorySQLite implements PaperTradingRepositoryServi
           );
         };
         if (scoped !== undefined) {
-          return scoped === "grid"
-            ? readGridPnl()
-            : readPnlRows(capitalPoolTradeTable(scoped));
+          if (scoped === "grid") return readGridPnl();
+          return readPnlRows(
+            capitalPoolTradeTable(scoped),
+            ladderPoolMembers(scoped),
+          );
         }
         return readGridPnl()
           .plus(readPnlRows("paper_trades"))
@@ -2188,7 +2299,11 @@ export class PaperTradingRepositorySQLite implements PaperTradingRepositoryServi
   getStartOfDayCapital(
     date: Date,
     currentCapital: Decimal,
-    pool: string = "default",
+    // Review 6309770193 (G): the default pool is "paper" — the pool the
+    // default->paper migration moved legacy "default" rows into and the
+    // pool the position writers anchor under. A "default" read here used
+    // to miss every migrated row and return the fallback instead.
+    pool: string = "paper",
   ): Effect.Effect<Decimal, PaperTradingRepositoryError, never> {
     return Effect.try({
       try: () => {
@@ -2843,6 +2958,7 @@ export class PaperTradingRepositorySQLite implements PaperTradingRepositoryServi
     notificationId: string,
     recoveryId?: string | readonly string[],
     baselineCapital?: Decimal,
+    pool: string = "ladder",
   ): Effect.Effect<
     readonly BreakerNotificationPending[],
     PaperTradingRepositoryError,
@@ -2894,13 +3010,16 @@ export class PaperTradingRepositorySQLite implements PaperTradingRepositoryServi
             // the caller's notificationId and breakerPnl verbatim.
             const groups = this.groupLadderTradesByDay(trades);
             for (const group of groups) {
+              // Per-watchlist pool (review 6309770193 #1): the anchor and
+              // the breaker notification baseline are scoped to THIS
+              // watchlist's pool, never the shared "ladder" pool.
               this.ensureStartOfDayCapital(
                 group.dateKey,
                 baselineCapital ?? group.firstCapitalBefore,
-                "ladder",
+                pool,
               );
               const baseline =
-                this.startOfDayCapitalValue(group.dateKey, "ladder") ??
+                this.startOfDayCapitalValue(group.dateKey, pool) ??
                 group.firstCapitalBefore;
               const id =
                 groups.length === 1
@@ -3246,7 +3365,7 @@ export class PaperTradingRepositorySQLite implements PaperTradingRepositoryServi
   /** The anchored start-of-day capital for a date key, or null when unanchored. */
   private startOfDayCapitalValue(
     dateKey: string,
-    pool: string = "default",
+    pool: string = "paper",
   ): Decimal | null {
     const row = this.db
       .query(
@@ -3288,7 +3407,7 @@ export class PaperTradingRepositorySQLite implements PaperTradingRepositoryServi
   private ensureStartOfDayCapital(
     dateKey: string,
     capitalBefore: Decimal,
-    pool: string = "default",
+    pool: string = "paper",
   ): void {
     this.db
       .query(

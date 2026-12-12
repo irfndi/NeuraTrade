@@ -2,6 +2,8 @@ import { describe, expect, it } from "bun:test";
 import { money } from "../utils/money.js";
 import {
   allocateLadderPortfolioCapital,
+  ladderCombinedOpeningCash,
+  missingLadderBookedMembers,
   planLadderPortfolioRebalance,
   summarizeLadderPortfolio,
 } from "./ladder-portfolio.js";
@@ -100,6 +102,41 @@ describe("ladder shared portfolio", () => {
       new Map([["ENA", 30]]),
     );
     expect(plans.size).toBe(0);
+  });
+
+  // Review 6309770193 #2/H: a member with no booked result this sweep
+  // must be reported missing so the account summary defers instead of
+  // publishing a partial member total.
+  it("reports members missing a booked sweep result", () => {
+    expect(missingLadderBookedMembers(["A", "B"], new Set(["A"]))).toEqual([
+      "B",
+    ]);
+    expect(missingLadderBookedMembers(["A", "B"], new Set(["A", "B"]))).toEqual(
+      [],
+    );
+    expect(missingLadderBookedMembers([], new Set())).toEqual([]);
+  });
+
+  // Review 6309770193 #8/B: the combined baseline is opening cash
+  // (last booked partition balances), not configured capital; a member
+  // that never booked falls back to its allocation.
+  it("derives combined opening cash from booked partition balances", () => {
+    const allocations = new Map([
+      ["A", money("500")],
+      ["B", money("500")],
+    ]);
+    // A last booked at 300 after yesterday's trading; B has only its
+    // allocation. Combined opening cash is 800, not the configured 1000.
+    expect(
+      ladderCombinedOpeningCash(
+        ["A", "B"],
+        new Map([["A", money("300")]]),
+        allocations,
+      )?.toString(),
+    ).toBe("800");
+    expect(
+      ladderCombinedOpeningCash([], new Map(), allocations),
+    ).toBeUndefined();
   });
 
   it("rebalance respects explicit weights", () => {

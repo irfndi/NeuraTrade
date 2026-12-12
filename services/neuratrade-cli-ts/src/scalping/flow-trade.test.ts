@@ -1658,6 +1658,160 @@ describe("flow-trade engine", () => {
     expect(repo.recoveries).toHaveLength(1); // retained, never consumed
   });
 
+  // Review 6309770193 #9-#12/F: partial-recovery held-state validation.
+  // qty must be > 0 finite, held side must match the partial trade side,
+  // entryPrice must be positive finite; an engine-generated LONG zero
+  // stop (entry − 1.25·ATR ≤ 0) is the sole zero-stop exception.
+  it("validates partial held-state qty, side, entry price and zero stop", async () => {
+    const baseTrade = {
+      id: "flow-held-variant",
+      exchange: "bybit-futures",
+      symbol: "TESTUSDT",
+      timeframe: "5m",
+      side: "LONG",
+      entryPrice: 100,
+      exitPrice: 99,
+      qty: 0.5,
+      capitalBefore: 1000,
+      capitalAfter: 999.5,
+      pnl: -0.5,
+      pnlPct: -0.05,
+      exitReason: "time",
+      openedAt: "2026-01-15T00:00:00.000Z",
+      closedAt: "2026-01-15T01:00:00.000Z",
+    };
+    const baseHeld = {
+      exchange: "bybit-futures",
+      symbol: "TESTUSDT",
+      side: "LONG",
+      entryPrice: 100,
+      qty: 0.5,
+      entryTime: 1768435200000,
+      stopPrice: 90,
+      lastPeak: 100,
+      exitAt: 1768438800000,
+      orderId: "entry-1",
+      capital: 999.5,
+      atr: 8,
+      stage: "initial",
+      entryOfiSign: 1,
+      lastPrice: 99,
+      killed: false,
+      updatedAt: 1768438800000,
+    };
+    type TradeVariant = Omit<typeof baseTrade, "side"> & { side: string };
+    type HeldVariant = Omit<
+      typeof baseHeld,
+      "entryPrice" | "side" | "stopPrice" | "atr"
+    > & {
+      entryPrice: number | null;
+      side: string;
+      stopPrice: number | null;
+      atr: number | null;
+    };
+    const runVariant = async (
+      tradeOverrides: Partial<TradeVariant>,
+      heldOverrides: Partial<HeldVariant>,
+    ): Promise<{
+      result: Awaited<ReturnType<typeof run>>;
+      repo: InstanceType<typeof FakeRepo>;
+      killSwitch: FakeKillSwitch;
+    }> => {
+      const { gateway, repo } = longFixture();
+      const killSwitch = new FakeKillSwitch();
+      const trade: TradeVariant = { ...baseTrade, ...tradeOverrides };
+      const heldState: HeldVariant = { ...baseHeld, ...heldOverrides };
+      repo.recoveries.push({
+        id: `flow-close:${trade.id}`,
+        engine: "flow",
+        exchange: "bybit-futures",
+        symbol: "TESTUSDT",
+        payload: JSON.stringify({
+          kind: "partial",
+          trade,
+          heldState,
+        }),
+        createdAt: new Date().toISOString(),
+      });
+      const result = await run(
+        repo,
+        gateway,
+        new FakeAdapter(),
+        new FakeRiskGuard(),
+        killSwitch,
+        new FakeCircuitBreaker(),
+        baseOptions({ holdMinutes: 0 }),
+      );
+      return { result, repo, killSwitch };
+    };
+
+    // qty 0 held remainder: retained for reconciliation, never consumed.
+    {
+      const { result, repo, killSwitch } = await runVariant({}, { qty: 0 });
+      expect(result.action).toBe("hold");
+      expect(result.note).toContain("unparseable");
+      expect(killSwitch.engaged).toBe(true);
+      expect(repo.flowTrades).toHaveLength(0);
+      expect(repo.recoveries).toHaveLength(1);
+    }
+    // Held SHORT snapshot for a LONG partial trade: side mismatch.
+    {
+      const { result, repo, killSwitch } = await runVariant(
+        {},
+        { side: "SHORT" },
+      );
+      expect(result.action).toBe("hold");
+      expect(result.note).toContain("unparseable");
+      expect(killSwitch.engaged).toBe(true);
+      expect(repo.flowTrades).toHaveLength(0);
+      expect(repo.recoveries).toHaveLength(1);
+    }
+    // Null held entry price: remainder PnL would anchor on the exit.
+    {
+      const { result, repo, killSwitch } = await runVariant(
+        {},
+        { entryPrice: null },
+      );
+      expect(result.action).toBe("hold");
+      expect(result.note).toContain("unparseable");
+      expect(killSwitch.engaged).toBe(true);
+      expect(repo.flowTrades).toHaveLength(0);
+      expect(repo.recoveries).toHaveLength(1);
+    }
+    // Engine-generated LONG zero stop: entry 100, ATR 80 → 100 − 100 ≤ 0.
+    {
+      const { repo } = await runVariant({}, { stopPrice: 0, atr: 80 });
+      expect(repo.flowTrades).toHaveLength(1);
+      expect(repo.recoveries).toHaveLength(0);
+      expect(repo.state?.stopPrice).toBe(0);
+      expect(repo.state?.qty).toBeCloseTo(0.5, 6);
+    }
+    // Zero stop the engine could NOT produce (ATR 8 → stop would be 90).
+    {
+      const { result, repo, killSwitch } = await runVariant(
+        {},
+        { stopPrice: 0, atr: 8 },
+      );
+      expect(result.action).toBe("hold");
+      expect(result.note).toContain("unparseable");
+      expect(killSwitch.engaged).toBe(true);
+      expect(repo.flowTrades).toHaveLength(0);
+      expect(repo.recoveries).toHaveLength(1);
+    }
+    // Zero stop on a SHORT held state: engine derives entry + 1.25·ATR.
+    {
+      const { result, repo, killSwitch } = await runVariant(
+        { side: "SHORT" },
+        { side: "SHORT", stopPrice: 0, atr: 80 },
+      );
+      expect(result.action).toBe("hold");
+      expect(result.note).toContain("unparseable");
+      expect(killSwitch.engaged).toBe(true);
+      expect(repo.flowTrades).toHaveLength(0);
+      expect(repo.recoveries).toHaveLength(1);
+    }
+  });
+
   // Review 6309269704 #15: a recovery payload whose trade belongs to a
   // different symbol than the recovery key must fail closed — no ledger
   // write for the foreign symbol, no flatten/state write for this one.

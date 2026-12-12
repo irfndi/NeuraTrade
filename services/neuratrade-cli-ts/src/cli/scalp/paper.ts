@@ -75,6 +75,8 @@ import {
 } from "../../paper-trading/ladder-engine.js";
 import {
   allocateLadderPortfolioCapital,
+  ladderCombinedOpeningCash,
+  missingLadderBookedMembers,
   planLadderPortfolioRebalance,
   type LadderRebalancePlan,
   summarizeLadderPortfolio,
@@ -1984,6 +1986,35 @@ function paperTradeProgram(args: PaperTradeArgs) {
     // maxPositionPct). 0 disables; default every 24h.
     const ladderRebalanceMs = ladderRebalanceIntervalMs();
     const ladderLiveCapital = new Map<string, number>();
+    // Last BOOKED capital per member (review 6309770193 #8/B): seeded
+    // from persisted member ladder state so the combined opening-cash
+    // baseline is the cash the partitions actually hold at day start,
+    // not configured --capital. Updated ONLY on booked results (never
+    // deleted on a skip — the pre-skip booked balance IS the opening
+    // cash); ladderLiveCapital below is the rebalance map, which DOES
+    // drop a skipped member so no stale capital refreshes the plan (#3/H).
+    const ladderBookedCapital = new Map<string, Decimal>();
+    for (const row of ladderPortfolioRows) {
+      const persisted = yield* paperRepo
+        .getLadderState(
+          resolveFuturesMarketExchange(
+            row.entry.exchange ?? args.exchange,
+            true,
+          ),
+          row.entry.symbol,
+          args.timeframe,
+        )
+        .pipe(Effect.orElseSucceed(() => null));
+      ladderBookedCapital.set(
+        row.key,
+        persisted?.capital ??
+          ladderPortfolio.allocations.get(row.key) ??
+          money(args.capital),
+      );
+    }
+    // Members with a booked result in the CURRENT sweep (#2/H): the
+    // account summary is deferred until every expected member books.
+    const ladderBookedThisSweep = new Set<string>();
     let ladderRebalancePlan: ReadonlyMap<string, LadderRebalancePlan> =
       new Map();
     let ladderRebalanceAt = 0;
@@ -2254,13 +2285,28 @@ function paperTradeProgram(args: PaperTradeArgs) {
         fundingRatePct8h: args.fundingRatePct8h,
         maintenanceMarginRate: args.maintenanceMarginRatePct / 100,
         replayBars: args.replayBars > 0 ? args.replayBars : undefined,
-        // Review 6309269704 #2: a watchlist partition's daily-loss
-        // denominator is the COMBINED account capital (args.capital =
-        // sum of all partitions), because the scoped ladder PnL/breaker
-        // reads sum every partition. Single-symbol runs omit it (the
-        // partition is the whole account).
+        // Review 6309269704 #2 + 6309770193 #1/#8: a watchlist
+        // partition's daily-loss denominator is the COMBINED opening
+        // cash across partitions (sum of last-booked member balances,
+        // NOT configured args.capital), because the per-watchlist
+        // scoped PnL/breaker reads sum every partition. The pool is
+        // per-watchlist ("ladder-wl:<portfolioId>") so two watchlists
+        // in one DB never share an anchor/PnL. Single-symbol runs omit
+        // both (the partition is the whole account).
         combinedDailyBaselineCapital:
-          allocatedCapital !== undefined ? args.capital : undefined,
+          allocatedCapital !== undefined
+            ? (
+                ladderCombinedOpeningCash(
+                  ladderPortfolio.keys,
+                  ladderBookedCapital,
+                  ladderPortfolio.allocations,
+                ) ?? money(args.capital)
+              ).toNumber()
+            : undefined,
+        dailyLossPool:
+          allocatedCapital !== undefined && ladderPortfolioId !== undefined
+            ? `ladder-wl:${ladderPortfolioId}`
+            : undefined,
         forwardOnly: args.live || args.shadow === true,
         isLive: args.live,
         productType,
@@ -2468,8 +2514,17 @@ function paperTradeProgram(args: PaperTradeArgs) {
         // the portfolio (reviews 6299861620/6309269704): typed
         // bookingStatus from the engine — not a note substring — so
         // partial-exit and malformed-recovery holds are excluded too.
-        if (ladderResult.bookingStatus === "unbooked") return;
+        // Review 6309770193 #3/H: also evict the member from the
+        // rebalance live-capital map — its previous entry is stale, and
+        // a due refresh must defer (coverage missing) instead of
+        // sizing siblings off the old balance.
+        if (ladderResult.bookingStatus === "unbooked") {
+          ladderLiveCapital.delete(input.entryKey);
+          return;
+        }
         ladderLiveCapital.set(input.entryKey, ladderResult.capital);
+        ladderBookedCapital.set(input.entryKey, money(ladderResult.capital));
+        ladderBookedThisSweep.add(input.entryKey);
         // Call through the repo object — extracting the method unbound loses `this.db`.
         yield* paperRepo.saveLadderPortfolioMember({
           portfolioId: ladderPortfolioId,
@@ -2527,6 +2582,20 @@ function paperTradeProgram(args: PaperTradeArgs) {
         ) {
           return;
         }
+        // Review 6309770193 #2/H: never publish a partial member total
+        // as the account summary. A member skipped/unbooked/fetch-failed
+        // this sweep has no booked row for this sweep, so the summary
+        // (and its printed total) defers until a complete sweep.
+        const missing = missingLadderBookedMembers(
+          ladderPortfolio.keys,
+          ladderBookedThisSweep,
+        );
+        if (missing.length > 0) {
+          yield* Console.warn(
+            `[${new Date().toISOString()}] PORTFOLIO ${ladderPortfolioId} SUMMARY DEFERRED: ${missing.length}/${ladderPortfolio.keys.length} member(s) unbooked this sweep (${missing.join(", ")})`,
+          );
+          return;
+        }
         const members =
           yield* paperRepo.listLadderPortfolioMembers(ladderPortfolioId);
         const previous =
@@ -2562,6 +2631,7 @@ function paperTradeProgram(args: PaperTradeArgs) {
           : new Set<string>(
               READINESS_COHORT_CANDIDATES.map((candidate) => candidate.symbol),
             );
+        ladderBookedThisSweep.clear();
         for (const line of ladderRefreshRebalancePlan()) {
           yield* Console.log(line);
         }

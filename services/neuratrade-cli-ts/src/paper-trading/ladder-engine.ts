@@ -186,6 +186,16 @@ export interface LadderPaperTradingOptions {
    * (single-symbol runs) = the partition IS the account.
    */
   readonly combinedDailyBaselineCapital?: number;
+  /**
+   * Daily-loss pool identity (review 6309770193 #1): the baseline anchor,
+   * daily PnL and trade count are scoped HERE, not the shared "ladder"
+   * pool, so two watchlists in one DB on the same UTC day never share an
+   * anchor or PnL total. The CLI passes "ladder-wl:<portfolioId>" for
+   * watchlists (member set encoded in the id — see repository
+   * ladderPoolMembers). Unset (single-symbol runs) derives the
+   * per-partition pool "ladder:<exchange>:<symbol>:<timeframe>".
+   */
+  readonly dailyLossPool?: string;
 }
 
 /** Milliseconds per candle for the given timeframe (default 15m). */
@@ -289,6 +299,14 @@ function ladderCombinedBaseline(
   return options.combinedDailyBaselineCapital !== undefined
     ? money(options.combinedDailyBaselineCapital)
     : undefined;
+}
+
+/** Daily-loss pool for this partition (review 6309770193 #1). */
+function ladderDailyLossPool(options: LadderPaperTradingOptions): string {
+  return (
+    options.dailyLossPool ??
+    `ladder:${options.exchange}:${options.symbol}:${options.timeframe}`
+  );
 }
 
 /** Internal mutable working state mirroring the backtest's loop variables. */
@@ -1527,19 +1545,25 @@ function executeLadderFillLive(
       1,
       ladderRungQty(w.capital, options, fillPrice).leverage,
     );
-    // One date + the "ladder" pool for count, PnL and baseline alike
-    // (findings 8/11): the ladder guard previously read the aggregate
-    // (paper+grid+flow) against the ladder baseline while its own
-    // ladder ledger was excluded from the total.
+    // One date + this watchlist's pool for count, PnL and baseline alike
+    // (findings 8/11, review 6309770193 #1): the ladder guard previously
+    // read the aggregate (paper+grid+flow) against the ladder baseline
+    // while its own ladder ledger was excluded from the total; the pool
+    // is now per-watchlist so sibling watchlists never share the anchor
+    // or the PnL either.
     const iterationDate = new Date();
+    const dailyPool = ladderDailyLossPool(options);
     const tradesTodayCount = yield* repo.countTradesForDate(
       iterationDate,
-      "ladder",
+      dailyPool,
     );
     // Fail closed (#4): a failed scoped PnL/count/baseline read aborts
     // the entry (the bar rolls back in the caller) — zero is only for a
-    // successful read that reports no realized PnL.
-    const todayPnl = yield* repo.getTodayRealizedPnl(iterationDate, "ladder");
+    // successful read that reports no realized PnL. The iteration-level
+    // pre-check (guardLadderIteration) normally catches this BEFORE the
+    // bar loop so held-rung stops still execute this iteration (#3/C);
+    // this remains the backstop for a read that breaks between the two.
+    const todayPnl = yield* repo.getTodayRealizedPnl(iterationDate, dailyPool);
     yield* riskGuard.check({
       isLive: true,
       capital: toNumber(w.capital),
@@ -1548,7 +1572,7 @@ function executeLadderFillLive(
         yield* repo.getStartOfDayCapital(
           iterationDate,
           ladderCombinedBaseline(options) ?? w.capital,
-          "ladder",
+          dailyPool,
         ),
       ),
       dailyRealizedPnl: toNumber(todayPnl),
@@ -1908,11 +1932,18 @@ function forceReseedLadderState(
     const trades = events.closes.map((close) =>
       ladderTradeFromClose(options, close),
     );
+    // Same combined baseline + pool as the ordinary close path (review
+    // 6309770193 #2/#6): a force-reseed close that is the day's first
+    // close anchors the day with the combined opening cash, not this
+    // partition's capitalBefore.
     yield* repo.recordLadderClose(
       state,
       trades,
       w.capital.minus(previous.capital),
       `ladder:${trades.map((t) => t.id).join("|")}`,
+      undefined,
+      ladderCombinedBaseline(options),
+      ladderDailyLossPool(options),
     );
     return {
       state,
@@ -2068,16 +2099,35 @@ function describeCloseFailure(
   return undefined;
 }
 
+/**
+ * entriesBlocked for the bar machine (#3/C): breaker/drain OR a failed
+ * entry-read probe suppresses seeding/fills while held-rung exits
+ * still evaluate and execute.
+ */
+function ladderEntriesBlocked(
+  guard: LadderGuardResult,
+  drainBlocked: boolean,
+): boolean {
+  return (
+    guard.breakerOpen || drainBlocked || guard.entryReadFailure !== undefined
+  );
+}
+
 interface LadderGuardResult {
   readonly early: LadderPaperIterationResult | null;
   readonly breakerOpen: boolean;
+  /** Scoped daily PnL/count/baseline read failure (review 6309770193
+   *  #3/C): new entries are blocked this iteration, but filled-rung
+   *  exits still evaluate — the bar machine receives entriesBlocked
+   *  instead of the executor aborting before any close is sent. */
+  readonly entryReadFailure?: string;
 }
 
 function guardLadderIteration(
   options: LadderPaperTradingOptions,
   state: LadderPaperState,
   w: WorkingState,
-  _repo: PaperTradingRepositoryService,
+  repo: PaperTradingRepositoryService,
   services: LadderOptionalServices,
 ): Effect.Effect<LadderGuardResult, CircuitBreakerError | KillSwitchError> {
   return Effect.gen(function* () {
@@ -2090,9 +2140,52 @@ function guardLadderIteration(
         breakerOpen: false,
       };
     }
+    // Entry-read pre-check (#3/C): probe the same scoped count/PnL/
+    // baseline reads the live fill guard performs, BEFORE the bar loop.
+    // A failure blocks seeding/fills via entriesBlocked while held-rung
+    // stops/targets still evaluate and execute this iteration — the
+    // executor used to discover the failure mid-bar and abort before
+    // any close, and the rollback then advanced the candle cursor past
+    // the unprocessed stop.
+    let entryReadFailure: string | undefined;
+    if (options.isLive === true) {
+      const probeDate = new Date();
+      const dailyPool = ladderDailyLossPool(options);
+      const countProbe = yield* repo
+        .countTradesForDate(probeDate, dailyPool)
+        .pipe(Effect.result);
+      const pnlProbe = yield* repo
+        .getTodayRealizedPnl(probeDate, dailyPool)
+        .pipe(Effect.result);
+      const baselineProbe = yield* repo
+        .getStartOfDayCapital(
+          probeDate,
+          ladderCombinedBaseline(options) ?? w.capital,
+          dailyPool,
+        )
+        .pipe(Effect.result);
+      for (const probe of [countProbe, pnlProbe, baselineProbe]) {
+        if (probe._tag === "Failure") {
+          entryReadFailure = probe.failure.reason;
+          break;
+        }
+      }
+    }
     const breakerOpen =
       Option.isSome(services.circuitBreaker) &&
       (yield* services.circuitBreaker.value.isOpen());
+    if (entryReadFailure !== undefined && openRungCount(w) === 0) {
+      // Flat: nothing to manage, hold outright (entry fail-closed).
+      return {
+        early: ladderHoldResult(
+          state,
+          `ladder held: entry daily-risk read failed (${entryReadFailure}) — new entries blocked`,
+          w,
+        ),
+        breakerOpen,
+        entryReadFailure,
+      };
+    }
     if (breakerOpen && openRungCount(w) === 0) {
       // Flat: nothing to manage, so hold outright. With rungs open the
       // breakerOpen flag rides into advanceLadderBar instead (finding 2):
@@ -2104,6 +2197,7 @@ function guardLadderIteration(
       return {
         early: ladderHoldResult(state, "ladder held: circuit breaker open", w),
         breakerOpen,
+        entryReadFailure,
       };
     }
     if (options.isLive === true) {
@@ -2116,11 +2210,12 @@ function guardLadderIteration(
             w,
           ),
           breakerOpen,
+          entryReadFailure,
         };
       }
     }
     const orphan = yield* guardOrphanPosition(options, state, w, services);
-    return { early: orphan, breakerOpen };
+    return { early: orphan, breakerOpen, entryReadFailure };
   });
 }
 
@@ -2228,6 +2323,7 @@ function recordLadderCloseWithRetry(
   _failReason: string,
   recoveryId?: string | readonly string[],
   baselineCapital?: Decimal,
+  pool?: string,
 ): Effect.Effect<
   readonly BreakerNotificationPending[] | null,
   KillSwitchError
@@ -2245,6 +2341,7 @@ function recordLadderCloseWithRetry(
           notificationId,
           recoveryId,
           baselineCapital,
+          pool,
         )
         .pipe(Effect.result);
       if (saved._tag === "Success") return saved.success;
@@ -2266,6 +2363,12 @@ interface LadderRecoveryPayload {
   readonly trades: readonly LadderPaperTrade[];
   readonly breakerPnl: Decimal;
   readonly notificationId: string;
+  /** Dated combined opening-cash baseline captured at retain time
+   *  (review 6309770193 #2/#8): replay must anchor the close's UTC day
+   *  with THIS value, not a later day's recomputed sum. */
+  readonly baselineCapital?: Decimal;
+  /** Per-watchlist daily-loss pool captured at retain time (#1). */
+  readonly dailyLossPool?: string;
 }
 
 function serializeLadderRecovery(
@@ -2273,6 +2376,10 @@ function serializeLadderRecovery(
   trades: readonly LadderPaperTrade[],
   breakerPnl: Decimal,
   notificationId: string,
+  extras?: {
+    readonly baselineCapital?: Decimal;
+    readonly dailyLossPool?: string;
+  },
 ): string {
   return JSON.stringify({
     kind: "ladder-close",
@@ -2297,6 +2404,8 @@ function serializeLadderRecovery(
     })),
     breakerPnl: breakerPnl.toString(),
     notificationId,
+    baselineCapital: extras?.baselineCapital?.toString(),
+    dailyLossPool: extras?.dailyLossPool,
   });
 }
 
@@ -2420,6 +2529,8 @@ const ladderRecoverySchema = S.Struct({
   trades: S.Array(ladderRecoveryTradeSchema),
   breakerPnl: ladderDecimalText,
   notificationId: ladderNonEmpty,
+  baselineCapital: S.optional(ladderDecimalText),
+  dailyLossPool: S.optional(ladderNonEmpty),
 });
 
 type LadderRecoveryDecoded = typeof ladderRecoverySchema.Type;
@@ -2564,6 +2675,8 @@ function parseLadderRecovery(payload: string): LadderRecoveryPayload | null {
       })),
       breakerPnl: money(raw.breakerPnl),
       notificationId: raw.notificationId,
+      baselineCapital: decOrUndef(raw.baselineCapital),
+      dailyLossPool: raw.dailyLossPool,
     };
   } catch {
     return null;
@@ -2571,7 +2684,16 @@ function parseLadderRecovery(payload: string): LadderRecoveryPayload | null {
 }
 
 /** Replay persisted venue-confirmed ladder closes locally (no venue order).
- *  Returns booked count, or a failure note to hold on (close unbooked). */
+ *  Returns booked count, or a failure note to hold on (close unbooked).
+ *
+ *  Review 6309770193 #4/D: a COMPLETED batch recovery (multi-trade,
+ *  notificationId carries "|") replays BEFORE its per-rung snapshots —
+ *  the per-rung payloads hold pre-bar state (e.g. pause 0) while the
+ *  batch holds the authoritative post-bar state (pause 3). Replaying
+ *  per-rung rows first booked their trades, after which the batch row
+ *  was consumed as already-booked without restoring its state. The
+ *  batch transaction now also consumes every covered per-rung row;
+ *  per-rung rows replay only when no completed batch covers them. */
 function replayLadderConfirmedCloseRecoveries(
   repo: PaperTradingRepositoryService,
   options: LadderPaperTradingOptions,
@@ -2587,15 +2709,19 @@ function replayLadderConfirmedCloseRecoveries(
       options.exchange,
       options.symbol,
     );
-    let booked = 0;
+    // Parse everything first (fail closed before booking anything): a
+    // malformed row anywhere in the set latches the kill switch and is
+    // retained, exactly as the sequential replay behaved.
+    const entries: Array<{
+      readonly id: string;
+      readonly parsed: LadderRecoveryPayload;
+    }> = [];
     for (const recovery of recoveries) {
       const parsed = parseLadderRecovery(recovery.payload);
       if (parsed === null) {
         yield* Effect.logWarning(
           `[ladder] confirmed-close recovery ${recovery.id} is unparseable; failing closed`,
         );
-        // Loud failure (finding 4): latch the kill switch, retain the
-        // row for inspection — a malformed payload is never booked.
         if (Option.isSome(services.killSwitch)) {
           yield* services.killSwitch.value.engage(
             `ladder confirmed-close recovery ${recovery.id} is malformed; manual reconciliation required`,
@@ -2606,13 +2732,41 @@ function replayLadderConfirmedCloseRecoveries(
           failureNote: `confirmed-close recovery ${recovery.id} is unparseable — manual reconciliation required`,
         };
       }
+      entries.push({ id: recovery.id, parsed });
+    }
+    const isBatch = (e: (typeof entries)[number]): boolean =>
+      e.parsed.trades.length > 1 || e.parsed.notificationId.includes("|");
+    const ordered = [
+      ...entries.filter(isBatch),
+      ...entries.filter((e) => !isBatch(e)),
+    ];
+    const consumed = new Set<string>();
+    let booked = 0;
+    for (const entry of ordered) {
+      if (consumed.has(entry.id)) continue;
+      const { parsed } = entry;
       // Timeframe ownership (finding 9 analogue): never write another
       // timeframe engine's snapshot into this engine's state row.
       if (parsed.state.timeframe !== options.timeframe) {
         yield* Effect.logWarning(
-          `[ladder] confirmed-close recovery ${recovery.id} belongs to timeframe ${parsed.state.timeframe}, not ${options.timeframe}; leaving it for its owner`,
+          `[ladder] confirmed-close recovery ${entry.id} belongs to timeframe ${parsed.state.timeframe}, not ${options.timeframe}; leaving it for its owner`,
         );
         continue;
+      }
+      // A completed batch consumes its covered per-rung rows in the same
+      // transaction; compute coverage from the parsed trade-id sets.
+      const coveredIds: string[] = [];
+      if (isBatch(entry)) {
+        const batchTradeIds = new Set(parsed.trades.map((t) => t.id));
+        for (const other of entries) {
+          if (other.id === entry.id || isBatch(other)) continue;
+          if (
+            other.parsed.trades.every((t) => batchTradeIds.has(t.id)) &&
+            other.parsed.state.timeframe === options.timeframe
+          ) {
+            coveredIds.push(other.id);
+          }
+        }
       }
       const committed = yield* recordLadderCloseWithRetry(
         repo,
@@ -2622,20 +2776,22 @@ function replayLadderConfirmedCloseRecoveries(
         parsed.breakerPnl,
         parsed.notificationId,
         "ladder confirmed close still cannot be booked",
-        recovery.id,
-        ladderCombinedBaseline(options),
+        [entry.id, ...coveredIds],
+        parsed.baselineCapital ?? ladderCombinedBaseline(options),
+        parsed.dailyLossPool ?? ladderDailyLossPool(options),
       );
       if (committed === null) {
         if (Option.isSome(services.killSwitch)) {
           yield* services.killSwitch.value.engage(
-            `confirmed ladder close ${recovery.id} still cannot be booked; recovery retained`,
+            `confirmed ladder close ${entry.id} still cannot be booked; recovery retained`,
           );
         }
         return {
           booked: 0,
-          failureNote: `confirmed ladder close ${recovery.id} still cannot be booked; recovery retained, close unbooked — kill switch engaged`,
+          failureNote: `confirmed ladder close ${entry.id} still cannot be booked; recovery retained, close unbooked — kill switch engaged`,
         };
       }
+      for (const id of coveredIds) consumed.add(id);
       booked++;
     }
     return { booked };
@@ -3099,6 +3255,10 @@ function executeLadderLiveEvents(
               [trade],
               trade.pnl,
               notificationId,
+              {
+                baselineCapital: ladderCombinedBaseline(options),
+                dailyLossPool: ladderDailyLossPool(options),
+              },
             ),
             createdAt: new Date().toISOString(),
           })
@@ -3197,7 +3357,18 @@ function executeLadderLiveEvents(
       };
     }
     rollbackWorkingState(w, cloneWorking(snapshot));
-    const rolledState = workingToState(options, w, last.timestamp, state);
+    // A repository read failure at the executor backstop (#3/C) must NOT
+    // advance the candle cursor: the bar's stops were never processed,
+    // so the next iteration reprocesses the same bar (the pre-check
+    // above then blocks entries while the stops execute).
+    const rolledState = workingToState(
+      options,
+      w,
+      outcome.failure instanceof PaperTradingRepositoryError
+        ? state.lastTimestamp
+        : last.timestamp,
+      state,
+    );
     // Same durability rule as the success path: a rollback write that cannot
     // land must latch, not throw a bare error out of the iteration.
     const rolled = yield* saveLadderStateWithRetry(
@@ -3396,6 +3567,10 @@ function persistLadderFailedCloseRecovery(
             trades,
             breakerPnl,
             notificationId,
+            {
+              baselineCapital: ladderCombinedBaseline(options),
+              dailyLossPool: ladderDailyLossPool(options),
+            },
           ),
           createdAt: new Date().toISOString(),
         })
@@ -3570,7 +3745,7 @@ export function runLadderPaperTradingIteration(
       services,
     );
     if (guard.early) return guard.early;
-    const breakerOpen = guard.breakerOpen || drainBlocked;
+    const breakerOpen = ladderEntriesBlocked(guard, drainBlocked);
 
     const trendSeries =
       (options.trendFilterPeriod ?? 0) > 0
@@ -3643,6 +3818,7 @@ export function runLadderPaperTradingIteration(
         // (#7) — until it commits they remain the replay evidence.
         liveRecoveryIds,
         ladderCombinedBaseline(options),
+        ladderDailyLossPool(options),
       );
       if (committed === null) {
         return yield* persistLadderFailedCloseRecovery(

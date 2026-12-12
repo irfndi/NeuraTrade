@@ -10,6 +10,7 @@ import type {
 import type {
   GridPaperState,
   GridPaperTrade,
+  LadderPaperState,
   LadderPaperTrade,
   PaperPosition,
 } from "./types.js";
@@ -2430,6 +2431,15 @@ describe("PaperTradingRepositorySQLite", () => {
         )
       ).toString(),
     ).toBe("100");
+    // Review 6309770193 (G): the DEFAULT pool is "paper" too — a pool-less
+    // read must find the migrated row instead of returning the fallback.
+    expect(
+      (
+        await Effect.runPromise(
+          repository.getStartOfDayCapital(day, money("110")),
+        )
+      ).toString(),
+    ).toBe("100");
     const defaultRows = (
       db
         .query(
@@ -2863,6 +2873,135 @@ describe("PaperTradingRepositorySQLite", () => {
         )
       ).toString(),
     ).toBe("1000");
+    db.close();
+  });
+
+  // Review 6309770193 #1 (A): two ladder watchlists in one DB on the same
+  // UTC day must not share an anchor or a PnL/count total. Each
+  // "ladder-wl:<portfolioId>" pool anchors at its own combined opening
+  // cash and sums only its member partitions; the legacy bare "ladder"
+  // pool still sums every ladder trade (direct callers/tests).
+  it("scopes ladder day anchor, PnL and count per watchlist pool", async () => {
+    const db = new Database(":memory:");
+    const repository = new PaperTradingRepositorySQLite(db);
+    await Effect.runPromise(repository.ensureTables());
+    const poolA =
+      "ladder-wl:ladder:bybit-futures:15m:1000:bybit-futures:BTC/USDT:USDT:15m,bybit-futures:ETH/USDT:USDT:15m";
+    const poolB =
+      "ladder-wl:ladder:bybit-futures:15m:500:bybit-futures:SOL/USDT:USDT:15m";
+    const closedAt = new Date("2026-08-20T00:15:00.000Z");
+    const mkTrade = (
+      id: string,
+      symbol: string,
+      pnl: string,
+      capitalBefore: string,
+    ): LadderPaperTrade => ({
+      id,
+      exchange: "bybit-futures",
+      symbol,
+      timeframe: "15m",
+      side: "long",
+      rungIndex: 1,
+      entryPrice: money("100"),
+      exitPrice: money("95"),
+      capitalBefore: money(capitalBefore),
+      capitalAfter: money(String(Number(capitalBefore) + Number(pnl))),
+      pnl: money(pnl),
+      pnlPct: money("-2.4"),
+      exitReason: "stop",
+      openedAt: new Date("2026-08-20T00:00:00.000Z"),
+      closedAt,
+    });
+    const stateFor = (symbol: string): LadderPaperState => ({
+      ...freshLadderState({
+        exchange: "bybit-futures",
+        symbol,
+        timeframe: "15m",
+        rungs: 2,
+        gridStepPct: 1,
+        gridMaxGrids: 5,
+        gridPauseAfterLossBars: 0,
+        feePct: 0.05,
+        slippageBps: 0,
+        initialCapital: 500,
+        trendFilterPeriod: 0,
+        leverage: 1,
+      }),
+      lastTimestamp: closedAt,
+      updatedAt: closedAt,
+    });
+    // Watchlist A ($1,000 combined): BTC loss -12, ETH loss -3.
+    await Effect.runPromise(
+      repository.recordLadderClose(
+        stateFor("BTC/USDT:USDT"),
+        [mkTrade("wl-a-btc", "BTC/USDT:USDT", "-12", "500")],
+        money("-12"),
+        "ladder:wl-a-btc",
+        undefined,
+        money("1000"),
+        poolA,
+      ),
+    );
+    await Effect.runPromise(
+      repository.recordLadderClose(
+        stateFor("ETH/USDT:USDT"),
+        [mkTrade("wl-a-eth", "ETH/USDT:USDT", "-3", "500")],
+        money("-3"),
+        "ladder:wl-a-eth",
+        undefined,
+        money("1000"),
+        poolA,
+      ),
+    );
+    // Watchlist B ($500, same day): SOL loss -1.
+    await Effect.runPromise(
+      repository.recordLadderClose(
+        stateFor("SOL/USDT:USDT"),
+        [mkTrade("wl-b-sol", "SOL/USDT:USDT", "-1", "500")],
+        money("-1"),
+        "ladder:wl-b-sol",
+        undefined,
+        money("500"),
+        poolB,
+      ),
+    );
+    expect(
+      (
+        await Effect.runPromise(repository.getTodayRealizedPnl(closedAt, poolA))
+      ).toString(),
+    ).toBe("-15");
+    expect(
+      (
+        await Effect.runPromise(repository.getTodayRealizedPnl(closedAt, poolB))
+      ).toString(),
+    ).toBe("-1");
+    expect(
+      (
+        await Effect.runPromise(
+          repository.getTodayRealizedPnl(closedAt, "ladder"),
+        )
+      ).toString(),
+    ).toBe("-16");
+    expect(
+      await Effect.runPromise(repository.countTradesForDate(closedAt, poolA)),
+    ).toBe(2);
+    expect(
+      await Effect.runPromise(repository.countTradesForDate(closedAt, poolB)),
+    ).toBe(1);
+    expect(
+      (
+        await Effect.runPromise(
+          repository.getStartOfDayCapital(closedAt, money("488"), poolA),
+        )
+      ).toString(),
+    ).toBe("1000");
+    expect(
+      (
+        await Effect.runPromise(
+          repository.getStartOfDayCapital(closedAt, money("499"), poolB),
+        )
+      ).toString(),
+    ).toBe("500");
     db.close();
   });
 

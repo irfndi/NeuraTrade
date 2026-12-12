@@ -103,6 +103,44 @@ export function planLadderPortfolioRebalance(
   return plans;
 }
 
+/**
+ * Expected members with no BOOKED result this sweep (review 6309770193
+ * #2/H): a skipped/unbooked/fetch-failed member must defer the account
+ * summary — summing only the members that did book would publish a
+ * partial member total as the account total.
+ */
+export function missingLadderBookedMembers(
+  expectedKeys: readonly string[],
+  bookedKeys: ReadonlySet<string>,
+): string[] {
+  return expectedKeys.filter((key) => !bookedKeys.has(key));
+}
+
+/**
+ * Combined watchlist opening cash (review 6309770193 #8/B): the sum of
+ * each partition's last BOOKED capital (seeded from persisted member
+ * state at startup, updated only on booked results), falling back to
+ * the partition allocation for a member that has never booked. This —
+ * not the configured --capital — is the day's loss denominator once
+ * the watchlist has traded: a watchlist that entered the day at $800
+ * anchors at $800 even if it was configured at $1,000.
+ */
+export function ladderCombinedOpeningCash(
+  expectedKeys: readonly string[],
+  bookedCapital: ReadonlyMap<string, Decimal | number>,
+  allocations: ReadonlyMap<string, Decimal>,
+): Decimal | undefined {
+  if (expectedKeys.length === 0) return undefined;
+  let total = money(0);
+  for (const key of expectedKeys) {
+    const booked = bookedCapital.get(key);
+    total = total.plus(
+      booked !== undefined ? money(booked) : (allocations.get(key) ?? money(0)),
+    );
+  }
+  return total;
+}
+
 /** Aggregate member partitions into the account-level realized/equity mark. */
 export function summarizeLadderPortfolio(
   portfolioId: string,

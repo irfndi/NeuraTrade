@@ -1447,6 +1447,58 @@ describe("grid paper engine", () => {
     expect(killReason).toBe("");
   });
 
+  // Review 6309770193 #4/E: a live fill whose local state-save failed
+  // leaves side:null/killed:false while the venue holds the position
+  // and the global switch is engaged. The guard must NOT short-circuit
+  // before reconciliation — the venue position is adopted (and saved)
+  // first, then the kill switch blocks entries.
+  it("adopts a live venue position even while the kill switch is engaged", async () => {
+    const repo = new InMemoryPaperRepository();
+    const { adapter, orders } = makeTrackingFuturesAdapter();
+    const exchangePosition: FuturesPosition = {
+      symbol: "ETH/USDT",
+      side: "short",
+      productType: "USDT-FUTURES",
+      marginMode: "isolated",
+      leverage: 1,
+      quantity: money("0.01"),
+      available: money("0.01"),
+      entryPrice: money(1000),
+      marginCoin: "USDT",
+    };
+    const adoptAdapter: FuturesExchangeAdapterService = {
+      ...adapter,
+      getPosition: () => Effect.succeed(exchangePosition),
+    };
+    const killSwitch: KillSwitchService = {
+      isEngaged: () => Effect.succeed(true),
+      getReason: () => Effect.succeed("operator stop"),
+      engage: () => Effect.void,
+      disengage: () => Effect.void,
+    };
+
+    const result = await runWithRepo(
+      makeOptions({ isLive: true }),
+      repo,
+      makeCandles(20, 1000, "oscillate"),
+      adoptAdapter,
+      makeRiskGuard(),
+      makeCircuitBreaker(),
+      killSwitch,
+    );
+
+    // Entries stay blocked, but reconciliation ran first: the venue
+    // position was adopted and persisted instead of skipped.
+    expect(result.action).toBe("hold");
+    expect(result.note).toContain("KILL SWITCH ENGAGED");
+    expect(orders).toHaveLength(0);
+    const state = await Effect.runPromise(
+      repo.getGridState("binance", "ETH/USDT", "15m"),
+    );
+    expect(state?.side).toBe("short");
+    expect(state?.entryFillSource).toBe("adopted");
+  });
+
   it("adopts the exchange position when placeOrder loses the fill confirmation", async () => {
     // Regression 2026-08-10: a place-order ack succeeded but the adapter's
     // fill poll failed, so no OPENED state was persisted and the position
