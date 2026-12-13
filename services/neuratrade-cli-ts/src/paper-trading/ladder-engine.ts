@@ -311,7 +311,7 @@ export interface LadderCloseEvent {
   readonly pnl: string;
   readonly pnlPct: string;
   readonly entryTimestamp: number;
-  readonly closedTimestamp: number;
+  closedTimestamp: number;
   /** The rung's persisted filledQty — the exact size the close must send. */
   readonly qty?: number;
   /** Exact Decimal text of the held quantity (review 6316236166):
@@ -342,6 +342,18 @@ export interface LadderCloseEvent {
    *  rung (review 6319523445 #2) so a later partial fill recorded
    *  from this close stamps its own candle. */
   readonly partialCloseTriggerTimestamp?: number;
+  /** Verified original-order delta carried into dispatch (review
+   *  6320924732 #2): standalone reconciliation (or the executor's
+   *  pre-sort resolution) already proved this delta, so the close
+   *  step must not look the same terminal order up again — a second
+   *  lookup failure would otherwise abort later independent exits.
+   *  `null` means resolved with no delta past the checkpoint. */
+  carriedReconciledDelta?: LadderReconciledPartialDelta | null;
+  /** Inconclusive original-order lookup carried into dispatch
+   *  (review 6320924732 #3): the close step goes pending on this
+   *  reason without a replacement order and without aborting the
+   *  remaining independent exits. */
+  carriedReconcileFailure?: string;
   /**
    * Confirmed venue evidence for a LIVE rung. `entryFee`/`entryOrderId` are
    * carried from the rung (set when its entry fill was confirmed) so the
@@ -611,6 +623,20 @@ function ladderPriorPartialEvidence(source: {
     component: ladderSignedDecimalOrZero(source.partialExitComponentExact),
     fee: ladderSignedDecimalOrZero(source.partialExitFeeExact),
   };
+}
+
+/** Representable epoch-ms timestamp (review 6320924732 #6): finite,
+ *  positive, and an exact valid Date round-trip — `8640000000000001`
+ *  is finite and positive but produces an Invalid Date whose
+ *  `toISOString()` throws during recovery serialization. */
+function isRepresentableEpochMs(ts: number | undefined): ts is number {
+  return (
+    ts !== undefined &&
+    Number.isFinite(ts) &&
+    ts > 0 &&
+    ts <= 8640000000000000 &&
+    new Date(ts).getTime() === ts
+  );
 }
 
 /** True when a rung still carries an unresolved partial exit (review
@@ -2245,6 +2271,7 @@ type LadderOnConfirmedExit = (
   index: number,
   entries: readonly LadderLiveEntry[],
   excludedCloseIndexes: readonly number[],
+  pendingCloseIndexes?: readonly number[],
 ) => Effect.Effect<
   void,
   ExchangeError | RiskError | PaperTradingRepositoryError,
@@ -3484,33 +3511,41 @@ function reconcileStandalonePartialRung(
   w: WorkingState,
   snapshot: WorkingState,
   closes: LadderCloseEvent[],
-  earliestMarker: number | undefined,
-  fallbackClosedTimestamp: number,
   adapter: FuturesExchangeAdapterService,
   productType: FuturesProductType,
-): Effect.Effect<{ readonly holdNote?: string }, never, never> {
+): Effect.Effect<
+  {
+    readonly holdNote?: string;
+    readonly terminalKind?: "fold" | "complete";
+    readonly terminalDelta?: LadderReconciledPartialDelta;
+  },
+  never,
+  never
+> {
   return Effect.gen(function* () {
     // A modeled close for this lifetime reconciles inside its close
     // step (cancel/resting handling and remainder sizing included).
     if (closes.some((c) => rungMatchesCloseLifetime(rung, c))) return {};
+    // The retained order's OWN trigger stamp is the only date this
+    // close may book on (reviews 6320924732 #1/#5/#6): a missing or
+    // unrepresentable stamp stays pending for reconciliation —
+    // never borrow the shared pending-marker set's oldest entry or
+    // another order's candle, which can land on the wrong UTC day.
+    // Rungs with no outstanding order never reach this loop.
+    if (!isRepresentableEpochMs(rung.partialCloseTriggerTimestamp)) {
+      return {
+        holdNote: `outstanding partial close order ${rung.partialCloseOrderId} for ${rung.side} rung ${rung.rungIndex} has no valid trigger timestamp in persisted state — rung held pending for reconciliation with pending marker and cursor unchanged`,
+      };
+    }
     const remaining = ladderPartialRemainingQty(rung);
     if (remaining === undefined) {
       return {
         holdNote: `outstanding partial close order ${rung.partialCloseOrderId} for ${rung.side} rung ${rung.rungIndex} has no usable held remainder in persisted state — rung held unbooked with pending marker and cursor unchanged, manual reconciliation required if this persists`,
       };
     }
-    // This order's OWN triggering candle (review 6319523445 #2):
-    // persisted on the rung at partial-record time. The shared
-    // pending-marker set's oldest entry can belong to an unrelated
-    // earlier close, which would stamp the synthetic close with a
-    // wrong closedAt (and wrong UTC day for daily-loss). Legacy
-    // checkpoints without the stamp keep the marker fallback.
-    const syntheticClosedTimestamp =
-      rung.partialCloseTriggerTimestamp !== undefined &&
-      Number.isFinite(rung.partialCloseTriggerTimestamp) &&
-      rung.partialCloseTriggerTimestamp > 0
-        ? rung.partialCloseTriggerTimestamp
-        : (earliestMarker ?? fallbackClosedTimestamp);
+    // This order's OWN triggering candle (review 6319523445 #2),
+    // validated representable above (review 6320924732 #5/#6).
+    const syntheticClosedTimestamp = rung.partialCloseTriggerTimestamp;
     const probe = ladderCloseFromPartialRung(
       rung,
       options,
@@ -3572,12 +3607,14 @@ function reconcileStandalonePartialRung(
         partialExitFeeExact: prior.fee.plus(delta.fee).toString(),
         ...clearOrderHandle,
       };
-      return {};
+      return { terminalKind: "fold" as const, terminalDelta: delta };
     }
     // The original order filled the whole remainder: book it as a
     // synthetic close through the ordinary completion path. The
-    // close step re-fetches the same terminal order (delta vs the
-    // checkpoint snapshot) and completes with NO replacement order.
+    // verified terminal delta rides ON the synthetic close
+    // (review 6320924732 #2), so the close step completes via the
+    // confirmed-exit checkpoint callback with NO replacement order
+    // and NO second lookup of the same terminal order.
     const closedTimestamp = syntheticClosedTimestamp;
     const insertIndex = closes.findIndex(
       (c) => c.closedTimestamp > closedTimestamp,
@@ -3598,17 +3635,20 @@ function reconcileStandalonePartialRung(
         ? delta.notional.div(delta.qty)
         : money(rung.entryPrice),
     );
-    const synthetic = ladderCloseFromPartialRung(
-      rung,
-      options,
-      closedTimestamp,
-      chainBefore,
-      toNumber(weightedExit),
-      remaining,
-    );
+    const synthetic = {
+      ...ladderCloseFromPartialRung(
+        rung,
+        options,
+        closedTimestamp,
+        chainBefore,
+        toNumber(weightedExit),
+        remaining,
+      ),
+      carriedReconciledDelta: delta,
+    };
     wList.splice(wAt, 1);
     closes.splice(at, 0, synthetic);
-    return {};
+    return { terminalKind: "complete" as const, terminalDelta: delta };
   });
 }
 
@@ -3652,28 +3692,32 @@ function reconcileStandalonePartialRung(
  *  persisting the unresolved rung (independent confirmed exits are
  *  retained by the live executor for booking/replay, as on any
  *  other rolled-back batch). */
+/** One standalone rung's verified terminal delta (review
+ *  6320924732 #2/#4): carried into dispatch — and into the
+ *  entries-blocked re-model — so the order is never looked up a
+ *  second time. */
+interface LadderStandaloneTerminalOutcome {
+  readonly rung: LadderPaperRungState;
+  readonly kind: "fold" | "complete";
+  readonly delta: LadderReconciledPartialDelta;
+}
+
 function reconcileStandaloneOutstandingPartials(
   options: LadderPaperTradingOptions,
-  state: LadderPaperState,
   w: WorkingState,
   snapshot: WorkingState,
   closes: LadderCloseEvent[],
-  evaluatedBarTimestamps: ReadonlySet<number>,
-  fallbackClosedTimestamp: number,
   adapter: FuturesExchangeAdapterService,
   productType: FuturesProductType,
-): Effect.Effect<{ readonly holdNote?: string }, never, never> {
+): Effect.Effect<
+  {
+    readonly holdNote?: string;
+    readonly outcomes: readonly LadderStandaloneTerminalOutcome[];
+  },
+  never,
+  never
+> {
   return Effect.gen(function* () {
-    const cursorBefore = state.lastTimestamp?.getTime();
-    const pendingMarkers = (state.exitOnlyCandles ?? [])
-      .filter(
-        (ts) =>
-          Number.isFinite(ts) &&
-          (cursorBefore === undefined || ts > cursorBefore) &&
-          evaluatedBarTimestamps.has(ts),
-      )
-      .sort((a, b) => a - b);
-    const earliestMarker = pendingMarkers[0];
     const outstanding = [...snapshot.longRungs, ...snapshot.shortRungs].filter(
       (r) => r.filled && r.partialCloseOrderId,
     );
@@ -3683,6 +3727,7 @@ function reconcileStandaloneOutstandingPartials(
     // caller keeps the unresolved rung pending (marker + cursor
     // unchanged) while independent modeled closes dispatch below.
     const holdNotes: string[] = [];
+    const outcomes: LadderStandaloneTerminalOutcome[] = [];
     for (const rung of outstanding) {
       const outcome = yield* reconcileStandalonePartialRung(
         rung,
@@ -3690,15 +3735,120 @@ function reconcileStandaloneOutstandingPartials(
         w,
         snapshot,
         closes,
-        earliestMarker,
-        fallbackClosedTimestamp,
         adapter,
         productType,
       );
       if (outcome.holdNote !== undefined) holdNotes.push(outcome.holdNote);
+      if (
+        outcome.terminalDelta !== undefined &&
+        outcome.terminalKind !== undefined
+      ) {
+        outcomes.push({
+          rung,
+          kind: outcome.terminalKind,
+          delta: outcome.terminalDelta,
+        });
+      }
     }
-    return holdNotes.length === 0 ? {} : { holdNote: holdNotes.join("; ") };
+    return holdNotes.length === 0
+      ? { outcomes }
+      : { outcomes, holdNote: holdNotes.join("; ") };
   });
+}
+
+/** Replay verified standalone terminal outcomes onto an
+ *  entries-blocked re-model (review 6320924732 #4) without any
+ *  second venue lookup: a modeled close covering the rung carries
+ *  the delta into its close step; a completed rung with no modeled
+ *  close gets its synthetic close re-inserted at the trigger
+ *  candle's chronological position; a folded rung keeps the folded
+ *  remainder in the working state. Unresolved rungs are untouched
+ *  (still pending, no replacement sized from them). */
+function applyStandaloneTerminalOutcomes(
+  outcomes: readonly LadderStandaloneTerminalOutcome[],
+  options: LadderPaperTradingOptions,
+  w: WorkingState,
+  snapshot: WorkingState,
+  closes: LadderCloseEvent[],
+): void {
+  for (const outcome of outcomes) {
+    const { rung, delta } = outcome;
+    const modeled = closes.find((c) => rungMatchesCloseLifetime(rung, c));
+    if (modeled !== undefined) {
+      modeled.carriedReconciledDelta = delta;
+      continue;
+    }
+    const remaining = ladderPartialRemainingQty(rung);
+    if (remaining === undefined) continue;
+    const wList = sideRungs(w, rung.side);
+    const wAt = wList.findIndex((r) =>
+      rungMatchesCloseLifetime(r, {
+        rungIndex: rung.rungIndex,
+        side: rung.side,
+        entryTimestamp: rung.entryTimestamp,
+        entryOrderId: rung.entryOrderId,
+      }),
+    );
+    if (wAt < 0 || !wList[wAt]!.filled) continue;
+    if (outcome.kind === "fold") {
+      const entryPrice = money(rung.entryPrice);
+      const deltaComponent = (
+        rung.side === "long"
+          ? delta.notional.minus(entryPrice.times(delta.qty))
+          : entryPrice.times(delta.qty).minus(delta.notional)
+      ).minus(delta.fee);
+      const prior = ladderPriorPartialEvidence(rung);
+      wList[wAt] = {
+        ...wList[wAt]!,
+        remainingQtyExact: remaining.minus(delta.qty).toString(),
+        partialExitQtyExact: prior.qty.plus(delta.qty).toString(),
+        partialExitComponentExact: prior.component
+          .plus(deltaComponent)
+          .toString(),
+        partialExitFeeExact: prior.fee.plus(delta.fee).toString(),
+        partialCloseOrderId: undefined,
+        partialCloseOrderQtyExact: undefined,
+        partialCloseOrderNotionalExact: undefined,
+        partialCloseOrderFeeExact: undefined,
+        partialCloseTriggerTimestamp: undefined,
+      };
+      continue;
+    }
+    if (!isRepresentableEpochMs(rung.partialCloseTriggerTimestamp)) continue;
+    const closedTimestamp = rung.partialCloseTriggerTimestamp;
+    const insertIndex = closes.findIndex(
+      (c) => c.closedTimestamp > closedTimestamp,
+    );
+    const at = insertIndex < 0 ? closes.length : insertIndex;
+    const chainBefore =
+      at > 0
+        ? money(closes[at - 1]!.capitalAfter)
+        : closes.length > 0
+          ? money(closes[0]!.capitalBefore)
+          : snapshot.capital;
+    const weightedExit = ladderWeightedExitPrice(
+      rung.side,
+      money(rung.entryPrice),
+      ladderPriorPartialEvidence(rung),
+      delta.qty,
+      delta.qty.greaterThan(0)
+        ? delta.notional.div(delta.qty)
+        : money(rung.entryPrice),
+    );
+    const synthetic = {
+      ...ladderCloseFromPartialRung(
+        rung,
+        options,
+        closedTimestamp,
+        chainBefore,
+        toNumber(weightedExit),
+        remaining,
+      ),
+      carriedReconciledDelta: delta,
+    };
+    wList.splice(wAt, 1);
+    closes.splice(at, 0, synthetic);
+  }
 }
 
 interface LadderStandaloneGateOutcome {
@@ -3715,6 +3865,10 @@ interface LadderStandaloneGateOutcome {
    * abort dispatch of an unrelated rung's stop.
    */
   readonly unresolvedNote?: string;
+  /** Verified terminal deltas from this pass (review 6320924732
+   *  #2/#4): replayed onto the entries-blocked re-model when an
+   *  unresolved rung forces one, never re-looked-up. */
+  readonly outcomes: readonly LadderStandaloneTerminalOutcome[];
 }
 
 /** Pre-commit gate for standalone outstanding partials (review
@@ -3731,19 +3885,17 @@ function ladderStandalonePartialGate(
   w: WorkingState,
   snapshot: WorkingState,
   closes: LadderCloseEvent[],
-  evaluatedBarTimestamps: ReadonlySet<number>,
-  processedThrough: CandleLike | undefined,
-  last: CandleLike,
   services: LadderOptionalServices,
 ): Effect.Effect<LadderStandaloneGateOutcome, never, never> {
   return Effect.gen(function* () {
-    if (options.isLive !== true) return { holdResult: null };
+    if (options.isLive !== true) return { holdResult: null, outcomes: [] };
     const outstanding = [...snapshot.longRungs, ...snapshot.shortRungs].some(
       (r) => r.filled && r.partialCloseOrderId,
     );
-    if (!outstanding) return { holdResult: null };
+    if (!outstanding) return { holdResult: null, outcomes: [] };
     if (Option.isNone(services.adapter)) {
       return {
+        outcomes: [],
         holdResult: ladderHoldResult(
           state,
           "live ladder requested but FuturesExchangeAdapter not provided; outstanding partial close order not reconciled, rung held unbooked with pending marker and cursor unchanged",
@@ -3756,19 +3908,172 @@ function ladderStandalonePartialGate(
     }
     const standalone = yield* reconcileStandaloneOutstandingPartials(
       options,
-      state,
       w,
       snapshot,
       closes,
-      evaluatedBarTimestamps,
-      processedThrough?.timestamp.getTime() ?? last.timestamp.getTime(),
       services.adapter.value,
       options.productType ?? "USDT-FUTURES",
     );
     return standalone.holdNote === undefined
-      ? { holdResult: null }
-      : { holdResult: null, unresolvedNote: standalone.holdNote };
+      ? { holdResult: null, outcomes: standalone.outcomes }
+      : {
+          holdResult: null,
+          unresolvedNote: standalone.holdNote,
+          outcomes: standalone.outcomes,
+        };
   });
+}
+
+/** Pre-sort resolution of outstanding original close orders
+ *  (reviews 6320924732 #1/#2/#3): for every modeled close naming an
+ *  outstanding order (and not dependent on a same-batch entry),
+ *  prove its delta ONCE here — carried deltas from standalone
+ *  reconciliation are reused verbatim, never re-looked-up. A delta
+ *  covering the whole remainder resolves the close's timestamp to
+ *  the ORIGINAL order's trigger candle before dispatch sorting, so
+ *  the completed exit books on its trigger UTC day even when the
+ *  modeled stop fired on a later candle; a replacement submission
+ *  keeps the modeled candle. Inconclusive lookups and invalid
+ *  trigger stamps ride as carried failures: the close step goes
+ *  pending on them instead of aborting independent exits. */
+function resolveOutstandingCloseEvidence(
+  closes: readonly LadderCloseEvent[],
+  fills: readonly LadderFillEvent[],
+  options: LadderPaperTradingOptions,
+  adapter: FuturesExchangeAdapterService,
+  productType: FuturesProductType,
+  marginMode: FuturesMarginMode,
+  leverage: number,
+): Effect.Effect<void, never, never> {
+  return Effect.gen(function* () {
+    for (let closeIndex = 0; closeIndex < closes.length; closeIndex++) {
+      const close = closes[closeIndex]!;
+      if (close.partialCloseOrderId === undefined) continue;
+      if (fills.some((fill) => fillMatchesCloseLifetime(fill, close))) {
+        continue;
+      }
+      if (close.carriedReconcileFailure !== undefined) continue;
+      if (close.carriedReconciledDelta === undefined) {
+        const reconciled = yield* reconcileOutstandingPartialClose(
+          close,
+          options,
+          adapter,
+          productType,
+        ).pipe(Effect.result);
+        if (reconciled._tag === "Failure") {
+          close.carriedReconcileFailure = ladderLiveFailureReason(
+            reconciled.failure,
+          );
+          continue;
+        }
+        close.carriedReconciledDelta = reconciled.success;
+      }
+      const plan = ladderReconciledClosePlan(
+        close,
+        ladderExactQtyDecimal(close.qtyExact),
+        close.carriedReconciledDelta,
+        options,
+        productType,
+        marginMode,
+        leverage,
+      );
+      if (plan.kind === "fail") {
+        close.carriedReconcileFailure = plan.reason;
+        continue;
+      }
+      if (plan.kind === "complete") {
+        if (!isRepresentableEpochMs(close.partialCloseTriggerTimestamp)) {
+          close.carriedReconcileFailure = `ladder close for ${close.side} rung ${close.rungIndex}: original close order ${close.partialCloseOrderId} completed the exit but its trigger timestamp is missing or not a representable date — close held pending for reconciliation, no replacement submitted`;
+          continue;
+        }
+        // Resolve to the trigger candle BEFORE sorting — unless
+        // that would reorder this close ahead of an earlier-index
+        // close, which the recovery callback's index-prefix and
+        // the modeled capital chain both forbid; the close step
+        // then applies the same timestamp at booking instead.
+        const triggerTs = close.partialCloseTriggerTimestamp;
+        const prevTs =
+          closeIndex > 0 ? closes[closeIndex - 1]!.closedTimestamp : 0;
+        const nextTs =
+          closeIndex + 1 < closes.length
+            ? closes[closeIndex + 1]!.closedTimestamp
+            : Number.POSITIVE_INFINITY;
+        if (triggerTs >= prevTs && triggerTs <= nextTs) {
+          close.closedTimestamp = triggerTs;
+        }
+      }
+    }
+  });
+}
+
+type LadderCloseStepOutcome =
+  | { readonly kind: "excluded" }
+  | { readonly kind: "model-kept" }
+  | { readonly kind: "pending"; readonly reason: string }
+  | { readonly kind: "executed"; readonly fill: FuturesOrderFill | null };
+
+/** Original-order delta for one close step (extracted for
+ *  complexity): a same-batch matched entry needs no reconciliation;
+ *  carried evidence (standalone or pre-sort resolution) is reused
+ *  verbatim; otherwise the venue lookup runs here and an
+ *  inconclusive result goes pending instead of failing. */
+function resolveLadderCloseDelta(
+  close: LadderCloseEvent,
+  hasMatchedEntry: boolean,
+  options: LadderPaperTradingOptions,
+  adapter: FuturesExchangeAdapterService,
+  productType: FuturesProductType,
+): Effect.Effect<
+  | {
+      readonly kind: "delta";
+      readonly delta: LadderReconciledPartialDelta | null;
+    }
+  | { readonly kind: "pending"; readonly reason: string },
+  never,
+  never
+> {
+  return Effect.gen(function* () {
+    if (hasMatchedEntry) return { kind: "delta" as const, delta: null };
+    if (close.carriedReconcileFailure !== undefined) {
+      return {
+        kind: "pending" as const,
+        reason: close.carriedReconcileFailure,
+      };
+    }
+    if (close.carriedReconciledDelta !== undefined) {
+      return { kind: "delta" as const, delta: close.carriedReconciledDelta };
+    }
+    const reconciled = yield* reconcileOutstandingPartialClose(
+      close,
+      options,
+      adapter,
+      productType,
+    ).pipe(Effect.result);
+    if (reconciled._tag === "Failure") {
+      return {
+        kind: "pending" as const,
+        reason: ladderLiveFailureReason(reconciled.failure),
+      };
+    }
+    close.carriedReconciledDelta = reconciled.success;
+    return { kind: "delta" as const, delta: reconciled.success };
+  });
+}
+
+/** Trigger-candle resolution for a no-replacement completion
+ *  (extracted for complexity): stamps the ORIGINAL order's trigger
+ *  timestamp onto the close, or returns the fail-closed pending
+ *  reason when that stamp is missing/unrepresentable. Closes with
+ *  no outstanding order keep their modeled timestamp. */
+function ladderCompletionTimestampFailure(
+  close: LadderCloseEvent,
+): string | undefined {
+  if (close.partialCloseOrderId === undefined) return undefined;
+  if (!isRepresentableEpochMs(close.partialCloseTriggerTimestamp)) {
+    return `ladder close for ${close.side} rung ${close.rungIndex}: original close order ${close.partialCloseOrderId} completed the exit but its trigger timestamp is missing or not a representable date — close held pending for reconciliation, no replacement submitted`;
+  }
+  close.closedTimestamp = close.partialCloseTriggerTimestamp;
+  return undefined;
 }
 
 /** One close step of the chronological live executor: dependency
@@ -3801,10 +4106,9 @@ function executeLadderCloseStep(
   leverage: number,
   onConfirmedExit?: LadderOnConfirmedExit,
   onConfirmedPartialExit?: LadderOnConfirmedPartialExit,
+  pendingSoFar: () => readonly number[] = () => [],
 ): Effect.Effect<
-  | { readonly kind: "excluded" }
-  | { readonly kind: "model-kept" }
-  | { readonly kind: "executed"; readonly fill: FuturesOrderFill | null },
+  LadderCloseStepOutcome,
   ExchangeError | RiskError | PaperTradingRepositoryError | KillSwitchError,
   never
 > {
@@ -3857,28 +4161,43 @@ function executeLadderCloseStep(
     // the checkpoint snapshot into this attempt, and size the new
     // order to the exact unfilled remainder only. A delta covering
     // the whole remainder books cumulatively with NO new order.
-    const reconciledDelta =
-      matchedEntry === undefined
-        ? yield* reconcileOutstandingPartialClose(
-            close,
-            options,
-            adapter,
-            productType,
-          )
-        : null;
+    // The executor pre-resolves this evidence before sorting
+    // (review 6320924732 #1/#2); standalone synthetic closes carry
+    // it directly. An inconclusive lookup goes PENDING instead of
+    // failing (review 6320924732 #3): this rung stays open with no
+    // replacement, while independent held exits still dispatch.
+    const deltaOutcome = yield* resolveLadderCloseDelta(
+      close,
+      matchedEntry !== undefined,
+      options,
+      adapter,
+      productType,
+    );
+    if (deltaOutcome.kind === "pending") {
+      return { kind: "pending", reason: deltaOutcome.reason } as const;
+    }
     const plan = ladderReconciledClosePlan(
       close,
       confirmedQty,
-      reconciledDelta,
+      deltaOutcome.delta,
       options,
       productType,
       marginMode,
       leverage,
     );
     if (plan.kind === "fail") {
-      return yield* Effect.fail(new ExchangeError(plan.reason));
+      return { kind: "pending", reason: plan.reason } as const;
     }
     if (plan.kind === "complete") {
+      // No replacement is submitted, so the exit books on the
+      // ORIGINAL order's trigger candle (review 6320924732 #1),
+      // never the modeled candle that merely re-detected it. A
+      // missing/unrepresentable trigger cannot date the trade:
+      // pending, fail-closed (reviews 6320924732 #5/#6).
+      const triggerFailure = ladderCompletionTimestampFailure(close);
+      if (triggerFailure !== undefined) {
+        return { kind: "pending", reason: triggerFailure } as const;
+      }
       if (onConfirmedExit !== undefined) {
         yield* onConfirmedExit(
           close,
@@ -3886,6 +4205,7 @@ function executeLadderCloseStep(
           closeIndex,
           entries,
           excludedSoFar(),
+          pendingSoFar(),
         );
       }
       return { kind: "executed", fill: plan.fill } as const;
@@ -3951,6 +4271,7 @@ function executeLadderCloseStep(
         closeIndex,
         entries,
         excludedSoFar(),
+        pendingSoFar(),
       );
     }
     return { kind: "executed", fill: confirmed } as const;
@@ -4239,6 +4560,19 @@ function executeLadderBarLive(
     type LadderLiveStep =
       | { kind: "entry"; fill: LadderFillEvent; ts: number; seq: number }
       | { kind: "close"; closeIndex: number; ts: number; seq: number };
+    // Prove every outstanding original order's delta ONCE, before
+    // sorting (review 6320924732 #1/#2/#3): completions resolve to
+    // their trigger candle, inconclusive lookups become per-close
+    // pending reasons instead of aborting the whole dispatch.
+    yield* resolveOutstandingCloseEvidence(
+      closes,
+      fills,
+      options,
+      adapter,
+      productType,
+      marginMode,
+      leverage,
+    );
     const steps: LadderLiveStep[] = [
       ...orderableFills.map((fill, seq): LadderLiveStep => ({
         kind: "entry",
@@ -4351,6 +4685,40 @@ function executeLadderBarLive(
       fromTs: undefined,
       fill: undefined,
     };
+    const pendingCloseReasons: string[] = [];
+    const pendingCloseIndexes: number[] = [];
+    // Settle one close step's outcome (extracted for complexity):
+    // pending closes stay unsettled (no PnL/pause/slot release) and
+    // block later entries; every other outcome settles exactly as
+    // before and releases the slot's confirmed lifetime.
+    const handleCloseOutcome = (
+      closeOutcome: LadderCloseStepOutcome,
+      closeIndex: number,
+      close: LadderCloseEvent,
+    ): void => {
+      if (closeOutcome.kind === "pending") {
+        pendingCloseReasons.push(closeOutcome.reason);
+        pendingCloseIndexes.push(closeIndex);
+        blockRemainingEntries();
+        return;
+      }
+      if (closeOutcome.kind === "excluded") {
+        excludedCloseIndexes.push(closeIndex);
+        noteExcludedClose(close);
+      } else if (closeOutcome.kind === "executed") {
+        exits[closeIndex] = closeOutcome.fill;
+        noteSettledClose(close, closeOutcome.fill);
+      } else {
+        // Model-kept close: books at modeled PnL, so it settles the
+        // pause window and the next entry's guard exactly like a
+        // confirmed close with that modeled result.
+        noteSettledClose(close, null);
+      }
+      // The slot's confirmed lifetime ends with its close: a later
+      // fill reusing the slot in this batch is a new entry, not a
+      // duplicate of the confirmed one.
+      ladderReleaseConfirmedSlot(confirmedSlotLifetimes, close);
+    };
     for (const step of steps) {
       if (
         ladderRevivedDeferralBlocksStep(revivedDeferral, step.kind, step.ts)
@@ -4386,23 +4754,13 @@ function executeLadderBarLive(
           leverage,
           onConfirmedExit,
           onConfirmedPartialExit,
+          () => [...pendingCloseIndexes],
         );
-        if (closeOutcome.kind === "excluded") {
-          excludedCloseIndexes.push(closeIndex);
-          noteExcludedClose(close);
-        } else if (closeOutcome.kind === "executed") {
-          exits[closeIndex] = closeOutcome.fill;
-          noteSettledClose(close, closeOutcome.fill);
-        } else {
-          // Model-kept close: books at modeled PnL, so it settles the
-          // pause window and the next entry's guard exactly like a
-          // confirmed close with that modeled result.
-          noteSettledClose(close, null);
-        }
-        // The slot's confirmed lifetime ends with its close: a later
-        // fill reusing the slot in this batch is a new entry, not a
-        // duplicate of the confirmed one.
-        ladderReleaseConfirmedSlot(confirmedSlotLifetimes, close);
+        // Inconclusive lookups stay pending inside the handler
+        // (review 6320924732 #3/#4) while independent held exits on
+        // later steps still dispatch; the aggregate failure after
+        // the loop holds the batch.
+        handleCloseOutcome(closeOutcome, closeIndex, close);
         continue;
       }
       const fill = step.fill;
@@ -4535,6 +4893,15 @@ function executeLadderBarLive(
         // unfilled; their modeled closes are excluded in reconcile.
         blockRemainingEntries();
       }
+    }
+    // Pending original-order closes (review 6320924732 #3): every
+    // independent exit this sweep could dispatch has now run (and
+    // checkpointed); fail with the collected reasons so the caller
+    // holds unbooked — pending rungs unsettled, cursor unadvanced.
+    if (pendingCloseReasons.length > 0) {
+      return yield* Effect.fail(
+        new ExchangeError(pendingCloseReasons.join("; ")),
+      );
     }
     // No later step triggered the deferral (the revived fill candle
     // was the batch tail): still defer per-rung so the confirmed
@@ -5849,11 +6216,15 @@ function validLadderRecoveryPartialQty(
   if (!remainingQty.greaterThan(0) || !partialQty.greaterThan(0)) return false;
   if (partialFee.lessThan(0)) return false;
   if (!remainingQty.plus(partialQty).equals(exactQty!)) return false;
-  // Trigger stamp, when present, must be a real candle timestamp
-  // (review 6319523445 #2); absent stays valid for legacy payloads.
+  // Trigger stamp, when present, must be a representable epoch-ms
+  // date (reviews 6319523445 #2, 6320924732 #6): finite/positive is
+  // not enough — 8640000000000001 passes both yet yields an Invalid
+  // Date that throws at recovery serialization. Absent stays valid
+  // for legacy payloads; malformed fails closed BEFORE replay
+  // installs the rung or consumes the recovery row.
   if (
     rung.partialCloseTriggerTimestamp !== undefined &&
-    !(rung.partialCloseTriggerTimestamp > 0)
+    !isRepresentableEpochMs(rung.partialCloseTriggerTimestamp)
   ) {
     return false;
   }
@@ -8398,6 +8769,7 @@ function executeLadderLiveEvents(
       index: number,
       entries: readonly LadderLiveEntry[],
       excludedCloseIndexes: readonly number[],
+      pendingCloseIndexes: readonly number[] = [],
     ): Effect.Effect<
       void,
       ExchangeError | RiskError | PaperTradingRepositoryError,
@@ -8426,12 +8798,19 @@ function executeLadderLiveEvents(
         const beforeClose = cloneWorking(partialW);
         const closedLifetimesBeforeClose = [...partialClosedLifetimes];
         const excludedSet = new Set(excludedCloseIndexes);
+        const pendingSet = new Set(pendingCloseIndexes);
         for (let i = partialAppliedThrough + 1; i < index; i++) {
           const skipped = closes[i];
           if (excludedSet.has(i)) {
             partialCumulative = partialCumulative.minus(money(skipped.pnl));
             continue;
           }
+          // Pending predecessor (review 6320924732 #3): its lookup
+          // was inconclusive, so it is NOT model-kept — never
+          // materialize it here. The rung stays filled/open in the
+          // recovery snapshot (no PnL, no outcome counted) for the
+          // next sweep's reconciliation.
+          if (pendingSet.has(i)) continue;
           removePartialRung(skipped);
           countPartialModelOutcome(skipped);
           partialW.capital = Decimal.max(
@@ -9974,6 +10353,77 @@ function ladderHasUnprocessedPendingMarker(
   );
 }
 
+interface LadderDispatchInputs {
+  readonly w: WorkingState;
+  readonly fills: readonly LadderFillEvent[];
+  readonly closes: LadderCloseEvent[];
+  readonly processedThrough: CandleLike | undefined;
+  readonly barSnapshots: ReadonlyMap<number, WorkingState>;
+}
+
+/** Dispatch inputs for one iteration (extracted for complexity):
+ *  with no unresolved standalone lookup, the original modeled batch
+ *  dispatches as-is. With one (review 6320924732 #4), the sweep is
+ *  RE-MODELED from the pre-bar snapshot with entries blocked on
+ *  every bar and the verified terminal outcomes replayed onto it —
+ *  held exits only, stops sized from rungs that actually opened. */
+function ladderDispatchInputs(input: {
+  readonly unresolved: boolean;
+  readonly original: LadderDispatchInputs;
+  readonly snapshot: WorkingState;
+  readonly candles: ReadonlyArray<CandleLike>;
+  readonly startIndex: number;
+  readonly options: LadderPaperTradingOptions;
+  readonly trendSeries: readonly number[] | null;
+  readonly recoveredBarSet: ReadonlySet<number>;
+  readonly cursorBeforeTs: number | undefined;
+  readonly outcomes: readonly LadderStandaloneTerminalOutcome[];
+}): LadderDispatchInputs {
+  if (!input.unresolved) return input.original;
+  const remodelW = cloneWorking(input.snapshot);
+  const remodel = modelLadderBars(
+    remodelW,
+    input.candles,
+    input.startIndex,
+    input.options,
+    input.trendSeries,
+    true,
+    input.recoveredBarSet,
+    input.cursorBeforeTs,
+  );
+  applyStandaloneTerminalOutcomes(
+    input.outcomes,
+    input.options,
+    remodelW,
+    input.snapshot,
+    remodel.closes,
+  );
+  return {
+    w: remodelW,
+    fills: remodel.fills,
+    closes: remodel.closes,
+    processedThrough: remodel.processedThrough,
+    barSnapshots: remodel.barSnapshots,
+  };
+}
+
+/** Timestamps of every bar actually modeled in this batch
+ *  (extracted for complexity): pause reconciliation counts bars
+ *  elapsed after a booked-loss close from this list. */
+function ladderProcessedBarTimestamps(
+  candles: ReadonlyArray<CandleLike>,
+  startIndex: number,
+  processedThrough: CandleLike | undefined,
+): number[] {
+  const processedThroughIndex =
+    processedThrough === undefined
+      ? startIndex - 1
+      : candles.indexOf(processedThrough);
+  return candles
+    .slice(startIndex, Math.max(startIndex, processedThroughIndex + 1))
+    .map((c) => c.timestamp.getTime());
+}
+
 export function runLadderPaperTradingIteration(
   options: LadderPaperTradingOptions,
 ): Effect.Effect<
@@ -10138,13 +10588,11 @@ export function runLadderPaperTradingIteration(
     // Every bar actually modeled in this batch (review 6314609318 #7):
     // pause reconciliation counts the bars elapsed after a booked-loss
     // close from this list, including bars that produced no closes.
-    const processedThroughIndex =
-      processedThrough === undefined
-        ? startIndex - 1
-        : candles.indexOf(processedThrough);
-    const processedBarTimestampsAll = candles
-      .slice(startIndex, Math.max(startIndex, processedThroughIndex + 1))
-      .map((c) => c.timestamp.getTime());
+    const processedBarTimestampsAll = ladderProcessedBarTimestamps(
+      candles,
+      startIndex,
+      processedThrough,
+    );
 
     // Standalone outstanding-partial reconciliation (review
     // 6320349617 #5): a rung whose partial close order is still
@@ -10167,27 +10615,54 @@ export function runLadderPaperTradingIteration(
       w,
       snapshot,
       iterationCloses,
-      evaluatedBarTimestamps,
-      processedThrough,
-      last,
       services,
     );
     if (standalone.holdResult !== null) return standalone.holdResult;
 
+    // Unresolved lookup => exits only (review 6320924732 #4): the
+    // sweep's modeled batch may contain NEW entries on later
+    // candles, and dispatching it whole could send an entry before
+    // the unbooked hold returns (its failure could even advance
+    // the cursor past the pending candle). Re-model the sweep from
+    // the pre-bar snapshot with entries blocked on every bar —
+    // stops then calculate only from rungs that actually opened —
+    // replay the verified standalone terminal outcomes onto it
+    // (no second lookups), and dispatch only held exits. Filtering
+    // the fill list alone would leave stops sized from rungs that
+    // never opened.
+    const dispatch = ladderDispatchInputs({
+      unresolved: standalone.unresolvedNote !== undefined,
+      original: {
+        w,
+        fills: iterationFills,
+        closes: iterationCloses,
+        processedThrough,
+        barSnapshots: modeled.barSnapshots,
+      },
+      snapshot,
+      candles,
+      startIndex,
+      options,
+      trendSeries,
+      recoveredBarSet,
+      cursorBeforeTs: state.lastTimestamp?.getTime(),
+      outcomes: standalone.outcomes,
+    });
+
     const liveResult = yield* executeLadderLiveEvents(
       options,
       state,
-      w,
+      dispatch.w,
       snapshot,
-      iterationFills,
-      iterationCloses,
+      dispatch.fills,
+      dispatch.closes,
       last,
       repo,
       services,
-      processedThrough,
+      dispatch.processedThrough,
       windowTruncated,
       processedBarTimestampsAll,
-      modeled.barSnapshots,
+      dispatch.barSnapshots,
     );
     if (liveResult?.holdResult) return liveResult.holdResult;
     // Post-dispatch standalone hold (review 6319523445 additional):
