@@ -1260,7 +1260,7 @@ describe("runLadderPaperTradingIteration (persistence + resume)", () => {
     ).toEqual({ n: 0 });
   });
 
-  it("rolls the bar back on a partial close fill instead of faking a flat book", async () => {
+  it("retains a partial close fill and rolls the bar back instead of faking a flat book", async () => {
     const db = new Database(":memory:");
     const repo = new PaperTradingRepositorySQLite(db);
     const opts: LadderPaperTradingOptions = {
@@ -1316,9 +1316,24 @@ describe("runLadderPaperTradingIteration (persistence + resume)", () => {
     expect(result.action).toBe("hold");
     expect(result.note).toContain("close partial");
     expect(result.capital).toBe(100);
+    // No trade booked for the partial fill, but it is retained
+    // durably with the remaining quantity tracked separately from
+    // the original held quantity (review 6317119584 #1).
     expect(
       db.query("SELECT COUNT(*) AS n FROM ladder_paper_trades").get(),
     ).toEqual({ n: 0 });
+    const savedAfterPartial = await Effect.runPromise(
+      repo.getLadderState(opts.exchange, opts.symbol, opts.timeframe),
+    );
+    const partialRung = [...savedAfterPartial!.longRungs].find(
+      (r) => r.remainingQtyExact !== undefined,
+    );
+    expect(partialRung?.filled).toBe(true);
+    expect(partialRung?.partialExitQtyExact).toBeDefined();
+    expect(Number(partialRung!.remainingQtyExact)).toBeGreaterThan(0);
+    expect(Number(partialRung!.remainingQtyExact)).toBeLessThan(
+      Number(partialRung!.filledQtyExact),
+    );
   });
 
   it("persists confirmed entry evidence so a restart anchors on the venue fill", async () => {
@@ -6716,6 +6731,25 @@ describe("live 2-candle rolling window — target exits", () => {
               new PaperTradingRepositoryError("booking boom (test injection)"),
             )
           : rig.repo.recordLadderClose(...args),
+      // Review 6317119584 #3: reject ONLY the completed-batch fallback
+      // payload (multi-trade). The per-rung payloads still save, so the
+      // retry must replay the two single-trade rows incrementally —
+      // pre-fix the batch replayed first and consumed both rows
+      // unapplied, hiding a second-row replay that restores rung 1.
+      saveConfirmedCloseRecovery: (
+        recovery: ConfirmedCloseRecovery,
+      ): Effect.Effect<void, PaperTradingRepositoryError, never> => {
+        const trades = (JSON.parse(recovery.payload) as { trades?: unknown[] })
+          .trades;
+        if (Array.isArray(trades) && trades.length > 1) {
+          return Effect.fail(
+            new PaperTradingRepositoryError(
+              "batch recovery rejected (test injection)",
+            ),
+          );
+        }
+        return rig.repo.saveConfirmedCloseRecovery!(recovery);
+      },
     });
     const runIteration = (repo: PaperTradingRepositoryService) =>
       Effect.runPromise(
@@ -6727,7 +6761,9 @@ describe("live 2-candle rolling window — target exits", () => {
         ),
       );
     // Iteration 1: both closes confirm + recovery-persist, then the
-    // batch booking fails (the crash-before-booking shape).
+    // batch booking fails (the crash-before-booking shape). The
+    // completed-batch fallback payload is rejected, leaving only the
+    // two per-rung rows for the retry.
     const first = await runIteration(flakyRepo);
     expect(first.bookingStatus).toBe("unbooked");
     expect(closeCalls).toBe(2);
@@ -6748,6 +6784,9 @@ describe("live 2-candle rolling window — target exits", () => {
     const rung2Payload = payloads.find((p) => p.trades[0]?.rungIndex === 2);
     expect(rung1Payload).toBeDefined();
     expect(rung2Payload).toBeDefined();
+    // No completed fallback batch exists (review 6317119584 #3): the
+    // retry below can only book the two single-trade rows.
+    expect(payloads.every((p) => p.trades.length === 1)).toBe(true);
     // The second payload is built from the pre-batch snapshot merge —
     // rung 1 must NOT be back as filled there.
     expect(
@@ -6756,7 +6795,8 @@ describe("live 2-candle rolling window — target exits", () => {
     // Exact quantities in the incremental recovery trade (minor).
     expect(rung1Payload!.trades[0]?.entryFilledQty).toBe("0.250000004");
     expect(rung1Payload!.trades[0]?.exitFilledQty).toBe("0.250000004");
-    // Healthy retry: replay books both closes locally, no venue order.
+    // Healthy retry: incremental replay books both single-trade rows
+    // locally (rung 2's row must not restore rung 1), no venue order.
     bookingFailuresLeft = 0;
     await runIteration(flakyRepo);
     expect(closeCalls).toBe(2);
@@ -6945,6 +6985,191 @@ describe("live 2-candle rolling window — target exits", () => {
       "long:2",
       "long:2",
     ]);
+    rig.db.close();
+  });
+
+  // Review 6317119584 #2: same reseed fixture as the seed-geometry
+  // test above, but the FIRST T2 exit confirms and the SECOND returns
+  // no fill — so the first T2 exit's incremental recovery payload is
+  // the retry's source. It must keep the NEW seed base (110, stop
+  // 102.3), not the post-stop snapshot's predecessor base (100, stop
+  // 92.3): pre-fix the payload was built from the post-stop snapshot
+  // (base cleared 0, merge ignored it, old base 100 survived) and the
+  // retry's low of 101 never crossed the stale stop.
+  it("keeps the new seed base in incremental close recovery after a reseed stop", async () => {
+    const series = [
+      candle(100, 100, 100, 100, 0),
+      candle(100, 100, 92, 95, 1),
+      candle(110, 109, 101, 105, 2),
+    ];
+    const rig = await ladderLiveRig(series);
+    const opts: LadderPaperTradingOptions = {
+      ...baseOptions({
+        rungs: 2,
+        gridStepPct: 1,
+        gridMaxGrids: 5,
+        targetRatio: 10,
+        gridPauseAfterLossBars: 0,
+      }),
+      isLive: true,
+      maxPositionPct: 50,
+      productType: "USDT-FUTURES",
+      marginMode: "isolated",
+    };
+    await Effect.runPromise(rig.repo.ensureTables());
+    await Effect.runPromise(
+      rig.repo.saveLadderState({
+        ...freshLadderState(opts),
+        capital: money(100),
+        peakCapital: money(100),
+        longBase: 100,
+        longRungs: [
+          {
+            rungIndex: 1,
+            side: "long",
+            level: 99,
+            step: 1,
+            filled: true,
+            entryPrice: 99,
+            entryBar: 0,
+            entryTimestamp: 0,
+            filledQty: 0.5,
+            entryFillSource: "live" as const,
+            entryOrderId: "seed-cr26-old-long1",
+            positionFraction: 0.25,
+          },
+          {
+            rungIndex: 2,
+            side: "long",
+            level: 98,
+            step: 1,
+            filled: true,
+            entryPrice: 98,
+            entryBar: 0,
+            entryTimestamp: 0,
+            filledQty: 0.5,
+            entryFillSource: "live" as const,
+            entryOrderId: "seed-cr26-old-long2",
+            positionFraction: 0.25,
+          },
+        ],
+        shortBase: 100,
+        shortRungs: [
+          {
+            rungIndex: 1,
+            side: "short",
+            level: 115,
+            step: 1,
+            filled: false,
+            entryPrice: 0,
+            entryBar: 0,
+            entryTimestamp: 0,
+          },
+          {
+            rungIndex: 2,
+            side: "short",
+            level: 116,
+            step: 1,
+            filled: false,
+            entryPrice: 0,
+            entryBar: 0,
+            entryTimestamp: 0,
+          },
+        ],
+        lastTimestamp: series[0]!.timestamp,
+        updatedAt: series[0]!.timestamp,
+      }),
+    );
+    let closeAttempts = 0;
+    let placeAttempts = 0;
+    let failSecondT2Close = true;
+    const adapter: FuturesExchangeAdapterService = {
+      ...rig.adapter,
+      placeOrder: (req) => {
+        placeAttempts += 1;
+        return rig.adapter.placeOrder(req);
+      },
+      closePosition: (req) => {
+        closeAttempts += 1;
+        // Attempts 1-2: T1 closes. 3: first T2 exit (fills).
+        // 4: second T2 exit — no fill while failSecondT2Close.
+        if (failSecondT2Close && closeAttempts === 4) {
+          return Effect.succeed(null);
+        }
+        return Effect.succeed({
+          orderId: `venue-cr26-seed-close-${closeAttempts}`,
+          symbol: req.symbol,
+          side: req.side,
+          productType: req.productType,
+          marginMode: req.marginMode,
+          filledQty: req.size,
+          filledPrice: req.price ?? money(95),
+          fee: money(0),
+          timestamp: new Date(),
+        });
+      },
+    };
+    const runIteration = () =>
+      Effect.runPromise(
+        runLadderPaperTradingIteration(opts).pipe(
+          Effect.provideService(PaperTradingRepository, rig.repo),
+          Effect.provideService(MarketDataGateway, rig.gateway),
+          Effect.provideService(RiskGuard, rig.riskGuard),
+          Effect.provideService(FuturesExchangeAdapter, adapter),
+        ),
+      );
+    const first = await runIteration();
+    expect(first.bookingStatus).toBe("unbooked");
+    expect(placeAttempts).toBe(2);
+    expect(closeAttempts).toBe(4);
+    // The first T2 exit's recovery payload (openedAt at T2) must pair
+    // the surviving rung with the T2 seed base 110 / step 1.1.
+    type Cr26Payload = {
+      state: {
+        longBase: number;
+        longRungs: Array<{ rungIndex: number; filled: boolean; step: number }>;
+      };
+      trades: Array<{ rungIndex: number; openedAt: string }>;
+    };
+    const payloads = (
+      rig.db
+        .query("SELECT payload FROM confirmed_close_recovery ORDER BY rowid")
+        .all() as Array<{ payload: string }>
+    ).map((r) => JSON.parse(r.payload) as Cr26Payload);
+    const t2Rung1Payload = payloads.find(
+      (p) =>
+        p.trades[0]?.rungIndex === 1 &&
+        p.trades[0]?.openedAt === series[2]!.timestamp.toISOString(),
+    );
+    expect(t2Rung1Payload).toBeDefined();
+    expect(t2Rung1Payload!.state.longBase).toBe(110);
+    const surviving = t2Rung1Payload!.state.longRungs.find(
+      (r) => r.rungIndex === 2,
+    );
+    expect(surviving?.filled).toBe(true);
+    expect(surviving?.step).toBeCloseTo(1.1, 10);
+    // Healthy retry: replay books T1x2 + first T2 exit; the surviving
+    // rung's stop (102.3 at base 110) is sent against T2's low of 101
+    // — exactly one more close attempt, no entry re-sends.
+    failSecondT2Close = false;
+    await runIteration();
+    expect(placeAttempts).toBe(2);
+    expect(closeAttempts).toBe(5);
+    const trades = rig.db
+      .query("SELECT side, rung_index FROM ladder_paper_trades ORDER BY rowid")
+      .all() as Array<{ side: string; rung_index: number }>;
+    expect(trades.map((t) => `${t.side}:${t.rung_index}`).sort()).toEqual([
+      "long:1",
+      "long:1",
+      "long:2",
+      "long:2",
+    ]);
+    const saved = await Effect.runPromise(
+      rig.repo.getLadderState(opts.exchange, opts.symbol, opts.timeframe),
+    );
+    expect(saved?.longRungs.some((r) => r.filled && r.rungIndex === 2)).toBe(
+      false,
+    );
     rig.db.close();
   });
 
@@ -7227,6 +7452,12 @@ describe("live 2-candle rolling window — target exits", () => {
     let placeAttempts = 0;
     let closeCalls = 0;
     const longEntryOrderIds: string[] = [];
+    const shortEntryOrderIds: string[] = [];
+    const bracketSides: string[] = [];
+    // Save index the short bracket re-save lands at (review
+    // 6317119584 #4): recorded when the short bracket attaches, the
+    // very next save is that re-save.
+    let shortBracketSaveIndex = -1;
     const savedStates: LadderPaperState[] = [];
     const recordingRepo: PaperTradingRepositoryService = Object.create(
       rig.repo,
@@ -7244,8 +7475,21 @@ describe("live 2-candle rolling window — target exits", () => {
         Effect.map(rig.adapter.placeOrder(req), (fill) => {
           placeAttempts += 1;
           if (req.side === "buy") longEntryOrderIds.push(fill.orderId);
+          if (req.side === "sell") shortEntryOrderIds.push(fill.orderId);
           return fill;
         }),
+      // Review 6317119584 #4: stub bracket attachment to succeed for
+      // BOTH sides. The simulated adapter nets the short sell@101
+      // against the earlier buys, so it has no short position and its
+      // real setTradingStop fails — the engine then never runs the
+      // short bracket re-save this test exists to pin.
+      setTradingStop: (req) => {
+        bracketSides.push(req.side);
+        if (req.side === "short") {
+          shortBracketSaveIndex = savedStates.length;
+        }
+        return Effect.void;
+      },
       closePosition: (req) => {
         closeCalls += 1;
         return Effect.succeed({
@@ -7275,7 +7519,23 @@ describe("live 2-candle rolling window — target exits", () => {
     // Both capture-only longs AND the fresh modeled short submitted.
     expect(placeAttempts).toBe(3);
     expect(longEntryOrderIds).toHaveLength(2);
+    expect(shortEntryOrderIds).toHaveLength(1);
+    // Both brackets attached successfully (review 6317119584 #4): the
+    // engine reached the short bracket re-save, and THAT save clears
+    // the short's bracket marker while retaining the T2 marker.
+    expect(bracketSides).toContain("long");
+    expect(bracketSides).toContain("short");
+    expect(shortBracketSaveIndex).toBeGreaterThanOrEqual(0);
+    const shortResave = savedStates[shortBracketSaveIndex];
+    expect(shortResave).toBeDefined();
+    const shortResaveRung = shortResave!.shortRungs.find(
+      (r) => r.rungIndex === 1,
+    );
+    expect(shortResaveRung?.filled).toBe(true);
+    expect(shortResaveRung?.entryOrderId).toBe(shortEntryOrderIds[0]);
+    expect(shortResaveRung?.bracketPending).toBeUndefined();
     const t2Ts = series[2]!.timestamp.getTime();
+    expect(shortResave!.exitOnlyCandles).toContain(t2Ts);
     const firstLongSaveIndex = savedStates.findIndex((state) =>
       state.longRungs.some((r) => r.entryOrderId === longEntryOrderIds[0]),
     );
@@ -7457,12 +7717,16 @@ describe("live 2-candle rolling window — target exits", () => {
     rig.db.close();
   });
 
-  // Review 6316820236 nitpick: partial confirmation against the EXACT
-  // held quantity. The close request stays 0.250000004 but the venue
-  // confirms only 0.25 — the rung's exit must NOT book complete
-  // (the full-fill control above books it). The stub must not echo
-  // req.size, or the comparison against the rounded qty hides dust.
-  it("does not book a revived rung exit when the venue confirms only the rounded quantity", async () => {
+  // Review 6316820236 nitpick + 6317119584 #1: partial confirmation
+  // against the EXACT held quantity. The close request stays
+  // 0.250000004 but the venue confirms only 0.25 — the rung's exit
+  // must NOT book complete (the full-fill control above books it),
+  // but the confirmed 0.25 IS retained durably with the 0.000000004
+  // remainder tracked separately, and the retry requests only that
+  // remainder and books ONE cumulative trade over the original held
+  // quantity. The stub must not echo req.size for the big request,
+  // or the comparison against the rounded qty hides dust.
+  it("retains a rounded-quantity partial exit and books the remainder cumulatively", async () => {
     const series = [
       candle(100, 100, 100, 100, 0),
       candle(100, 104, 100, 103, 1),
@@ -7586,18 +7850,52 @@ describe("live 2-candle rolling window — target exits", () => {
     await runIteration();
     await runIteration();
     // The request stayed exact; the 0.25 confirmation did not book
-    // the rung closed.
+    // the rung closed — but it IS retained: original held quantity
+    // intact, remainder tracked separately (review 6317119584 #1).
     expect(longCloseSizes).toEqual(["0.250000004"]);
+    const tradesAfterPartial = rig.db
+      .query("SELECT side, rung_index FROM ladder_paper_trades ORDER BY rowid")
+      .all() as Array<{ side: string; rung_index: number }>;
+    expect(tradesAfterPartial.map((t) => `${t.side}:${t.rung_index}`)).toEqual([
+      "short:1",
+    ]);
+    const savedAfterPartial = await Effect.runPromise(
+      rig.repo.getLadderState(opts.exchange, opts.symbol, opts.timeframe),
+    );
+    const partialRung1 = savedAfterPartial?.longRungs.find(
+      (r) => r.rungIndex === 1,
+    );
+    expect(partialRung1?.filled).toBe(true);
+    expect(partialRung1?.filledQtyExact).toBe("0.250000004");
+    // Canonical Decimal text for the dust remainder (4e-9 == 0.000000004).
+    expect(partialRung1?.remainingQtyExact).toBe("4e-9");
+    expect(partialRung1?.partialExitQtyExact).toBe("0.25");
+    // Iteration 3: the retry requests ONLY the remainder (the stub
+    // fills a request at-or-under 0.25 in full), so the rung books
+    // closed — cumulatively over the original held quantity.
+    await runIteration();
+    expect(longCloseSizes).toEqual(["0.250000004", "4e-9", "0.1"]);
     const trades = rig.db
       .query("SELECT side, rung_index FROM ladder_paper_trades ORDER BY rowid")
       .all() as Array<{ side: string; rung_index: number }>;
-    expect(trades.map((t) => `${t.side}:${t.rung_index}`)).toEqual(["short:1"]);
+    expect(trades.map((t) => `${t.side}:${t.rung_index}`)).toEqual([
+      "short:1",
+      "long:1",
+      "long:2",
+    ]);
+    const exactRow = rig.db
+      .query(
+        "SELECT entry_filled_qty_decimal AS e, exit_filled_qty_decimal AS x FROM ladder_paper_trades WHERE side = 'long' AND rung_index = 1",
+      )
+      .get() as { e: string; x: string };
+    expect(exactRow.e).toBe("0.250000004");
+    expect(exactRow.x).toBe("0.250000004");
     const saved = await Effect.runPromise(
       rig.repo.getLadderState(opts.exchange, opts.symbol, opts.timeframe),
     );
-    const rung1 = saved?.longRungs.find((r) => r.rungIndex === 1);
-    expect(rung1?.filled).toBe(true);
-    expect(rung1?.filledQtyExact).toBe("0.250000004");
+    expect(saved?.longRungs.some((r) => r.filled && r.rungIndex === 1)).toBe(
+      false,
+    );
     rig.db.close();
   });
 

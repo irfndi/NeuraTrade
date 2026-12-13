@@ -201,6 +201,16 @@ interface LadderRungJson {
    *  persisted verbatim so a checkpoint reload never rounds it
    *  through the numeric `filledQty` above. */
   readonly filledQtyExact?: string;
+  /** Remaining venue quantity after confirmed partial exit(s), exact
+   *  Decimal text, separate from the original held quantity above
+   *  (review 6317119584 #1). */
+  readonly remainingQtyExact?: string;
+  /** Cumulative confirmed partial-exit quantity, exact Decimal text. */
+  readonly partialExitQtyExact?: string;
+  /** Cumulative partial-exit PnL component (entry fee excluded). */
+  readonly partialExitComponentExact?: string;
+  /** Cumulative partial-exit fees, exact Decimal text. */
+  readonly partialExitFeeExact?: string;
   readonly entryFillSource?: "live";
   readonly entryOrderId?: string;
   /** Confirmed venue fee, persisted as a decimal string. */
@@ -2876,6 +2886,10 @@ export class PaperTradingRepositorySQLite implements PaperTradingRepositoryServi
             entryTimestamp: r.entryTimestamp,
             filledQty: r.filledQty,
             filledQtyExact: r.filledQtyExact,
+            remainingQtyExact: r.remainingQtyExact,
+            partialExitQtyExact: r.partialExitQtyExact,
+            partialExitComponentExact: r.partialExitComponentExact,
+            partialExitFeeExact: r.partialExitFeeExact,
             entryFillSource: r.entryFillSource,
             entryOrderId: r.entryOrderId,
             entryFee: r.entryFee === undefined ? undefined : money(r.entryFee),
@@ -2895,6 +2909,10 @@ export class PaperTradingRepositorySQLite implements PaperTradingRepositoryServi
             entryTimestamp: r.entryTimestamp,
             filledQty: r.filledQty,
             filledQtyExact: r.filledQtyExact,
+            remainingQtyExact: r.remainingQtyExact,
+            partialExitQtyExact: r.partialExitQtyExact,
+            partialExitComponentExact: r.partialExitComponentExact,
+            partialExitFeeExact: r.partialExitFeeExact,
             entryFillSource: r.entryFillSource,
             entryOrderId: r.entryOrderId,
             entryFee: r.entryFee === undefined ? undefined : money(r.entryFee),
@@ -2992,6 +3010,10 @@ export class PaperTradingRepositorySQLite implements PaperTradingRepositoryServi
       entryTimestamp: r.entryTimestamp,
       filledQty: r.filledQty,
       filledQtyExact: r.filledQtyExact,
+      remainingQtyExact: r.remainingQtyExact,
+      partialExitQtyExact: r.partialExitQtyExact,
+      partialExitComponentExact: r.partialExitComponentExact,
+      partialExitFeeExact: r.partialExitFeeExact,
       entryFillSource: r.entryFillSource,
       entryOrderId: r.entryOrderId,
       entryFee: r.entryFee === undefined ? undefined : money(r.entryFee),

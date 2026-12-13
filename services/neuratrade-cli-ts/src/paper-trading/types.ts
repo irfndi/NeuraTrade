@@ -298,6 +298,37 @@ export interface LadderPaperRungState {
    */
   readonly filledQtyExact?: string;
   /**
+   * Venue quantity STILL HELD after confirmed partial exit(s), exact
+   * Decimal text (review 6317119584 #1). Separate from the original
+   * held `filledQtyExact` above: a partial close fill (0.25 of
+   * 0.250000004 held) is retained durably with the remainder
+   * (`0.000000004`) here, the next close request and its full-fill
+   * comparison size against this remainder, and the rung closes only
+   * when it reaches zero. Absent = nothing partially exited yet, so
+   * the full held quantity is still open.
+   */
+  readonly remainingQtyExact?: string;
+  /**
+   * Cumulative venue-confirmed partial-exit quantity already taken
+   * from this rung (review 6317119584 #1), exact Decimal text. The
+   * completing close books ONE cumulative trade: entry/exit filled
+   * quantities include this quantity, not just the final fill.
+   */
+  readonly partialExitQtyExact?: string;
+  /**
+   * Cumulative confirmed PnL component of the partial exits already
+   * taken (review 6317119584 #1): Σ(priceDelta × filledQty − exitFee)
+   * over every partial fill, EXCLUDING the entry fee (charged once,
+   * in the completing trade). Exact Decimal text, may be negative.
+   */
+  readonly partialExitComponentExact?: string;
+  /**
+   * Cumulative exit fees charged by the partial fills already taken
+   * (review 6317119584 #1), exact Decimal text, so the completing
+   * trade's exit fee is cumulative too.
+   */
+  readonly partialExitFeeExact?: string;
+  /**
    * Venue evidence for a LIVE fill: `entryPrice`/`filledQty` above carry the
    * CONFIRMED values from this order, and the absolute quote-currency fee it
    * charged. Absent for simulated fills (no venue order exists).

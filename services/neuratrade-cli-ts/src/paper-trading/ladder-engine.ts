@@ -320,6 +320,17 @@ export interface LadderCloseEvent {
    *  8dp-rounded `qty` number above. */
   readonly qtyExact?: string;
   /**
+   * Cumulative partial-exit evidence carried from the rung (review
+   * 6317119584 #1): when an earlier close attempt partially filled,
+   * `qtyExact` above is the REMAINING quantity still held, and these
+   * fields carry what already exited so the completing close books
+   * cumulatively (quantities, PnL component, exit fees) instead of
+   * only the final fill. Absent on a rung never partially exited.
+   */
+  readonly partialExitQtyExact?: string;
+  readonly partialExitComponentExact?: string;
+  readonly partialExitFeeExact?: string;
+  /**
    * Confirmed venue evidence for a LIVE rung. `entryFee`/`entryOrderId` are
    * carried from the rung (set when its entry fill was confirmed) so the
    * reconciliation can charge the fee the exchange actually took; the exit
@@ -554,6 +565,42 @@ function ladderCloseQtyDecimal(close: LadderCloseEvent): Decimal {
   );
 }
 
+/** Signed exact Decimal from persisted text (review 6317119584 #1):
+ *  partial-exit components/fees may be negative/zero, so the
+ *  positive-only held-quantity parser above does not fit them.
+ *  Absent/invalid text reads as zero. */
+function ladderSignedDecimalOrZero(text: string | undefined): Decimal {
+  if (text === undefined) return money(0);
+  try {
+    const parsed = money(text);
+    return parsed.isFinite() ? parsed : money(0);
+  } catch {
+    return money(0);
+  }
+}
+
+/** Cumulative partial-exit evidence already taken from a rung (review
+ *  6317119584 #1): confirmed quantity, PnL component excluding the
+ *  entry fee (partial exit fees already deducted), and exit fees.
+ *  All zero for a rung never partially exited. */
+interface LadderPriorPartialEvidence {
+  readonly qty: Decimal;
+  readonly component: Decimal;
+  readonly fee: Decimal;
+}
+
+function ladderPriorPartialEvidence(source: {
+  readonly partialExitQtyExact?: string;
+  readonly partialExitComponentExact?: string;
+  readonly partialExitFeeExact?: string;
+}): LadderPriorPartialEvidence {
+  return {
+    qty: ladderExactQtyDecimal(source.partialExitQtyExact) ?? money(0),
+    component: ladderSignedDecimalOrZero(source.partialExitComponentExact),
+    fee: ladderSignedDecimalOrZero(source.partialExitFeeExact),
+  };
+}
+
 /** Close one rung at `exitPrice`, updating working capital (mirrors the
  *  backtest's closeRung, with Decimal money accounting) and recording the
  *  close event for the live executor. */
@@ -599,6 +646,7 @@ function closeRung(
     w.totalWins += 1;
   }
   const pnl = w.capital.minus(capitalBefore);
+  const remainingQty = ladderExactQtyDecimal(r.remainingQtyExact);
   events.closes.push({
     rungIndex: r.rungIndex,
     side: r.side,
@@ -613,9 +661,17 @@ function closeRung(
       : pnl.div(capitalBefore).times(100).toString(),
     entryTimestamp: r.entryTimestamp,
     closedTimestamp: closedAt.getTime(),
-    // The rung's persisted entry size — the live close must send exactly it.
-    qty: r.filledQty,
-    qtyExact: r.filledQtyExact,
+    // The rung's persisted HELD size — the live close must send exactly
+    // it. After a confirmed partial exit (review 6317119584 #1) only
+    // the REMAINING venue quantity is still held, so the request (and
+    // the full-fill comparison against it) sizes from
+    // `remainingQtyExact`; the original held quantity stays in
+    // `filledQtyExact` for the cumulative booking.
+    qty: remainingQty !== undefined ? toNumber(remainingQty) : r.filledQty,
+    qtyExact: remainingQty?.toString() ?? r.filledQtyExact,
+    partialExitQtyExact: r.partialExitQtyExact,
+    partialExitComponentExact: r.partialExitComponentExact,
+    partialExitFeeExact: r.partialExitFeeExact,
     entryFee: r.entryFee,
     entryOrderId: r.entryOrderId,
     positionFraction,
@@ -2091,6 +2147,23 @@ type LadderOnConfirmedExit = (
   never
 >;
 
+/** Persistence callback for a venue-confirmed PARTIAL close (review
+ *  6317119584 #1): the fill is real but the rung is not closed, so the
+ *  executor durably retains it (remaining quantity + cumulative
+ *  partial-exit evidence on the rung) BEFORE the partial failure
+ *  rolls the bar back. `requestedQty` is the exact quantity this
+ *  attempt asked the venue for (the remaining held quantity). */
+type LadderOnConfirmedPartialExit = (
+  close: LadderCloseEvent,
+  fill: FuturesOrderFill,
+  requestedQty: Decimal,
+  entries: readonly LadderLiveEntry[],
+) => Effect.Effect<
+  void,
+  ExchangeError | RiskError | PaperTradingRepositoryError | KillSwitchError,
+  never
+>;
+
 /** Exact bracket prices submitted with a live entry (review 6311517190
  *  #2): computed from the theoretical fill price ONCE, persisted in the
  *  entry checkpoint, and resent verbatim on every retry. */
@@ -2568,11 +2641,17 @@ function executeLadderFillLive(
 /**
  * Market-close one rung and require the venue to confirm it.
  *
- * A null or partial close fill used to be discarded, so the ledger booked a
- * close (and its PnL) while the exchange still held the position. Both now
- * fail the bar, which rolls the ledger back to "rung still open" — the
- * direction that matches the venue instead of hiding a live position
- * (clever-cabin-u83).
+ * A null close fill fails the bar, which rolls the ledger back to
+ * "rung still open" — the direction that matches the venue instead of
+ * hiding a live position (clever-cabin-u83). A PARTIAL fill used to
+ * fail the same way, discarding a real venue fill: the rollback lost
+ * it (no ledger entry, no recovery), and the retry compared the
+ * remainder fill against the ORIGINAL held quantity, so it could
+ * never book (review 6317119584 #1). A partial fill now returns as
+ * `partial` so the caller retains it durably (remaining quantity +
+ * cumulative evidence) before rolling the bar back; the exact
+ * filled-vs-requested comparison stays, so dust exits still cannot
+ * book a rung closed.
  */
 function executeLadderCloseLive(
   close: LadderCloseEvent,
@@ -2593,7 +2672,12 @@ function executeLadderCloseLive(
    */
   confirmedQty?: Decimal,
 ): Effect.Effect<
-  FuturesOrderFill | null,
+  | { readonly kind: "full"; readonly fill: FuturesOrderFill | null }
+  | {
+      readonly kind: "partial";
+      readonly fill: FuturesOrderFill;
+      readonly requestedQty: Decimal;
+    },
   ExchangeError | RiskError | PaperTradingRepositoryError,
   never
 > {
@@ -2607,7 +2691,7 @@ function executeLadderCloseLive(
           ? money(close.qty)
           : ladderRungQty(w.capital, options, exitPrice).qty;
     // Nothing orderable to send: keep the paper model for this rung.
-    if (closeQty.lessThanOrEqualTo(0)) return null;
+    if (closeQty.lessThanOrEqualTo(0)) return { kind: "full", fill: null };
     const result = yield* adapter
       .closePosition({
         symbol: options.symbol,
@@ -2629,13 +2713,13 @@ function executeLadderCloseLive(
       );
     }
     if (fill.filledQty.lessThan(closeQty)) {
-      return yield* Effect.fail(
-        new ExchangeError(
-          `ladder close partial for ${close.side} rung ${close.rungIndex}: filled ${fill.filledQty.toString()} of ${closeQty.toString()} — rolling the bar back so the ledger keeps the rung open`,
-        ),
-      );
+      return {
+        kind: "partial",
+        fill,
+        requestedQty: closeQty,
+      } as const;
     }
-    return fill;
+    return { kind: "full", fill } as const;
   });
 }
 /** Stamp the pending bracket marker (+ exact prices) onto the post-bar
@@ -2696,6 +2780,10 @@ function ladderRestoredArmedRung(
     entryTimestamp: 0,
     filledQty: undefined,
     filledQtyExact: undefined,
+    remainingQtyExact: undefined,
+    partialExitQtyExact: undefined,
+    partialExitComponentExact: undefined,
+    partialExitFeeExact: undefined,
     entryFillSource: undefined,
     entryOrderId: undefined,
     entryFee: undefined,
@@ -2893,11 +2981,12 @@ function executeLadderCloseStep(
   marginMode: FuturesMarginMode,
   leverage: number,
   onConfirmedExit?: LadderOnConfirmedExit,
+  onConfirmedPartialExit?: LadderOnConfirmedPartialExit,
 ): Effect.Effect<
   | { readonly kind: "excluded" }
   | { readonly kind: "model-kept" }
   | { readonly kind: "executed"; readonly fill: FuturesOrderFill | null },
-  ExchangeError | RiskError | PaperTradingRepositoryError,
+  ExchangeError | RiskError | PaperTradingRepositoryError | KillSwitchError,
   never
 > {
   return Effect.gen(function* () {
@@ -2943,7 +3032,7 @@ function executeLadderCloseStep(
       matchedEntry !== undefined && matchedEntry.fill.filledQty.greaterThan(0)
         ? matchedEntry.fill.filledQty
         : ladderExactQtyDecimal(close.qtyExact);
-    const confirmed = yield* executeLadderCloseLive(
+    const closeOutcomeLive = yield* executeLadderCloseLive(
       close,
       w,
       options,
@@ -2953,6 +3042,33 @@ function executeLadderCloseStep(
       leverage,
       confirmedQty,
     );
+    if (closeOutcomeLive.kind === "partial") {
+      // Retain the confirmed partial fill DURABLY before the failure
+      // path rolls this bar back (review 6317119584 #1): the callback
+      // persists the rung with its remaining quantity and cumulative
+      // partial-exit evidence, so the retry requests only the
+      // remainder and books cumulatively when it completes. The
+      // partial check above compared against THIS attempt's
+      // requested quantity (the held remainder), never the original
+      // held quantity — a full remainder fill books.
+      const remaining = closeOutcomeLive.requestedQty.minus(
+        closeOutcomeLive.fill.filledQty,
+      );
+      if (onConfirmedPartialExit !== undefined) {
+        yield* onConfirmedPartialExit(
+          close,
+          closeOutcomeLive.fill,
+          closeOutcomeLive.requestedQty,
+          entries,
+        );
+      }
+      return yield* Effect.fail(
+        new ExchangeError(
+          `ladder close partial for ${close.side} rung ${close.rungIndex}: filled ${closeOutcomeLive.fill.filledQty.toString()} of ${closeOutcomeLive.requestedQty.toString()} — partial fill retained in persisted state (remainder ${remaining.toString()} still held), rolling the bar back so the ledger keeps the rung open with the remaining quantity`,
+        ),
+      );
+    }
+    const confirmed = closeOutcomeLive.fill;
     // Persist EACH confirmed rung exit incrementally, BEFORE the next
     // event is attempted (finding 4): a later failure must never
     // discard an earlier confirmed fill — the callback
@@ -3012,13 +3128,23 @@ function settledCloseBookedPnl(
   ) {
     return money(close.pnl);
   }
-  const matchedQty = Decimal.min(entryQty, exitFill.filledQty);
+  // Cumulative completion (review 6317119584 #1): a rung whose
+  // earlier attempt partially exited books ONE trade over the
+  // original held quantity — prior partial quantity/component/fees
+  // (carried on the close, entry fee still excluded) plus this
+  // completing fill. A same-batch entry's fill IS the original held
+  // quantity, so no prior evidence can exist for it.
+  const prior =
+    entry !== undefined
+      ? ladderPriorPartialEvidence({})
+      : ladderPriorPartialEvidence(close);
+  const filledNow = Decimal.min(entryQty, exitFill.filledQty);
   const priceDelta =
     close.side === "long"
       ? exitFill.filledPrice.minus(entryPrice)
       : entryPrice.minus(exitFill.filledPrice);
-  const confirmedComponent = priceDelta
-    .times(matchedQty)
+  const confirmedComponent = prior.component
+    .plus(priceDelta.times(filledNow))
     .minus(entryFee)
     .minus(exitFill.fee);
   const capitalBeforeConfirmed = money(close.capitalBefore).plus(
@@ -3188,6 +3314,7 @@ function executeLadderBarLive(
   repo: PaperTradingRepositoryService,
   gateway?: MarketDataGatewayService,
   onConfirmedExit?: LadderOnConfirmedExit,
+  onConfirmedPartialExit?: LadderOnConfirmedPartialExit,
   onConfirmedEntry?: (
     fill: LadderFillEvent,
     confirmed: FuturesOrderFill,
@@ -3388,6 +3515,7 @@ function executeLadderBarLive(
           marginMode,
           leverage,
           onConfirmedExit,
+          onConfirmedPartialExit,
         );
         if (closeOutcome.kind === "excluded") {
           excludedCloseIndexes.push(closeIndex);
@@ -4615,6 +4743,13 @@ const ladderRecoveryRungSchema = S.Struct({
   entryTimestamp: S.Finite,
   filledQty: S.optional(S.Finite),
   filledQtyExact: S.optional(ladderDecimalText),
+  // Remaining quantity + cumulative partial-exit evidence (review
+  // 6317119584 #1): serialized with the rung so a payload built after
+  // a partial exit replays the remainder tracking verbatim.
+  remainingQtyExact: S.optional(ladderDecimalText),
+  partialExitQtyExact: S.optional(ladderDecimalText),
+  partialExitComponentExact: S.optional(ladderDecimalText),
+  partialExitFeeExact: S.optional(ladderDecimalText),
   entryFillSource: S.optional(S.Literal("live")),
   entryOrderId: S.optional(S.String),
   entryFee: S.optional(ladderDecimalText),
@@ -4731,6 +4866,35 @@ function validLadderRecoveryNumbers(decoded: LadderRecoveryDecoded): boolean {
   );
 }
 
+/** Partial-exit quantity evidence for one recovery rung (review
+ *  6317119584 #1): the remainder and cumulative partial quantity are
+ *  positive held quantities; component/fees are finite signed
+ *  decimals the schema already enforced. A remainder may not exceed
+ *  the original held quantity when both are exact. */
+function validLadderRecoveryPartialQty(
+  rung: LadderRecoveryDecoded["state"]["longRungs"][number],
+  exactQty: Decimal | undefined,
+): boolean {
+  const remainingQty =
+    rung.remainingQtyExact === undefined
+      ? undefined
+      : money(rung.remainingQtyExact);
+  if (remainingQty !== undefined && !remainingQty.greaterThan(0)) return false;
+  const partialQty =
+    rung.partialExitQtyExact === undefined
+      ? undefined
+      : money(rung.partialExitQtyExact);
+  if (partialQty !== undefined && !partialQty.greaterThan(0)) return false;
+  if (
+    exactQty !== undefined &&
+    remainingQty !== undefined &&
+    remainingQty.greaterThan(exactQty)
+  ) {
+    return false;
+  }
+  return true;
+}
+
 /** Quantity evidence for one recovery rung (review 6316236166):
  *  exact Decimal text, when present, is a positive held quantity
  *  stamped only on filled rungs and also satisfies the
@@ -4741,6 +4905,7 @@ function validLadderRecoveryRungQty(
   const exactQty =
     rung.filledQtyExact === undefined ? undefined : money(rung.filledQtyExact);
   if (exactQty !== undefined && !exactQty.greaterThan(0)) return false;
+  if (!validLadderRecoveryPartialQty(rung, exactQty)) return false;
   if (rung.filled) {
     // A filled rung must carry the evidence its exits are sized from.
     return (
@@ -4751,7 +4916,11 @@ function validLadderRecoveryRungQty(
   }
   return (
     (rung.filledQty === undefined || rung.filledQty >= 0) &&
-    rung.filledQtyExact === undefined
+    rung.filledQtyExact === undefined &&
+    rung.remainingQtyExact === undefined &&
+    rung.partialExitQtyExact === undefined &&
+    rung.partialExitComponentExact === undefined &&
+    rung.partialExitFeeExact === undefined
   );
 }
 
@@ -4823,6 +4992,10 @@ function parseLadderRecovery(payload: string): LadderRecoveryPayload | null {
       entryTimestamp: r.entryTimestamp,
       filledQty: r.filledQty,
       filledQtyExact: r.filledQtyExact,
+      remainingQtyExact: r.remainingQtyExact,
+      partialExitQtyExact: r.partialExitQtyExact,
+      partialExitComponentExact: r.partialExitComponentExact,
+      partialExitFeeExact: r.partialExitFeeExact,
       entryFillSource: r.entryFillSource,
       entryOrderId: r.entryOrderId,
       entryFee: r.entryFee === undefined ? undefined : money(r.entryFee),
@@ -6093,13 +6266,21 @@ function reconcileLiveLadderAccounting(
       modelKeptCloses.push(money(close.capitalAfter));
       continue;
     }
-    const matchedQty = Decimal.min(entryQty, exit.filledQty);
+    // Cumulative completion (review 6317119584 #1): prior partials
+    // plus this completing fill book as ONE trade over the original
+    // held quantity (see settledCloseBookedPnl).
+    const prior =
+      entry !== undefined
+        ? ladderPriorPartialEvidence({})
+        : ladderPriorPartialEvidence(close);
+    const filledNow = Decimal.min(entryQty, exit.filledQty);
+    const matchedQty = prior.qty.plus(filledNow);
     const priceDelta =
       close.side === "long"
         ? exit.filledPrice.minus(entryPrice)
         : entryPrice.minus(exit.filledPrice);
-    const confirmedComponent = priceDelta
-      .times(matchedQty)
+    const confirmedComponent = prior.component
+      .plus(priceDelta.times(filledNow))
       .minus(entryFee)
       .minus(exit.fee);
     const capitalBeforeModel = money(close.capitalBefore);
@@ -6131,14 +6312,16 @@ function reconcileLiveLadderAccounting(
       qty: toNumber(matchedQty),
       // Exact matched qty + exit fill ride beside the numeric mirrors
       // (review 6316820236 minor) so the booked trade's exact columns
-      // keep 0.250000004 instead of the rounded 0.25.
+      // keep 0.250000004 instead of the rounded 0.25. After a partial
+      // exit (6317119584 #1) both are CUMULATIVE over the original
+      // held quantity, and the exit fee sums every partial fill.
       qtyExact: matchedQty.toString(),
       entryFee,
       entryOrderId: entry?.fill.orderId ?? close.entryOrderId,
       exitOrderId: exit.orderId,
-      exitFee: exit.fee,
-      exitFilledQty: toNumber(exit.filledQty),
-      exitFilledQtyExact: exit.filledQty.toString(),
+      exitFee: prior.fee.plus(exit.fee),
+      exitFilledQty: toNumber(matchedQty),
+      exitFilledQtyExact: matchedQty.toString(),
       fillSource: "live",
     };
   }
@@ -6311,10 +6494,43 @@ function ladderEntryStateWithRevivedMarker(
   };
 }
 
+/** Hold outcome for a retained PARTIAL close fill (review
+ *  6317119584 #1), or null when no partial fill was persisted (or an
+ *  earlier confirmed close is recovery-retained, in which case the
+ *  caller's unbooked partial-outcome branch applies first): the
+ *  partial checkpoint is ALREADY canonical (cursor unchanged), so
+ *  the plain rollback below must never overwrite it with the
+ *  pre-bar snapshot and lose the remainder tracking. */
+function ladderPartialExitHoldOutcome(
+  persistedPartialExitCount: number,
+  partialAppliedThrough: number,
+  entryW: WorkingState,
+  snapshot: WorkingState,
+  partialRecoveryIds: readonly string[],
+  failureReason: string,
+): LadderLiveOutcome | null {
+  if (persistedPartialExitCount <= 0 || partialAppliedThrough >= 0) {
+    return null;
+  }
+  return {
+    recoveryIds: [...partialRecoveryIds],
+    holdResult: {
+      action: "hold",
+      capital: toNumber(snapshot.capital),
+      peakCapital: toNumber(snapshot.peak),
+      openRungs: openRungCount(entryW),
+      closedThisIteration: 0,
+      bookingStatus: "booked" as const,
+      note: `live ladder execution failed (bar rolled back; ${persistedPartialExitCount} partial close fill(s) retained in persisted state with the remaining quantity tracked and the candle cursor unchanged, so the retry requests only the remainder and books cumulatively when it completes): ${failureReason}`,
+    },
+  };
+}
+
 /** Hold outcome for a revived-entry deferral (review 6315959838
- *  #2), or null when the failure is anything else (or nothing was
- *  retained, in which case the ordinary rollback path applies).
- *  Extracted from the executor's failure handling for complexity. */
+ *  #2) or a retained partial close (review 6317119584 #1), or null
+ *  when neither was retained (in which case the ordinary rollback
+ *  path applies). Extracted from the executor's failure handling
+ *  for complexity. */
 function ladderDeferredRevivedOutcome(
   failureReason: string,
   partialAppliedThrough: number,
@@ -6322,8 +6538,18 @@ function ladderDeferredRevivedOutcome(
   entryW: WorkingState,
   snapshot: WorkingState,
   partialRecoveryIds: readonly string[],
+  persistedPartialExitCount = 0,
 ): LadderLiveOutcome | null {
-  if (!failureReason.startsWith(REVIVED_DEFERRED_PREFIX)) return null;
+  if (!failureReason.startsWith(REVIVED_DEFERRED_PREFIX)) {
+    return ladderPartialExitHoldOutcome(
+      persistedPartialExitCount,
+      partialAppliedThrough,
+      entryW,
+      snapshot,
+      partialRecoveryIds,
+      failureReason,
+    );
+  }
   if (partialAppliedThrough < 0 && persistedEntryCount <= 0) return null;
   return {
     recoveryIds: [...partialRecoveryIds],
@@ -6422,6 +6648,10 @@ function overlayEntryGeometry(
             entryTimestamp: 0,
             filledQty: undefined,
             filledQtyExact: undefined,
+            remainingQtyExact: undefined,
+            partialExitQtyExact: undefined,
+            partialExitComponentExact: undefined,
+            partialExitFeeExact: undefined,
             entryFillSource: undefined,
             entryOrderId: undefined,
             entryFee: undefined,
@@ -6667,6 +6897,12 @@ function partialConfirmedEntryRung(
       fallbackTimestamp,
     filledQty: toNumber(entry.fill.filledQty),
     filledQtyExact: entry.fill.filledQty.toString(),
+    // A fresh fill has no partial exit yet (review 6317119584 #1):
+    // never inherit remainder/partial evidence from the slot.
+    remainingQtyExact: undefined,
+    partialExitQtyExact: undefined,
+    partialExitComponentExact: undefined,
+    partialExitFeeExact: undefined,
     entryFillSource: "live",
     entryOrderId: entry.fill.orderId,
     entryFee: entry.fill.fee,
@@ -6712,6 +6948,12 @@ function confirmedEntryRung(
       fallbackTimestamp,
     filledQty: toNumber(confirmed.filledQty),
     filledQtyExact: confirmed.filledQty.toString(),
+    // Fresh fill: no partial exit yet (review 6317119584 #1) — clear
+    // any remainder/partial evidence the theoretical spread carried.
+    remainingQtyExact: undefined,
+    partialExitQtyExact: undefined,
+    partialExitComponentExact: undefined,
+    partialExitFeeExact: undefined,
     entryFillSource: "live",
     entryOrderId: confirmed.orderId,
     entryFee: confirmed.fee,
@@ -6885,9 +7127,6 @@ function executeLadderLiveEvents(
       if (partialStampedEntryKeys.has(key)) return;
       partialStampedEntryKeys.add(key);
       ensurePartialGeometryMerged(entry.entryTimestamp);
-      const list =
-        entry.side === "long" ? partialW.longRungs : partialW.shortRungs;
-      const at = list.findIndex((r) => r.rungIndex === entry.rungIndex);
       const fillEvent =
         fills.find(
           (f) =>
@@ -6907,6 +7146,30 @@ function executeLadderLiveEvents(
             c.rungIndex === entry.rungIndex &&
             entry.entryTimestamp === undefined),
       );
+      // Seed geometry for THIS fill's generation (review 6317119584
+      // #2): the geometry merge above only contributes bases > 0
+      // from the post-stop bar snapshot, where a ladder that seeded
+      // AND stopped on its fill candle has its base cleared to 0 —
+      // merging it kept the PREVIOUS ladder's base (100) in the
+      // recovery payload while the entry checkpoint carried the new
+      // seed base (110), so the retry evaluated the surviving rung
+      // against the stale stop. Derive the base from the confirmed
+      // fill's own level/step (the same derivation the entry
+      // checkpoint applies) before stamping; closed lifetimes stay
+      // filtered by the merge above and by removePartialRung.
+      if (fillEvent !== undefined) {
+        ensureEntrySideGeometry(
+          partialW,
+          barGeometryForTs(entry.entryTimestamp) ?? w,
+          fillEvent,
+          options,
+        );
+      }
+      // Re-read the slot AFTER the geometry derivation: replacing a
+      // generation rebuilds the side's rung list wholesale.
+      const list =
+        entry.side === "long" ? partialW.longRungs : partialW.shortRungs;
+      const at = list.findIndex((r) => r.rungIndex === entry.rungIndex);
       const existing = at >= 0 ? list[at] : undefined;
       const existingIsThisLifetime =
         existing !== undefined &&
@@ -7046,13 +7309,20 @@ function executeLadderLiveEvents(
       const entryQty = entry
         ? entry.fill.filledQty
         : ladderCloseQtyDecimal(close);
-      const matchedQty = Decimal.min(entryQty, fill.filledQty);
+      // Cumulative completion (review 6317119584 #1): see
+      // settledCloseBookedPnl — prior partials book in this one trade.
+      const prior =
+        entry !== undefined
+          ? ladderPriorPartialEvidence({})
+          : ladderPriorPartialEvidence(close);
+      const filledNow = Decimal.min(entryQty, fill.filledQty);
+      const matchedQty = prior.qty.plus(filledNow);
       const priceDelta =
         close.side === "long"
           ? fill.filledPrice.minus(entryPrice)
           : entryPrice.minus(fill.filledPrice);
-      const confirmedComponent = priceDelta
-        .times(matchedQty)
+      const confirmedComponent = prior.component
+        .plus(priceDelta.times(filledNow))
         .minus(entryFee)
         .minus(fill.fee);
       const capitalBeforeModel = money(close.capitalBefore);
@@ -7091,9 +7361,9 @@ function executeLadderLiveEvents(
         entryFee,
         entryOrderId: entry?.fill.orderId ?? close.entryOrderId,
         exitOrderId: fill.orderId,
-        exitFee: fill.fee,
-        exitFilledQty: toNumber(fill.filledQty),
-        exitFilledQtyExact: fill.filledQty.toString(),
+        exitFee: prior.fee.plus(fill.fee),
+        exitFilledQty: toNumber(matchedQty),
+        exitFilledQtyExact: matchedQty.toString(),
         fillSource: "live",
       });
     };
@@ -7476,6 +7746,111 @@ function executeLadderLiveEvents(
         // rides into the NEXT close's payload, and replay merging
         // preserves this checkpoint's cleared marker.
       });
+    // Confirmed PARTIAL exit retention (review 6317119584 #1): the
+    // venue filled part of this close, so before the partial failure
+    // rolls the bar back, persist a checkpoint (pre-bar cursor,
+    // snapshot capital) whose rung keeps the ORIGINAL held quantity
+    // (`filledQtyExact`) plus the separate remaining quantity and
+    // cumulative partial-exit evidence. The retry then requests only
+    // the remainder, compares the fill against it, and books one
+    // cumulative trade when the remainder reaches zero. A failed
+    // save leaves the fill unretained (kill-switch path), never a
+    // silent rollback over a real venue fill.
+    let persistedPartialExitCount = 0;
+    const onConfirmedPartialExit: LadderOnConfirmedPartialExit = (
+      close,
+      fill,
+      requestedQty,
+      entries,
+    ) =>
+      Effect.gen(function* () {
+        const recoveryId = `ladder-partial-close:${close.side}:${close.rungIndex}:${fill.orderId}`;
+        const checkpointW = cloneWorking(snapshot);
+        const geometryW = barGeometryForTs(close.closedTimestamp) ?? w;
+        overlayEntryGeometry(checkpointW, geometryW, fills);
+        for (const stamp of confirmedEntryStamps) {
+          stampConfirmedEntryInto(checkpointW, stamp);
+        }
+        const list = sideRungs(checkpointW, close.side);
+        const at = list.findIndex((r) => rungMatchesCloseLifetime(r, close));
+        if (at < 0) {
+          unretainedConfirmedExitRef.current = {
+            orderId: fill.orderId,
+            recoveryId,
+          };
+          return yield* Effect.fail(
+            new PaperTradingRepositoryError(
+              `ladder partial close ${recoveryId} for confirmed exit ${fill.orderId} has no rung to retain the fill on`,
+            ),
+          );
+        }
+        const rung = list[at]!;
+        const entry = entries.find((e) => entryMatchesCloseLifetime(e, close));
+        const entryPrice =
+          entry !== undefined
+            ? entry.fill.filledPrice
+            : money(rung.entryPrice > 0 ? rung.entryPrice : close.entryPrice);
+        const prior = ladderPriorPartialEvidence(rung);
+        const priceDelta =
+          close.side === "long"
+            ? fill.filledPrice.minus(entryPrice)
+            : entryPrice.minus(fill.filledPrice);
+        const componentNow = priceDelta.times(fill.filledQty).minus(fill.fee);
+        const partialFields = {
+          remainingQtyExact: requestedQty.minus(fill.filledQty).toString(),
+          partialExitQtyExact: prior.qty.plus(fill.filledQty).toString(),
+          partialExitComponentExact: prior.component
+            .plus(componentNow)
+            .toString(),
+          partialExitFeeExact: prior.fee.plus(fill.fee).toString(),
+        };
+        list[at] = { ...rung, ...partialFields };
+        // Mirror onto partialW: earlier confirmed closes this batch
+        // are recovery-retained, and replay merges this newer
+        // canonical checkpoint over their payloads by lifetime.
+        const partialList = sideRungs(partialW, close.side);
+        const partialAt = partialList.findIndex((r) =>
+          rungMatchesCloseLifetime(r, close),
+        );
+        if (partialAt >= 0) {
+          partialList[partialAt] = {
+            ...partialList[partialAt],
+            ...partialFields,
+          };
+        }
+        const baseState = workingToState(
+          options,
+          checkpointW,
+          state.lastTimestamp,
+          state,
+        );
+        const checkpointState = {
+          ...baseState,
+          exitOnlyCandles: mergeLadderExitOnlyCandles(
+            baseState.exitOnlyCandles,
+            accumulatedCheckpointMarkers,
+          ),
+        };
+        unretainedConfirmedExitRef.current = {
+          orderId: fill.orderId,
+          recoveryId,
+        };
+        const saveOutcome = yield* saveLadderStateWithRetry(
+          repo,
+          services.killSwitch,
+          checkpointState,
+          `state save failed after a confirmed partial ladder close ${fill.orderId}`,
+        );
+        if (!saveOutcome.saved) {
+          return yield* Effect.fail(
+            new PaperTradingRepositoryError(
+              `failed to persist ladder partial close ${recoveryId} for confirmed exit ${fill.orderId} (kill-switch engagement: ${saveOutcome.killSwitchEngagement})`,
+            ),
+          );
+        }
+        unretainedConfirmedExitRef.current = null;
+        persistedPartialExitCount += 1;
+      });
     const outcome = yield* executeLadderBarLive(
       fills,
       closes,
@@ -7487,6 +7862,7 @@ function executeLadderLiveEvents(
       repo,
       Option.isSome(services.gateway) ? services.gateway.value : undefined,
       onConfirmedExit,
+      onConfirmedPartialExit,
       onConfirmedEntry,
       onBracketAttached,
       processedBarTimestamps,
@@ -7605,6 +7981,7 @@ function executeLadderLiveEvents(
       entryW,
       snapshot,
       partialRecoveryIds,
+      persistedPartialExitCount,
     );
     if (deferredOutcome !== null) return deferredOutcome;
     if (partialAppliedThrough >= 0) {
