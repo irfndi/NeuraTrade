@@ -288,6 +288,16 @@ export interface LadderPaperRungState {
    */
   readonly filledQty?: number;
   /**
+   * Exact confirmed quantity as Decimal text (review 6316236166): the
+   * numeric `filledQty` above is rounded to 8dp for display/legacy
+   * paths, so a confirmed `0.250000004` would reload as `0.25` and a
+   * rounded close request would book the rung closed with dust held.
+   * Persisted verbatim (never through a number) so a checkpoint reload
+   * sizes the close request and the full-fill comparison from the
+   * exact held quantity.
+   */
+  readonly filledQtyExact?: string;
+  /**
    * Venue evidence for a LIVE fill: `entryPrice`/`filledQty` above carry the
    * CONFIRMED values from this order, and the absolute quote-currency fee it
    * charged. Absent for simulated fills (no venue order exists).

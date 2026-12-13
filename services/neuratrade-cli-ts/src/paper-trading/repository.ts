@@ -197,6 +197,10 @@ interface LadderRungJson {
   readonly entryBar: number;
   readonly entryTimestamp: number;
   readonly filledQty?: number;
+  /** Exact confirmed quantity as Decimal text (review 6316236166):
+   *  persisted verbatim so a checkpoint reload never rounds it
+   *  through the numeric `filledQty` above. */
+  readonly filledQtyExact?: string;
   readonly entryFillSource?: "live";
   readonly entryOrderId?: string;
   /** Confirmed venue fee, persisted as a decimal string. */
@@ -2871,6 +2875,7 @@ export class PaperTradingRepositorySQLite implements PaperTradingRepositoryServi
             entryBar: r.entryBar,
             entryTimestamp: r.entryTimestamp,
             filledQty: r.filledQty,
+            filledQtyExact: r.filledQtyExact,
             entryFillSource: r.entryFillSource,
             entryOrderId: r.entryOrderId,
             entryFee: r.entryFee === undefined ? undefined : money(r.entryFee),
@@ -2889,6 +2894,7 @@ export class PaperTradingRepositorySQLite implements PaperTradingRepositoryServi
             entryBar: r.entryBar,
             entryTimestamp: r.entryTimestamp,
             filledQty: r.filledQty,
+            filledQtyExact: r.filledQtyExact,
             entryFillSource: r.entryFillSource,
             entryOrderId: r.entryOrderId,
             entryFee: r.entryFee === undefined ? undefined : money(r.entryFee),
@@ -2985,6 +2991,7 @@ export class PaperTradingRepositorySQLite implements PaperTradingRepositoryServi
       entryBar: r.entryBar,
       entryTimestamp: r.entryTimestamp,
       filledQty: r.filledQty,
+      filledQtyExact: r.filledQtyExact,
       entryFillSource: r.entryFillSource,
       entryOrderId: r.entryOrderId,
       entryFee: r.entryFee === undefined ? undefined : money(r.entryFee),

@@ -313,6 +313,12 @@ export interface LadderCloseEvent {
   readonly closedTimestamp: number;
   /** The rung's persisted filledQty — the exact size the close must send. */
   readonly qty?: number;
+  /** Exact Decimal text of the held quantity (review 6316236166):
+   *  carried from the rung's `filledQtyExact` so a close modeled
+   *  after a checkpoint reload sizes its venue request (and the
+   *  full-fill comparison) from the exact held quantity, never the
+   *  8dp-rounded `qty` number above. */
+  readonly qtyExact?: string;
   /**
    * Confirmed venue evidence for a LIVE rung. `entryFee`/`entryOrderId` are
    * carried from the rung (set when its entry fill was confirmed) so the
@@ -519,6 +525,30 @@ function rungPositionFraction(
   return Math.max(0, Math.min(1, (opts.maxPositionPct ?? 100) / 100));
 }
 
+/** Exact held quantity from its persisted Decimal text (review
+ *  6316236166): undefined when absent/invalid/non-positive, so callers
+ *  fall back to the numeric quantity exactly as before. */
+function ladderExactQtyDecimal(exact: string | undefined): Decimal | undefined {
+  if (exact === undefined) return undefined;
+  try {
+    const parsed = money(exact);
+    return parsed.isFinite() && parsed.greaterThan(0) ? parsed : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+/** Held quantity for a modeled close (review 6316236166): the rung's
+ *  exact Decimal text wins over the rounded numeric `qty`, so a
+ *  checkpoint-reloaded `0.250000004` never rounds to `0.25` on the
+ *  close request or the partial-vs-full comparison. */
+function ladderCloseQtyDecimal(close: LadderCloseEvent): Decimal {
+  return (
+    ladderExactQtyDecimal(close.qtyExact) ??
+    (close.qty !== undefined && close.qty > 0 ? money(close.qty) : money(0))
+  );
+}
+
 /** Close one rung at `exitPrice`, updating working capital (mirrors the
  *  backtest's closeRung, with Decimal money accounting) and recording the
  *  close event for the live executor. */
@@ -580,6 +610,7 @@ function closeRung(
     closedTimestamp: closedAt.getTime(),
     // The rung's persisted entry size — the live close must send exactly it.
     qty: r.filledQty,
+    qtyExact: r.filledQtyExact,
     entryFee: r.entryFee,
     entryOrderId: r.entryOrderId,
     positionFraction,
@@ -917,6 +948,9 @@ function fillLadderSide(ctx: LadderBarContext, side: LadderSide): void {
       entryBar: ctx.barIndex,
       entryTimestamp: candle.timestamp.getTime(),
       filledQty: sized.qty.greaterThan(0) ? toNumber(sized.qty) : undefined,
+      filledQtyExact: sized.qty.greaterThan(0)
+        ? sized.qty.toString()
+        : undefined,
       // Entry-time sizing fraction (review 6312080197 #1): held-rung
       // PnL sizes from this forever, independent of later cap changes.
       positionFraction: Math.max(
@@ -1470,6 +1504,7 @@ function capturePausedSideCandidates(
         entryBar: ctx.barIndex,
         entryTimestamp: candle.timestamp.getTime(),
         filledQty: toNumber(sized.qty),
+        filledQtyExact: sized.qty.toString(),
         positionFraction: Math.max(
           0,
           Math.min(1, (opts.maxPositionPct ?? 100) / 100),
@@ -2649,6 +2684,7 @@ function ladderRestoredArmedRung(
     entryBar: 0,
     entryTimestamp: 0,
     filledQty: undefined,
+    filledQtyExact: undefined,
     entryFillSource: undefined,
     entryOrderId: undefined,
     entryFee: undefined,
@@ -2890,10 +2926,12 @@ function executeLadderCloseStep(
     // `close.qty` number — the request AND the partial check in
     // executeLadderCloseLive must compare against the exact held
     // quantity (0.250000004 held vs a 0.25 request misbooks dust).
+    // After a checkpoint reload there is no same-batch entry, so the
+    // close's persisted exact text (review 6316236166) supplies it.
     const confirmedQty =
       matchedEntry !== undefined && matchedEntry.fill.filledQty.greaterThan(0)
         ? matchedEntry.fill.filledQty
-        : undefined;
+        : ladderExactQtyDecimal(close.qtyExact);
     const confirmed = yield* executeLadderCloseLive(
       close,
       w,
@@ -2955,11 +2993,7 @@ function settledCloseBookedPnl(
   const entry = entries.find((e) => entryMatchesCloseLifetime(e, close));
   const entryPrice = entry ? entry.fill.filledPrice : money(close.entryPrice);
   const entryFee = entry ? entry.fill.fee : (close.entryFee ?? money(0));
-  const entryQty = entry
-    ? entry.fill.filledQty
-    : close.qty === undefined
-      ? money(0)
-      : money(close.qty);
+  const entryQty = entry ? entry.fill.filledQty : ladderCloseQtyDecimal(close);
   if (
     !entryPrice.greaterThan(0) ||
     !entryQty.greaterThan(0) ||
@@ -3297,7 +3331,24 @@ function executeLadderBarLive(
         closes,
         orderableFills.filter((fill) => blockedFills.has(fill)),
       );
+    // Per-rung revived deferral (review 6316236166): a confirmed
+    // capture-only candidate defers only steps OUTSIDE its own
+    // candle. Remaining eligible entries from the SAME candle still
+    // submit (subject to the same guard/pause/bracket checks below)
+    // — stopping at the first revived fill dropped the second
+    // same-candle entry forever once the checkpoint marked the
+    // candle exit-only. Any close on/after the fill candle, and any
+    // later-candle step, still defers before dispatch.
+    const revivedDeferral: LadderRevivedDeferralState = {
+      fromTs: undefined,
+      fill: undefined,
+    };
     for (const step of steps) {
+      if (
+        ladderRevivedDeferralBlocksStep(revivedDeferral, step.kind, step.ts)
+      ) {
+        return yield* Effect.fail(ladderRevivedDeferralError(revivedDeferral));
+      }
       if (step.kind === "close") {
         const closeIndex = step.closeIndex;
         const close = closes[closeIndex]!;
@@ -3454,20 +3505,17 @@ function executeLadderBarLive(
       // together) were never evaluated. Dispatching the modeled
       // later-candle steps first would send them against the stale
       // model — the old long's T3 stop at its pre-revival boundary
-      // before the T2 stop that closes both. Defer the rest of the
-      // batch: the failure path holds with this entry checkpointed
-      // (fill candle exit-only from checkpoint time, #6) and exits
+      // before the T2 stop that closes both. Deferral is PER-RUNG
+      // (review 6316236166): record this fill candle and keep
+      // submitting its remaining eligible entries; the loop-top
+      // guard fails before the first close on/after the candle or
+      // later-candle step, and the end-of-loop guard below fails
+      // when no such step remains. The failure path holds with
+      // every confirmed same-candle entry checkpointed (fill candle
+      // exit-only from checkpoint time, #6) and exits
       // recovery-retained, and the next iteration re-models the fill
       // candle first. Later candles stay eligible once it settles.
-      if (
-        ladderRevivedUnevaluatedFromTs(entries, fills, closes) !== undefined
-      ) {
-        return yield* Effect.fail(
-          new ExchangeError(
-            `${REVIVED_DEFERRED_PREFIX}: ${fill.side} rung ${fill.rungIndex} confirmed with unevaluated fill-candle exits — later-candle orders deferred until that candle settles`,
-          ),
-        );
-      }
+      ladderNoteRevivedDeferral(revivedDeferral, fill, closes);
       stampPendingBracketOnLiveRung(w, fill, outcome);
       if (outcome.bracketPending) {
         // STOP submitting entries after the first bracket failure
@@ -3479,6 +3527,14 @@ function executeLadderBarLive(
         blockRemainingEntries();
       }
     }
+    // No later step triggered the deferral (the revived fill candle
+    // was the batch tail): still defer per-rung so the confirmed
+    // entries hold in their checkpoints with the fill candle
+    // exit-only, exactly as the immediate stop did before review
+    // 6316236166 let same-candle entries finish first.
+    if (revivedDeferral.fromTs !== undefined) {
+      return yield* Effect.fail(ladderRevivedDeferralError(revivedDeferral));
+    }
     // Unsent fills are the orderable fills never confirmed (suppressed,
     // bracket-blocked, or skipped once entries blocked) — identity by
     // fill object, never reconstructed from side+index keys, which
@@ -3489,21 +3545,23 @@ function executeLadderBarLive(
     // send a reduce-only order for a position never opened). Geometry
     // comes from the pre-bar snapshot (#5); side bases likewise.
     //
-    // EXCEPT capture-only carried-pause candidates (review
-    // 6315959838 #1): they never changed the model (no rung marked
-    // filled, no seed installed), so restoring an armed rung for one
-    // would PLANT geometry the model never had — a sweep ending on
-    // the carried candle persisted that rung, reconciliation seeded
-    // the ladder from it, and the next candle missed the fresh-seed
-    // entry it would have taken modeled in one call. Genuine
-    // model-changing unsent fills (ordinary fills, modeled provisional
-    // candidates) keep their armed restoration.
+    // EXCEPT capture-only paused-bar candidates (reviews 6315959838
+    // #1 for carried, 6316236166 for provisional): they never changed
+    // the model (no rung marked filled, no seed installed), so
+    // restoring an armed rung for one would PLANT geometry the model
+    // never had — a sweep ending on the blocked candle persisted
+    // that rung even after the modeled stop cleared the side, and
+    // the next candle then missed the fresh-seed entry it would
+    // have taken modeled in one call (the stale provisional rung
+    // suppressed the seed). Genuine model-changing unsent fills
+    // (ordinary fills, flat-side provisional candidates marked
+    // filled in-model) keep their armed restoration.
     const unsentFills = orderableFills.filter(
       (fill) =>
         !confirmedFills.has(fill) &&
         !supersededFills.has(fill) &&
         !(
-          fill.candidateOrigin === "carried" &&
+          fill.candidateOrigin !== undefined &&
           fill.candidateModeledFilled !== true
         ),
     );
@@ -4545,6 +4603,7 @@ const ladderRecoveryRungSchema = S.Struct({
   entryBar: S.Finite,
   entryTimestamp: S.Finite,
   filledQty: S.optional(S.Finite),
+  filledQtyExact: S.optional(ladderDecimalText),
   entryFillSource: S.optional(S.Literal("live")),
   entryOrderId: S.optional(S.String),
   entryFee: S.optional(ladderDecimalText),
@@ -4661,6 +4720,30 @@ function validLadderRecoveryNumbers(decoded: LadderRecoveryDecoded): boolean {
   );
 }
 
+/** Quantity evidence for one recovery rung (review 6316236166):
+ *  exact Decimal text, when present, is a positive held quantity
+ *  stamped only on filled rungs and also satisfies the
+ *  filled-evidence check when the rounded numeric quantity is 0. */
+function validLadderRecoveryRungQty(
+  rung: LadderRecoveryDecoded["state"]["longRungs"][number],
+): boolean {
+  const exactQty =
+    rung.filledQtyExact === undefined ? undefined : money(rung.filledQtyExact);
+  if (exactQty !== undefined && !exactQty.greaterThan(0)) return false;
+  if (rung.filled) {
+    // A filled rung must carry the evidence its exits are sized from.
+    return (
+      rung.entryPrice > 0 &&
+      ((rung.filledQty !== undefined && rung.filledQty > 0) ||
+        exactQty !== undefined)
+    );
+  }
+  return (
+    (rung.filledQty === undefined || rung.filledQty >= 0) &&
+    rung.filledQtyExact === undefined
+  );
+}
+
 function validLadderRecoveryRung(
   rung: LadderRecoveryDecoded["state"]["longRungs"][number],
   side: "long" | "short",
@@ -4685,13 +4768,7 @@ function validLadderRecoveryRung(
   if (rung.bracketStopLoss !== undefined && !(rung.bracketStopLoss > 0)) {
     return false;
   }
-  if (rung.filled) {
-    // A filled rung must carry the evidence its exits are sized from.
-    return (
-      rung.entryPrice > 0 && rung.filledQty !== undefined && rung.filledQty > 0
-    );
-  }
-  return rung.filledQty === undefined || rung.filledQty >= 0;
+  return validLadderRecoveryRungQty(rung);
 }
 
 function validLadderRecoveryTrades(decoded: LadderRecoveryDecoded): boolean {
@@ -4734,6 +4811,7 @@ function parseLadderRecovery(payload: string): LadderRecoveryPayload | null {
       entryBar: r.entryBar,
       entryTimestamp: r.entryTimestamp,
       filledQty: r.filledQty,
+      filledQtyExact: r.filledQtyExact,
       entryFillSource: r.entryFillSource,
       entryOrderId: r.entryOrderId,
       entryFee: r.entryFee === undefined ? undefined : money(r.entryFee),
@@ -5487,6 +5565,7 @@ function confirmedCloseFunding(
     entryBar: 0,
     entryTimestamp: close.entryTimestamp,
     filledQty: close.qty,
+    filledQtyExact: close.qtyExact,
     positionFraction: close.positionFraction,
   };
   // Confirmed capital chain (review 6312860851 #10): funding sizes off
@@ -5557,6 +5636,7 @@ function applyConfirmedEntries(
         ...rung,
         entryPrice: toNumber(entry.fill.filledPrice),
         filledQty: toNumber(entry.fill.filledQty),
+        filledQtyExact: entry.fill.filledQty.toString(),
         entryOrderId: entry.fill.orderId,
         entryFee: entry.fill.fee,
         entryFillSource: "live",
@@ -5623,6 +5703,7 @@ function replaceSuppressedModeledRung(
     entryPrice: toNumber(entry.fill.filledPrice),
     entryTimestamp: entry.entryTimestamp ?? otherLifetime,
     filledQty: toNumber(entry.fill.filledQty),
+    filledQtyExact: entry.fill.filledQty.toString(),
     entryFillSource: "live",
     entryOrderId: entry.fill.orderId,
     entryFee: entry.fill.fee,
@@ -5697,6 +5778,7 @@ function stampRevivedConfirmedEntry(
     entryPrice: toNumber(entry.fill.filledPrice),
     entryTimestamp: entry.entryTimestamp ?? 0,
     filledQty: toNumber(entry.fill.filledQty),
+    filledQtyExact: entry.fill.filledQty.toString(),
     entryFillSource: "live" as const,
     entryOrderId: entry.fill.orderId,
     entryFee: entry.fill.fee,
@@ -5991,9 +6073,7 @@ function reconcileLiveLadderAccounting(
     const entryFee = entry ? entry.fill.fee : (close.entryFee ?? money(0));
     const entryQty = entry
       ? entry.fill.filledQty
-      : close.qty === undefined
-        ? money(0)
-        : money(close.qty);
+      : ladderCloseQtyDecimal(close);
     if (
       !entryPrice.greaterThan(0) ||
       !entryQty.greaterThan(0) ||
@@ -6141,6 +6221,49 @@ function ladderRevivedUnevaluatedFromTs(
   return earliest;
 }
 
+/** Per-rung revived deferral state for dispatch (review
+ *  6316236166): the earliest unevaluated revived fill candle plus
+ *  the first fill that opened it. Extracted from the live executor
+ *  for complexity. */
+interface LadderRevivedDeferralState {
+  fromTs: number | undefined;
+  fill: LadderFillEvent | undefined;
+}
+
+function ladderNoteRevivedDeferral(
+  state: LadderRevivedDeferralState,
+  fill: LadderFillEvent,
+  closes: readonly LadderCloseEvent[],
+): void {
+  const ts = ladderUnevaluatedRevivedFillTs(fill, closes);
+  if (ts === undefined) return;
+  state.fromTs = state.fromTs === undefined ? ts : Math.min(state.fromTs, ts);
+  state.fill ??= fill;
+}
+
+/** Whether dispatch must defer before this step: everything except
+ *  an ENTRY on the revived fill candle itself (those still submit
+ *  per-rung; closes on/after that candle and all later-candle
+ *  steps defer until the candle settles). */
+function ladderRevivedDeferralBlocksStep(
+  state: LadderRevivedDeferralState,
+  stepKind: "entry" | "close",
+  stepTs: number,
+): boolean {
+  return (
+    state.fromTs !== undefined &&
+    !(stepKind === "entry" && stepTs === state.fromTs)
+  );
+}
+
+function ladderRevivedDeferralError(
+  state: LadderRevivedDeferralState,
+): ExchangeError {
+  return new ExchangeError(
+    `${REVIVED_DEFERRED_PREFIX}: ${state.fill?.side} rung ${state.fill?.rungIndex} confirmed with unevaluated fill-candle exits — later-candle orders deferred until that candle settles`,
+  );
+}
+
 /** Success outcome for the live executor, with the optional
  *  revived-unevaluated cursor bar attached only when present. */
 function ladderLiveSuccessOutcome(
@@ -6282,6 +6405,7 @@ function overlayEntryGeometry(
             entryBar: 0,
             entryTimestamp: 0,
             filledQty: undefined,
+            filledQtyExact: undefined,
             entryFillSource: undefined,
             entryOrderId: undefined,
             entryFee: undefined,
@@ -6462,6 +6586,7 @@ function partialConfirmedEntryRung(
       matchingClose?.entryTimestamp ??
       fallbackTimestamp,
     filledQty: toNumber(entry.fill.filledQty),
+    filledQtyExact: entry.fill.filledQty.toString(),
     entryFillSource: "live",
     entryOrderId: entry.fill.orderId,
     entryFee: entry.fill.fee,
@@ -6506,6 +6631,7 @@ function confirmedEntryRung(
       matchingClose?.entryTimestamp ??
       fallbackTimestamp,
     filledQty: toNumber(confirmed.filledQty),
+    filledQtyExact: confirmed.filledQty.toString(),
     entryFillSource: "live",
     entryOrderId: confirmed.orderId,
     entryFee: confirmed.fee,
@@ -6572,6 +6698,7 @@ function executeLadderLiveEvents(
   processedThrough?: CandleLike,
   windowTruncated?: boolean,
   processedBarTimestamps?: readonly number[],
+  barGeometryByTs?: ReadonlyMap<number, WorkingState>,
 ): Effect.Effect<
   LadderLiveOutcome | null,
   PaperTradingRepositoryError | KillSwitchError
@@ -6611,12 +6738,33 @@ function executeLadderLiveEvents(
     // the retained exit onto the current canonical state by rung
     // lifetime (see mergeLadderRecoveryOntoCurrent), so an
     // unrefreshed payload can never overwrite the newer checkpoint.
-    let partialGeometryMerged = false;
+    // Fill-bar geometry lookup (review 6316236166): the modeled
+    // post-bar snapshot for a candle timestamp, or undefined for
+    // legacy fills without one (callers fall back to `w`).
+    const barGeometryForTs = (
+      ts: number | undefined,
+    ): WorkingState | undefined =>
+      ts === undefined ? undefined : barGeometryByTs?.get(ts);
+    // Recovery payloads merge geometry as of THEIR close's bar, not
+    // the final batch state: a later candle's reseed (base/step)
+    // must never ride into an earlier close's snapshot, where
+    // replay would keep it over the newer entry checkpoint's base.
+    // Merging is monotonic by bar timestamp — each payload keeps
+    // the geometry prefix current at its own close.
+    let partialGeometryMergedThroughTs = Number.NEGATIVE_INFINITY;
     const partialStampedEntryKeys = new Set<string>();
-    const ensurePartialGeometryMerged = (): void => {
-      if (partialGeometryMerged) return;
-      partialGeometryMerged = true;
-      mergeEntryGeometryIntoPartial(partialW, entryW);
+    const ensurePartialGeometryMerged = (throughTs?: number): void => {
+      const ts = throughTs ?? Number.NEGATIVE_INFINITY;
+      if (ts <= partialGeometryMergedThroughTs) return;
+      partialGeometryMergedThroughTs = ts;
+      const geometryW = barGeometryForTs(throughTs);
+      if (geometryW === undefined) {
+        mergeEntryGeometryIntoPartial(partialW, entryW);
+        return;
+      }
+      const barEntryW = cloneWorking(snapshot);
+      overlayEntryGeometry(barEntryW, geometryW, fills);
+      mergeEntryGeometryIntoPartial(partialW, barEntryW);
     };
     // Stamp one confirmed entry into the partial state (lifetime
     // graft: reuse the slot's existing rung geometry only when it IS
@@ -6635,7 +6783,7 @@ function executeLadderLiveEvents(
       const key = `${entry.side}:${entry.rungIndex}:${entry.fill.orderId}`;
       if (partialStampedEntryKeys.has(key)) return;
       partialStampedEntryKeys.add(key);
-      ensurePartialGeometryMerged();
+      ensurePartialGeometryMerged(entry.entryTimestamp);
       const list =
         entry.side === "long" ? partialW.longRungs : partialW.shortRungs;
       const at = list.findIndex((r) => r.rungIndex === entry.rungIndex);
@@ -6788,9 +6936,7 @@ function executeLadderLiveEvents(
       const entryFee = entry ? entry.fill.fee : (close.entryFee ?? money(0));
       const entryQty = entry
         ? entry.fill.filledQty
-        : close.qty === undefined
-          ? money(0)
-          : money(close.qty);
+        : ladderCloseQtyDecimal(close);
       const matchedQty = Decimal.min(entryQty, fill.filledQty);
       const priceDelta =
         close.side === "long"
@@ -6849,7 +6995,7 @@ function executeLadderLiveEvents(
       never
     > =>
       Effect.gen(function* () {
-        ensurePartialGeometryMerged();
+        ensurePartialGeometryMerged(close.closedTimestamp);
         for (const entry of entries) {
           stampEntryIntoPartial(entry, close.entryPrice);
         }
@@ -6934,6 +7080,66 @@ function executeLadderLiveEvents(
     const entryW = cloneWorking(snapshot);
     overlayEntryGeometry(entryW, w, fills);
     let persistedEntryCount = 0;
+    // Fill-bar entry checkpoints (review 6316236166): each confirmed
+    // entry checkpoints the PRE-BATCH snapshot overlaid with geometry
+    // from its OWN fill candle's modeled snapshot, then stamped with
+    // every confirmed fill so far (each with its own bar's geometry).
+    // Overlaying the final batch state instead let a later candle's
+    // reseed (base/step) ride into an earlier revived fill's
+    // checkpoint — the next iteration then evaluated the fill candle
+    // against geometry from candles whose orders were never sent.
+    const confirmedEntryStamps: Array<{
+      readonly fill: LadderFillEvent;
+      readonly confirmed: FuturesOrderFill;
+      readonly bracket?: LadderLiveBracket;
+    }> = [];
+    let entryCheckpointW: WorkingState | null = null;
+    const stampConfirmedEntryInto = (
+      targetW: WorkingState,
+      stamp: {
+        readonly fill: LadderFillEvent;
+        readonly confirmed: FuturesOrderFill;
+        readonly bracket?: LadderLiveBracket;
+      },
+    ): void => {
+      const geometryW = barGeometryForTs(stamp.fill.entryTimestamp) ?? w;
+      ensureEntrySideGeometry(targetW, geometryW, stamp.fill, options);
+      const list = sideRungs(targetW, stamp.fill.side);
+      const theoreticalCandidate = sideRungs(geometryW, stamp.fill.side).find(
+        (r) => r.rungIndex === stamp.fill.rungIndex && r.filled,
+      );
+      const theoretical =
+        theoreticalCandidate !== undefined &&
+        (stamp.fill.entryTimestamp === undefined ||
+          theoreticalCandidate.entryTimestamp === stamp.fill.entryTimestamp)
+          ? theoreticalCandidate
+          : undefined;
+      const matchingClose = closes.find((c) =>
+        fillMatchesCloseLifetime(stamp.fill, c),
+      );
+      const stamped = confirmedEntryRung(
+        stamp.fill,
+        stamp.confirmed,
+        stamp.bracket,
+        theoretical,
+        matchingClose,
+        options,
+        last.timestamp.getTime(),
+      );
+      const at = list.findIndex((r) => r.rungIndex === stamp.fill.rungIndex);
+      if (at >= 0) list[at] = stamped;
+      else list.push(stamped);
+    };
+    const buildEntryCheckpointW = (): WorkingState => {
+      const checkpointW = cloneWorking(snapshot);
+      const lastStamp = confirmedEntryStamps[confirmedEntryStamps.length - 1]!;
+      const geometryW = barGeometryForTs(lastStamp.fill.entryTimestamp) ?? w;
+      overlayEntryGeometry(checkpointW, geometryW, fills);
+      for (const stamp of confirmedEntryStamps) {
+        stampConfirmedEntryInto(checkpointW, stamp);
+      }
+      return checkpointW;
+    };
     const unretainedEntryRef: UnretainedConfirmedEntryRef = {
       current: null,
     };
@@ -6969,9 +7175,11 @@ function executeLadderLiveEvents(
         const at = list.findIndex((r) => r.rungIndex === fill.rungIndex);
         if (at >= 0) list[at] = stamped;
         else list.push(stamped);
+        confirmedEntryStamps.push({ fill, confirmed, bracket });
+        entryCheckpointW = buildEntryCheckpointW();
         const entryStateBase = workingToState(
           options,
-          entryW,
+          entryCheckpointW,
           state.lastTimestamp,
           state,
         );
@@ -7036,7 +7244,11 @@ function executeLadderLiveEvents(
       never
     > =>
       Effect.gen(function* () {
-        for (const target of [entryW, w]) {
+        for (const target of [
+          entryW,
+          w,
+          ...(entryCheckpointW !== null ? [entryCheckpointW] : []),
+        ]) {
           const list =
             fill.side === "long" ? target.longRungs : target.shortRungs;
           const at = list.findIndex((r) => r.rungIndex === fill.rungIndex);
@@ -7069,7 +7281,7 @@ function executeLadderLiveEvents(
         }
         const entryStateBase = workingToState(
           options,
-          entryW,
+          entryCheckpointW ?? entryW,
           state.lastTimestamp,
           state,
         );
@@ -7949,6 +8161,12 @@ function modelLadderBars(
   const fills: LadderFillEvent[] = [];
   const closes: LadderCloseEvent[] = [];
   const evaluatedBarTimestamps = new Set<number>();
+  // Post-bar working-state snapshot per modeled candle (review
+  // 6316236166): entry checkpoints and recovery payloads overlay
+  // geometry from the FILL candle's snapshot — never the final
+  // batch state, whose later reseeds would rewrite an earlier
+  // fill's base/step in its checkpoint.
+  const barSnapshots = new Map<number, WorkingState>();
   let processedThrough: CandleLike | undefined;
   const trendPeriod = Math.max(0, options.trendFilterPeriod ?? 0);
   // Pending exit-only markers ahead of the pre-iteration cursor,
@@ -7999,10 +8217,17 @@ function modelLadderBars(
     if (evaluated) evaluatedBarTimestamps.add(candle.timestamp.getTime());
     fills.push(...barEvents.fills);
     closes.push(...barEvents.closes);
+    barSnapshots.set(candleTs, cloneWorking(w));
     if (recoveredBar && !evaluated) break;
     processedThrough = candle;
   }
-  return { fills, closes, evaluatedBarTimestamps, processedThrough };
+  return {
+    fills,
+    closes,
+    evaluatedBarTimestamps,
+    processedThrough,
+    barSnapshots,
+  };
 }
 
 /** Post-fetch entry-block decision (review 6312080197 #1/#5/#7):
@@ -8315,6 +8540,7 @@ export function runLadderPaperTradingIteration(
       processedThrough,
       windowTruncated,
       processedBarTimestampsAll,
+      modeled.barSnapshots,
     );
     if (liveResult?.holdResult) return liveResult.holdResult;
     const liveRecoveryIds = liveResult?.recoveryIds ?? [];
