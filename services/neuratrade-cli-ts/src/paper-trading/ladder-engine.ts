@@ -759,6 +759,14 @@ function closeRung(
   // reconciliation reclassifies it from the confirmed fill exactly
   // as on the normal dispatch path.
   verifiedTerminalComponent?: Decimal,
+  // Original trigger time of the verified completion (review
+  // 6322209334 #1): funding intervals count entry → ORIGINAL trigger,
+  // never entry → the later candle that re-detects the stop in the
+  // re-model — one extra 8h interval deducted there can move a
+  // break-even verified fill across a drawdown limit its confirmed
+  // booking (trigger-stamped) never breaches. Absent/unrepresentable
+  // keeps the candle time.
+  verifiedTriggerTimestamp?: number,
 ): void {
   const leverage = Math.max(1, opts.leverage ?? 1);
   const positionFraction = rungPositionFraction(r, opts);
@@ -782,7 +790,10 @@ function closeRung(
   const funding = fundingCostForRung(
     r,
     capitalBefore,
-    closedAt.getTime(),
+    verifiedTerminalComponent !== undefined &&
+      isRepresentableEpochMs(verifiedTriggerTimestamp)
+      ? verifiedTriggerTimestamp
+      : closedAt.getTime(),
     opts,
   );
   if (!suppressModeledEffects) {
@@ -1088,6 +1099,18 @@ interface LadderVerifiedTerminalClose {
   readonly entryOrderId?: string;
   readonly entryTimestamp: number;
   readonly component: Decimal;
+  /** Original order's trigger candle (review 6322209334 #1): the
+   *  re-model's funding for this completion counts intervals to
+   *  THIS time, and the completion itself is applied on the first
+   *  modeled candle at/after it (review 6322209334 #3). Undefined
+   *  when the persisted stamp is missing/unrepresentable — funding
+   *  then keeps the modeled candle time and no proactive
+   *  application happens. */
+  readonly triggerTimestamp?: number;
+  /** Quantity-weighted exit price of the verified fill (prior
+   *  partials + this delta), used only when the completion is
+   *  applied proactively without a modeled close to carry one. */
+  readonly exitPrice?: number;
 }
 
 /** True when this rung's modeled close is an unresolved pending close
@@ -1103,16 +1126,86 @@ function rungCloseIsPending(
   );
 }
 
-/** Verified terminal PnL component for this rung in the re-model
- *  pass, when its completion is already venue-proven (review
- *  6321896208 #4). */
-function rungVerifiedTerminalComponent(
+/** Verified terminal close for this rung in the re-model pass,
+ *  when its completion is already venue-proven (review 6321896208
+ *  #4): carries the confirmed component AND the original trigger
+ *  time its funding must count to (review 6322209334 #1). */
+function rungVerifiedTerminalClose(
   ctx: LadderBarContext,
   rung: LadderPaperRungState,
-): Decimal | undefined {
+): LadderVerifiedTerminalClose | undefined {
   return ctx.verifiedTerminalCloses?.find((verified) =>
     rungMatchesCloseLifetime(rung, verified),
-  )?.component;
+  );
+}
+
+/** Apply proven terminal completions that come due on this candle
+ *  BEFORE any side manages its exits (review 6322209334 #3): a
+ *  verified loss must already be in working capital when a
+ *  dependent realized-drawdown exit evaluates, even when the
+ *  re-model does not independently emit a close for that rung
+ *  (its stop no longer touches at the re-modeled geometry). Each
+ *  due completion emits exactly once — here, at its original
+ *  trigger timestamp, with its confirmed component and trigger
+ *  funding — and its rung leaves working state, so the modeled
+ *  paths and the post-model standalone replay find it already
+ *  closed (the replay attaches the carried delta, no duplicate,
+ *  no replacement order). Unresolved (pending) closes are never
+ *  applied here, and price-driven exits for every other rung
+ *  still evaluate normally below. A completion whose trigger
+ *  candle precedes this window applies on the first modeled
+ *  candle at/after it; one whose modeled close already fired on
+ *  an earlier candle simply finds no rung left. */
+function applyDueVerifiedTerminalCloses(ctx: LadderBarContext): void {
+  const verifiedList = ctx.verifiedTerminalCloses;
+  if (verifiedList === undefined || verifiedList.length === 0) return;
+  const candleTs = ctx.candle.timestamp.getTime();
+  const due = verifiedList
+    .filter(
+      (verified) =>
+        isRepresentableEpochMs(verified.triggerTimestamp) &&
+        verified.triggerTimestamp <= candleTs,
+    )
+    .sort(
+      (a, b) =>
+        (a.triggerTimestamp ?? 0) - (b.triggerTimestamp ?? 0) ||
+        a.rungIndex - b.rungIndex,
+    );
+  for (const verified of due) {
+    const triggerTimestamp = verified.triggerTimestamp;
+    if (!isRepresentableEpochMs(triggerTimestamp)) continue;
+    const rung = sideRungs(ctx.w, verified.side).find(
+      (candidate) =>
+        candidate.filled &&
+        candidate.entryTimestamp <= candleTs &&
+        rungMatchesCloseLifetime(candidate, verified),
+    );
+    if (rung === undefined) continue;
+    if (rungCloseIsPending(ctx, rung)) continue;
+    closeRung(
+      ctx.w,
+      rung,
+      verified.exitPrice ?? rung.entryPrice,
+      "stop",
+      ctx.opts,
+      ctx.events,
+      new Date(triggerTimestamp),
+      false,
+      verified.component,
+      triggerTimestamp,
+    );
+    // Mirror the standalone synthetic close (which the post-model
+    // replay would have inserted for this completion): a proven
+    // stop completion is pause-eligible, settled later from the
+    // booked PnL sign — see ladderCloseFromPartialRung.
+    const emitted = ctx.events.closes[ctx.events.closes.length - 1];
+    if (emitted !== undefined) emitted.pauseAfterLoss = true;
+    setSideRungs(
+      ctx.w,
+      verified.side,
+      sideRungs(ctx.w, verified.side).filter((candidate) => candidate !== rung),
+    );
+  }
 }
 
 type LadderSide = "long" | "short";
@@ -1409,6 +1502,7 @@ function applyLadderRiskExit(
   const { w, opts, events } = ctx;
   const closesBefore = events.closes.length;
   for (const rung of exit.closeRungs) {
+    const verified = rungVerifiedTerminalClose(ctx, rung);
     closeRung(
       w,
       rung,
@@ -1418,7 +1512,8 @@ function applyLadderRiskExit(
       events,
       ctx.candle.timestamp,
       rungCloseIsPending(ctx, rung),
-      rungVerifiedTerminalComponent(ctx, rung),
+      verified?.component,
+      verified?.triggerTimestamp,
     );
   }
   // Stamp the closes that triggered the pause (review 6312860851 #1) so
@@ -1553,6 +1648,7 @@ function closeLadderTargets(ctx: LadderBarContext, side: LadderSide): void {
       (opts.conservativeIntrabar ?? true) === false ||
       !enteredOnCurrentBar(rung, candle.timestamp.getTime(), ctx.barIndex);
     if (targetTouched && canCloseOnSameBar) {
+      const verified = rungVerifiedTerminalClose(ctx, rung);
       closeRung(
         w,
         rung,
@@ -1562,7 +1658,8 @@ function closeLadderTargets(ctx: LadderBarContext, side: LadderSide): void {
         events,
         candle.timestamp,
         rungCloseIsPending(ctx, rung),
-        rungVerifiedTerminalComponent(ctx, rung),
+        verified?.component,
+        verified?.triggerTimestamp,
       );
       anyFillClosed = true;
       continue;
@@ -1573,6 +1670,7 @@ function closeLadderTargets(ctx: LadderBarContext, side: LadderSide): void {
       candle.timestamp.getTime() - rung.entryTimestamp >=
         ctx.maxHoldBars * ctx.millisecondsPerBar
     ) {
+      const verified = rungVerifiedTerminalClose(ctx, rung);
       closeRung(
         w,
         rung,
@@ -1582,7 +1680,8 @@ function closeLadderTargets(ctx: LadderBarContext, side: LadderSide): void {
         events,
         candle.timestamp,
         rungCloseIsPending(ctx, rung),
-        rungVerifiedTerminalComponent(ctx, rung),
+        verified?.component,
+        verified?.triggerTimestamp,
       );
       anyFillClosed = true;
       continue;
@@ -1909,6 +2008,10 @@ export function advanceLadderBar(
       if (opts.isLive === true && !entriesBlocked && !recoveredBar) {
         capturePausedCandidateFills(pauseContext, candidateOrigin);
       }
+      // Proven completions due on this candle book first (review
+      // 6322209334 #3), so dependent drawdown exits on either side
+      // evaluate against confirmed capital.
+      applyDueVerifiedTerminalCloses(pauseContext);
       manageLadderSide(pauseContext, "long");
       manageLadderSide(pauseContext, "short");
     }
@@ -1948,6 +2051,13 @@ export function advanceLadderBar(
     // loss reset: the elapsed progression carries it (6314892115 #8).
     w.pauseElapsed = Math.max(w.pauseElapsed ?? 0, w.paused);
   }
+
+  // Proven terminal completions due on this candle book BEFORE
+  // either side manages (review 6322209334 #3): a dependent
+  // realized-drawdown exit must evaluate against capital that
+  // already includes them, whether or not the model emits a
+  // close for the completed rung itself.
+  applyDueVerifiedTerminalCloses(context);
 
   // Re-seed long ladder while flat.
   seedLadderSide(context, "long");
@@ -5111,13 +5221,14 @@ function executeLadderBarLive(
         // callback treats the failed predecessor as pending (rung
         // open, modeled PnL reversed, its unbooked effects excluded
         // from the later snapshot), so retaining it never books the
-        // failed order. The first failure is preserved and replaces
-        // the original failure via failAfterTerminalFlush.
-        let firstFlushFailure:
-          | ExchangeError
-          | RiskError
-          | PaperTradingRepositoryError
-          | undefined;
+        // failed order. EVERY failure is preserved (review
+        // 6322209334 #2) and replaces the original failure via
+        // failAfterTerminalFlush — a single failure propagates
+        // verbatim; several combine into one repository error
+        // listing each, cause chained to the first.
+        const flushFailures: Array<
+          ExchangeError | RiskError | PaperTradingRepositoryError
+        > = [];
         for (let closeIndex = 0; closeIndex < closes.length; closeIndex++) {
           if (
             settledCloseIndexes.has(closeIndex) ||
@@ -5179,13 +5290,23 @@ function executeLadderBarLive(
             [...pending],
           ).pipe(Effect.result);
           if (flushed._tag === "Failure") {
-            firstFlushFailure ??= flushed.failure;
+            flushFailures.push(flushed.failure);
             continue;
           }
           settledCloseIndexes.add(closeIndex);
         }
-        if (firstFlushFailure !== undefined) {
-          return yield* Effect.fail(firstFlushFailure);
+        if (flushFailures.length === 1) {
+          return yield* Effect.fail(flushFailures[0]!);
+        }
+        if (flushFailures.length > 1) {
+          return yield* Effect.fail(
+            new PaperTradingRepositoryError(
+              flushFailures
+                .map((failure) => ladderLiveFailureReason(failure))
+                .join("; "),
+              flushFailures[0],
+            ),
+          );
         }
       });
     // Flush, then fail with the ORIGINAL failure (extracted for
@@ -6274,12 +6395,31 @@ function killSwitchEngagementNote(
  */
 function unretainedExitEngagementNote(
   services: LadderOptionalServices,
-  exit: UnretainedConfirmedExit,
+  exits: readonly UnretainedConfirmedExit[],
 ): Effect.Effect<string, KillSwitchError, never> {
-  const reason = `confirmed ladder rung exit ${exit.orderId} could not be recovery-persisted (${exit.recoveryId}); manual reconciliation required`;
+  // Every unretained order is identified (review 6322209334 #2):
+  // the singular wording is preserved for one exit; several list
+  // each order id and recovery id so reconciliation never sees
+  // only the last failure.
+  const reason =
+    exits.length === 1
+      ? `confirmed ladder rung exit ${exits[0]!.orderId} could not be recovery-persisted (${exits[0]!.recoveryId}); manual reconciliation required`
+      : `confirmed ladder rung exits ${exits.map((exit) => exit.orderId).join(", ")} could not be recovery-persisted (${exits.map((exit) => exit.recoveryId).join(", ")}); manual reconciliation required`;
   return Effect.gen(function* () {
-    if (exit.killSwitchEngagement !== undefined) {
-      return killSwitchEngagementNote(exit.killSwitchEngagement, reason);
+    // Threaded outcomes verbatim when EVERY exit already attempted
+    // engagement: report the worst of them, never re-engage. A
+    // failed-to-persist engage outranks unavailable, which
+    // outranks a persisted engagement.
+    if (exits.every((exit) => exit.killSwitchEngagement !== undefined)) {
+      const threaded = exits.map((exit) => exit.killSwitchEngagement!);
+      const worst = threaded.includes("engage-failed")
+        ? "engage-failed"
+        : threaded.includes("unavailable")
+          ? "unavailable"
+          : threaded.includes("engaged")
+            ? "engaged"
+            : "not-needed";
+      return killSwitchEngagementNote(worst, reason);
     }
     if (Option.isNone(services.killSwitch)) {
       return killSwitchEngagementNote("unavailable", reason);
@@ -8514,9 +8654,33 @@ interface UnretainedConfirmedExit {
   readonly killSwitchEngagement?: LadderStateSaveOutcome["killSwitchEngagement"];
 }
 
-/** Mutable cell for the unretained exit (assigned inside the onConfirmedExit closure). */
+/** Mutable per-order cells for unretained exits (assigned inside
+ *  the onConfirmedExit closure). Keyed by exit order id, in first
+ *  failure order (review 6322209334 #2): one failed recovery write
+ *  must never overwrite another's record, and a later successful
+ *  write clears ONLY its own order's entry — each pending record
+ *  remains until ITS durable write succeeds. */
 interface UnretainedConfirmedExitRef {
-  current: UnretainedConfirmedExit | null;
+  readonly byOrderId: Map<string, UnretainedConfirmedExit>;
+}
+
+function recordUnretainedConfirmedExit(
+  ref: UnretainedConfirmedExitRef,
+  exit: UnretainedConfirmedExit,
+): void {
+  ref.byOrderId.set(exit.orderId, exit);
+}
+
+function clearUnretainedConfirmedExit(
+  ref: UnretainedConfirmedExitRef,
+  orderId: string,
+  recoveryId: string,
+): void {
+  for (const [key, exit] of ref.byOrderId) {
+    if (key === orderId || exit.recoveryId === recoveryId) {
+      ref.byOrderId.delete(key);
+    }
+  }
 }
 
 /** A venue-confirmed entry that neither state nor recovery retained. */
@@ -9192,7 +9356,7 @@ function executeLadderLiveEvents(
     // booking nor recovery retained it, so the kill switch must latch
     // with its order id instead of an ordinary rollback.
     const unretainedConfirmedExitRef: UnretainedConfirmedExitRef = {
-      current: null,
+      byOrderId: new Map(),
     };
     const removePartialRung = (close: LadderCloseEvent): void => {
       // Record the closed lifetime first (review 6316820236 major):
@@ -9411,27 +9575,26 @@ function executeLadderLiveEvents(
           partialClosedLifetimes.push(...closedLifetimesBeforeClose);
           partialCumulative = partialCumulativeBeforeClose;
           partialAppliedThrough = index - 1;
-          unretainedConfirmedExitRef.current = {
+          recordUnretainedConfirmedExit(unretainedConfirmedExitRef, {
             orderId: fill.orderId,
             recoveryId,
-          };
+          });
           return yield* Effect.fail(
             new PaperTradingRepositoryError(
               `failed to persist ladder rung recovery ${recoveryId} for confirmed exit ${fill.orderId}: ${saved.reason}`,
             ),
           );
         }
-        // The retry saved this exit (review 6321896208 #3): clear its
-        // unretained status so the outer handler no longer reports it
-        // unbooked (or latches the kill switch over a retained fill).
-        // A failure recorded for a DIFFERENT order stays untouched.
-        if (
-          unretainedConfirmedExitRef.current !== null &&
-          (unretainedConfirmedExitRef.current.orderId === fill.orderId ||
-            unretainedConfirmedExitRef.current.recoveryId === recoveryId)
-        ) {
-          unretainedConfirmedExitRef.current = null;
-        }
+        // The retry saved this exit (review 6321896208 #3): clear
+        // ONLY its own unretained record so the outer handler no
+        // longer reports it unbooked (or latches the kill switch
+        // over a retained fill). Records for OTHER orders whose
+        // writes still failed stay pending (review 6322209334 #2).
+        clearUnretainedConfirmedExit(
+          unretainedConfirmedExitRef,
+          fill.orderId,
+          recoveryId,
+        );
         partialRecoveryIds.push(recoveryId);
       });
     // Incremental per-rung ENTRY persistence (review 6310298142 #3):
@@ -9765,10 +9928,10 @@ function executeLadderLiveEvents(
         const list = sideRungs(checkpointW, close.side);
         const at = list.findIndex((r) => rungMatchesCloseLifetime(r, close));
         if (at < 0) {
-          unretainedConfirmedExitRef.current = {
+          recordUnretainedConfirmedExit(unretainedConfirmedExitRef, {
             orderId: fill.orderId,
             recoveryId,
-          };
+          });
           return yield* Effect.fail(
             new PaperTradingRepositoryError(
               `ladder partial close ${recoveryId} for confirmed exit ${fill.orderId} has no rung to retain the fill on`,
@@ -9823,10 +9986,10 @@ function executeLadderLiveEvents(
             [...accumulatedCheckpointMarkers, close.closedTimestamp],
           ),
         };
-        unretainedConfirmedExitRef.current = {
+        recordUnretainedConfirmedExit(unretainedConfirmedExitRef, {
           orderId: fill.orderId,
           recoveryId,
-        };
+        });
         const saveOutcome = yield* saveLadderStateWithRetry(
           repo,
           services.killSwitch,
@@ -9837,18 +10000,25 @@ function executeLadderLiveEvents(
           // Thread the checkpoint's OWN engagement outcome (review
           // 6319523445 #6): the outer handler reports it verbatim and
           // engages only when no attempt was made here.
-          unretainedConfirmedExitRef.current = {
+          recordUnretainedConfirmedExit(unretainedConfirmedExitRef, {
             orderId: fill.orderId,
             recoveryId,
             killSwitchEngagement: saveOutcome.killSwitchEngagement,
-          };
+          });
           return yield* Effect.fail(
             new PaperTradingRepositoryError(
               `failed to persist ladder partial close ${recoveryId} for confirmed exit ${fill.orderId} (kill-switch engagement: ${saveOutcome.killSwitchEngagement})`,
             ),
           );
         }
-        unretainedConfirmedExitRef.current = null;
+        // This order's checkpoint landed: clear only its record —
+        // another order's failed write stays pending (review
+        // 6322209334 #2).
+        clearUnretainedConfirmedExit(
+          unretainedConfirmedExitRef,
+          fill.orderId,
+          recoveryId,
+        );
         persistedPartialExitCount += 1;
       });
     const outcome = yield* executeLadderBarLive(
@@ -9940,8 +10110,10 @@ function executeLadderLiveEvents(
         },
       };
     }
-    const unretainedConfirmedExit = unretainedConfirmedExitRef.current;
-    if (unretainedConfirmedExit !== null) {
+    const unretainedConfirmedExits = [
+      ...unretainedConfirmedExitRef.byOrderId.values(),
+    ];
+    if (unretainedConfirmedExits.length > 0) {
       // Review 6309269704 #6: a venue-confirmed exit whose recovery
       // insert failed is NOT an ordinary unconfirmed close. Neither
       // booking nor recovery retained the fill, so latch the switch
@@ -9952,8 +10124,15 @@ function executeLadderLiveEvents(
       // id + unbooked survive every outcome.
       const engagementNote = yield* unretainedExitEngagementNote(
         services,
-        unretainedConfirmedExit,
+        unretainedConfirmedExits,
       );
+      // EVERY unretained order is named (review 6322209334 #2) —
+      // singular wording preserved for one, each id listed for
+      // several — with the preserved failure list appended so no
+      // insert failure is dropped behind the first.
+      const exitOrderList = unretainedConfirmedExits
+        .map((exit) => exit.orderId)
+        .join(", ");
       return {
         recoveryIds: [...partialRecoveryIds],
         holdResult: {
@@ -9963,7 +10142,7 @@ function executeLadderLiveEvents(
           openRungs: openRungCount(snapshot),
           closedThisIteration: 0,
           bookingStatus: "unbooked",
-          note: `${engagementNote}; exit order ${unretainedConfirmedExit.orderId} unbooked until recovery commits`,
+          note: `${engagementNote}; exit order${unretainedConfirmedExits.length === 1 ? "" : "s"} ${exitOrderList} unbooked until recovery commits (failure: ${failureReason})`,
         },
       };
     }
@@ -11039,6 +11218,22 @@ function ladderDispatchInputs(input: {
       .minus(entryFee)
       .minus(delta.fee);
   };
+  const verifiedExitPriceOf = (
+    side: LadderCloseEvent["side"],
+    entryPrice: Decimal,
+    prior: LadderPriorPartialEvidence,
+    filledNow: Decimal,
+    delta: LadderReconciledPartialDelta,
+  ): number =>
+    toNumber(
+      ladderWeightedExitPrice(
+        side,
+        entryPrice,
+        prior,
+        filledNow,
+        delta.qty.greaterThan(0) ? delta.notional.div(delta.qty) : entryPrice,
+      ),
+    );
   const computeVerifiedTerminalCloses = (): LadderVerifiedTerminalClose[] => {
     const verifiedTerminalCloses: LadderVerifiedTerminalClose[] = [];
     for (const outcome of input.outcomes) {
@@ -11046,6 +11241,8 @@ function ladderDispatchInputs(input: {
       const { rung, delta } = outcome;
       if (!delta.qty.greaterThan(0)) continue;
       const remaining = ladderPartialRemainingQty(rung) ?? delta.qty;
+      const filledNow = Decimal.min(remaining, delta.qty);
+      const prior = ladderPriorPartialEvidence(rung);
       verifiedTerminalCloses.push({
         side: rung.side,
         rungIndex: rung.rungIndex,
@@ -11054,9 +11251,20 @@ function ladderDispatchInputs(input: {
         component: verifiedComponentOf(
           rung.side,
           money(rung.entryPrice),
-          ladderPriorPartialEvidence(rung),
+          prior,
           rung.entryFee ?? money(0),
-          Decimal.min(remaining, delta.qty),
+          filledNow,
+          delta,
+        ),
+        // The ORIGINAL order's trigger candle (review 6322209334
+        // #1/#3): funding counts to it, and the completion is due
+        // on the first re-modeled candle at/after it.
+        triggerTimestamp: rung.partialCloseTriggerTimestamp,
+        exitPrice: verifiedExitPriceOf(
+          rung.side,
+          money(rung.entryPrice),
+          prior,
+          filledNow,
           delta,
         ),
       });
@@ -11088,6 +11296,8 @@ function ladderDispatchInputs(input: {
         Math.max(1, input.options.leverage ?? 1),
       );
       if (plan.kind !== "complete") continue;
+      const filledNow = Decimal.min(ladderCloseQtyDecimal(close), delta.qty);
+      const prior = ladderPriorPartialEvidence(close);
       verifiedTerminalCloses.push({
         side: close.side,
         rungIndex: close.rungIndex,
@@ -11096,9 +11306,17 @@ function ladderDispatchInputs(input: {
         component: verifiedComponentOf(
           close.side,
           money(close.entryPrice),
-          ladderPriorPartialEvidence(close),
+          prior,
           close.entryFee ?? money(0),
-          Decimal.min(ladderCloseQtyDecimal(close), delta.qty),
+          filledNow,
+          delta,
+        ),
+        triggerTimestamp: close.partialCloseTriggerTimestamp,
+        exitPrice: verifiedExitPriceOf(
+          close.side,
+          money(close.entryPrice),
+          prior,
+          filledNow,
           delta,
         ),
       });
