@@ -217,6 +217,9 @@ interface LadderRungJson {
   readonly partialCloseOrderQtyExact?: string;
   readonly partialCloseOrderNotionalExact?: string;
   readonly partialCloseOrderFeeExact?: string;
+  /** Triggering candle timestamp (ms) of that order (review
+   *  6319523445 #2), persisted for the standalone synthetic close. */
+  readonly partialCloseTriggerTimestamp?: number;
   readonly entryFillSource?: "live";
   readonly entryOrderId?: string;
   /** Confirmed venue fee, persisted as a decimal string. */
@@ -2900,6 +2903,7 @@ export class PaperTradingRepositorySQLite implements PaperTradingRepositoryServi
             partialCloseOrderQtyExact: r.partialCloseOrderQtyExact,
             partialCloseOrderNotionalExact: r.partialCloseOrderNotionalExact,
             partialCloseOrderFeeExact: r.partialCloseOrderFeeExact,
+            partialCloseTriggerTimestamp: r.partialCloseTriggerTimestamp,
             entryFillSource: r.entryFillSource,
             entryOrderId: r.entryOrderId,
             entryFee: r.entryFee === undefined ? undefined : money(r.entryFee),
@@ -2927,6 +2931,7 @@ export class PaperTradingRepositorySQLite implements PaperTradingRepositoryServi
             partialCloseOrderQtyExact: r.partialCloseOrderQtyExact,
             partialCloseOrderNotionalExact: r.partialCloseOrderNotionalExact,
             partialCloseOrderFeeExact: r.partialCloseOrderFeeExact,
+            partialCloseTriggerTimestamp: r.partialCloseTriggerTimestamp,
             entryFillSource: r.entryFillSource,
             entryOrderId: r.entryOrderId,
             entryFee: r.entryFee === undefined ? undefined : money(r.entryFee),
@@ -3032,6 +3037,7 @@ export class PaperTradingRepositorySQLite implements PaperTradingRepositoryServi
       partialCloseOrderQtyExact: r.partialCloseOrderQtyExact,
       partialCloseOrderNotionalExact: r.partialCloseOrderNotionalExact,
       partialCloseOrderFeeExact: r.partialCloseOrderFeeExact,
+      partialCloseTriggerTimestamp: r.partialCloseTriggerTimestamp,
       entryFillSource: r.entryFillSource,
       entryOrderId: r.entryOrderId,
       entryFee: r.entryFee === undefined ? undefined : money(r.entryFee),

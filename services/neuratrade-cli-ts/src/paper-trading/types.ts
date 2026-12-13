@@ -345,6 +345,17 @@ export interface LadderPaperRungState {
   /** Cumulative fee of that order at snapshot. */
   readonly partialCloseOrderFeeExact?: string;
   /**
+   * Timestamp (ms epoch) of the candle that triggered the partial
+   * close order above (review 6319523445 #2). Persisted with the
+   * other partial-order fields so standalone reconciliation can
+   * stamp its synthetic close with THIS order's own trigger candle
+   * instead of the oldest pending exit-only marker, which may
+   * belong to an unrelated earlier close (wrong `closedAt`, wrong
+   * UTC day for daily-loss accounting). Absent on pre-#2
+   * checkpoints (legacy rows keep the marker fallback).
+   */
+  readonly partialCloseTriggerTimestamp?: number;
+  /**
    * Venue evidence for a LIVE fill: `entryPrice`/`filledQty` above carry the
    * CONFIRMED values from this order, and the absolute quote-currency fee it
    * charged. Absent for simulated fills (no venue order exists).
