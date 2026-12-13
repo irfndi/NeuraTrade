@@ -1,6 +1,6 @@
 import { Buffer } from "node:buffer";
 import * as grpc from "@grpc/grpc-js";
-import { timingSafeEqual } from "node:crypto";
+import { createHash, timingSafeEqual } from "node:crypto";
 import {
   TelegramServiceService,
   type TelegramServiceServer,
@@ -20,6 +20,8 @@ import {
   type SendRiskEventResponse,
 } from "./proto/telegram_service";
 import { Bot } from "grammy";
+import { withRetryThrow } from "./retry";
+import { classifyError } from "./telegram-errors";
 import {
   formatActionAlertMessage,
   formatQuestProgressMessage,
@@ -34,34 +36,42 @@ type ParseMode = "HTML" | "Markdown" | "MarkdownV2";
 const HEALTH_CHECK_METHOD_PATH = "/telegram.TelegramService/HealthCheck";
 const CREDENTIAL_COMPARE_BYTES = 4096;
 
-function copyCredentialToFixedBuffer(value: Buffer): Buffer {
-  const padded = Buffer.alloc(CREDENTIAL_COMPARE_BYTES);
-  // lgtm[js/insufficient-password-hash]
-  // This is a timing-safe credential comparison helper, not password hashing.
-  for (let i = 0; i < CREDENTIAL_COMPARE_BYTES; i += 1) {
-    padded[i] = i < value.length ? value[i] : 0;
+/**
+ * Timing-safe credential comparison via fixed-size SHA-256 digests. The
+ * previous scheme allocated two 4 KiB padded buffers and ran a per-byte
+ * copy loop on EVERY authenticated request. Expected secrets come from a
+ * tiny config set, so their digests are cached (bounded); the provided
+ * secret is hashed per call (one 32-byte compare, no padding loops).
+ * Semantics preserved: empty secrets never match, lengths must be equal
+ * and within the 4096-byte bound.
+ */
+const expectedDigestCache = new Map<string, Buffer>();
+
+function expectedDigest(expected: string): Buffer {
+  let digest = expectedDigestCache.get(expected);
+  if (digest === undefined) {
+    if (expectedDigestCache.size >= 16) expectedDigestCache.clear();
+    digest = createHash("sha256").update(expected, "utf8").digest();
+    expectedDigestCache.set(expected, digest);
   }
-  return padded;
+  return digest;
 }
 
 export function safeCredentialEqual(
   provided: string,
   expected: string,
 ): boolean {
+  if (provided.length === 0 || expected.length === 0) return false;
   const providedBytes = Buffer.from(provided, "utf8");
   const expectedBytes = Buffer.from(expected, "utf8");
-  const providedPadded = copyCredentialToFixedBuffer(providedBytes);
-  const expectedPadded = copyCredentialToFixedBuffer(expectedBytes);
-
-  const bytesMatch = timingSafeEqual(providedPadded, expectedPadded);
-  return (
-    providedBytes.length > 0 &&
-    expectedBytes.length > 0 &&
-    providedBytes.length === expectedBytes.length &&
-    providedBytes.length <= CREDENTIAL_COMPARE_BYTES &&
-    expectedBytes.length <= CREDENTIAL_COMPARE_BYTES &&
-    bytesMatch
-  );
+  if (
+    providedBytes.length !== expectedBytes.length ||
+    providedBytes.length > CREDENTIAL_COMPARE_BYTES
+  ) {
+    return false;
+  }
+  const providedDigest = createHash("sha256").update(providedBytes).digest();
+  return timingSafeEqual(providedDigest, expectedDigest(expected));
 }
 
 export function createAuthInterceptor(
@@ -131,6 +141,9 @@ function ensureChatId<
   return false;
 }
 
+/** Max concurrent event streams per chat (see addEventStream). */
+const MAX_STREAMS_PER_CHAT = 8;
+
 export class TelegramGrpcServer {
   private readonly bot: Bot;
   private readonly eventStreams = new Map<
@@ -147,22 +160,49 @@ export class TelegramGrpcServer {
     text: string,
     parseMode?: ParseMode,
   ): Promise<string> {
+    // Telegram rejects >4096-char texts; fail locally with a clear error
+    // instead of burning a round-trip on a guaranteed API rejection.
+    if (text.length > 4096) {
+      throw new Error(
+        `Message exceeds Telegram's 4096-character limit (${text.length})`,
+      );
+    }
     const options = parseMode ? { parse_mode: parseMode } : undefined;
-    const sent = await this.bot.api.sendMessage(chatId, text, options);
+    // Retry transient Telegram failures (429/network) with capped backoff
+    // (retry_after honored up to maxDelayMs) instead of failing the RPC.
+    const sent = await withRetryThrow(
+      () => this.bot.api.sendMessage(chatId, text, options),
+      classifyError,
+      { maxRetries: 2, initialDelayMs: 250, maxDelayMs: 5000 },
+    );
     return sent.message_id.toString();
   }
 
   private addEventStream(
     chatId: string,
     call: grpc.ServerWritableStream<StreamEventsRequest, TelegramEvent>,
-  ): void {
+  ): boolean {
     const current = this.eventStreams.get(chatId);
     if (current) {
+      // Cap concurrent streams per chat: unbounded subscriptions are a
+      // slow memory/connection leak. Excess streams are ended immediately.
+      if (current.size >= MAX_STREAMS_PER_CHAT) {
+        logger.warn("StreamEvents subscription cap reached; ending stream", {
+          chatId,
+        });
+        try {
+          call.end();
+        } catch {
+          // Stream already closed by the peer; nothing to clean up.
+        }
+        return false;
+      }
       current.add(call);
-      return;
+      return true;
     }
 
     this.eventStreams.set(chatId, new Set([call]));
+    return true;
   }
 
   private removeEventStream(
@@ -186,9 +226,19 @@ export class TelegramGrpcServer {
       return;
     }
 
-    for (const stream of streams) {
+    for (const stream of [...streams]) {
       try {
-        stream.write(event);
+        // Respect backpressure: write() === false means the consumer is
+        // slow and grpc-js is buffering unboundedly. End that stream
+        // (consumer may resubscribe) instead of growing memory forever.
+        if (!stream.write(event)) {
+          this.removeEventStream(event.chatId, stream);
+          try {
+            stream.end();
+          } catch {
+            // Already closed by the peer.
+          }
+        }
       } catch {
         this.removeEventStream(event.chatId, stream);
       }
@@ -258,10 +308,15 @@ export class TelegramGrpcServer {
       return;
     }
 
-    this.addEventStream(chatId, call);
+    if (!this.addEventStream(chatId, call)) {
+      return;
+    }
     logger.info("StreamEvents subscribed", { chatId });
 
+    let cleaned = false;
     const cleanup = () => {
+      if (cleaned) return;
+      cleaned = true;
       this.removeEventStream(chatId, call);
       logger.info("StreamEvents unsubscribed", { chatId });
     };

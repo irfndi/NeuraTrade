@@ -1,8 +1,9 @@
 import { Bot, GrammyError, HttpError } from "grammy";
 import { Hono } from "hono";
 import { cors } from "hono/cors";
-import { logger as honoLogger } from "hono/logger";
 import { secureHeaders } from "hono/secure-headers";
+import { withRetryThrow } from "./retry";
+import { classifyError } from "./telegram-errors";
 import { config } from "./src/config";
 import { BackendApiClient } from "./src/api/client";
 import { registerAllCommands } from "./src/commands";
@@ -11,7 +12,12 @@ import { SessionManager } from "./src/session";
 import { logger } from "./src/utils/logger";
 import { safeCredentialEqual, startGrpcServer } from "./grpc-server";
 
-const bot = new Bot(config.botToken);
+// Bound every Telegram API call (grammY default is 500s — a hung
+// connection would freeze the bot indefinitely). 120s stays safely above
+// the 30s long-poll window while cutting worst-case stalls 4x.
+const bot = new Bot(config.botToken, {
+  client: { timeoutSeconds: 120 },
+});
 
 const api = new BackendApiClient({
   baseUrl: config.apiBaseUrl,
@@ -25,6 +31,22 @@ const sessionCleanupIntervalId = setInterval(() => {
     logger.info("Session cleanup completed", { cleanedCount: cleaned });
   }
 }, 60_000);
+
+// Per-update timing middleware MUST be registered before command handlers
+// (grammY runs middleware in registration order; registered after, it
+// never wraps handlers and only ever saw pass-through updates).
+bot.use(async (ctx, next) => {
+  const start = Date.now();
+  try {
+    await next();
+  } finally {
+    // Timing only; errors propagate to bot.catch (single error logger).
+    logger.info("Update processed", {
+      updateId: ctx.update.update_id,
+      timeMs: Date.now() - start,
+    });
+  }
+});
 
 registerAllCommands(bot, api, sessions);
 
@@ -51,7 +73,8 @@ bot.catch((err) => {
 const app = new Hono();
 app.use("*", secureHeaders());
 app.use("*", cors());
-app.use("*", honoLogger());
+// No honoLogger: per-request access logs (incl. every /health probe)
+// cost allocations on the hot path; structured app logs remain.
 
 app.get("/health", (c) => {
   // Return degraded status if bot is not configured
@@ -104,9 +127,19 @@ app.post("/send-message", async (c) => {
   if (!chatId || !text) {
     return c.json({ error: "Missing chatId or text" }, 400);
   }
+  if (!(text.length <= 4096)) {
+    return c.json(
+      { error: "Message text must be a string of at most 4096 characters" },
+      400,
+    );
+  }
 
   try {
-    await bot.api.sendMessage(chatId, text, { parse_mode: parseMode });
+    await withRetryThrow(
+      () => bot.api.sendMessage(chatId, text, { parse_mode: parseMode }),
+      classifyError,
+      { maxRetries: 2, initialDelayMs: 250, maxDelayMs: 5000 },
+    );
     return c.json({ ok: true });
   } catch (error) {
     logger.error("Failed to send message", error as Error, { chatId });
@@ -135,7 +168,16 @@ if (!config.usePolling && bot) {
     }
 
     const update = await c.req.json();
-    await bot.handleUpdate(update);
+    // Bound the ack: a slow handler must not hold Telegram's webhook
+    // response open (Telegram retries/redelivers on timeout → duplicate
+    // command execution). Processing continues in the background;
+    // handler errors surface via bot.catch. Race only — no cancellation.
+    await Promise.race([
+      bot.handleUpdate(update).catch((error) => {
+        logger.error("Webhook update handling failed", error as Error);
+      }),
+      new Promise((resolve) => setTimeout(resolve, 5000)),
+    ]);
     return c.json({ ok: true });
   });
 }
@@ -144,6 +186,9 @@ const server = Bun.serve({
   fetch: app.fetch,
   port: config.port,
   hostname: process.env.BIND_HOST || "0.0.0.0",
+  // Webhook/send payloads are tiny JSON; cap request bodies (auth still
+  // runs before parse, but an unbounded body costs memory first).
+  maxRequestBodySize: 1_000_000,
 });
 
 logger.info("Telegram service started", {
@@ -164,23 +209,14 @@ const startBot = async () => {
 
   if (config.usePolling) {
     logger.info("Starting bot in polling mode");
-    await registerTelegramCommandMenu(bot);
 
-    // Enable verbose polling debug
-    bot.use(async (ctx, next) => {
-      const start = Date.now();
-      try {
-        await next();
-        logger.info("Update processed", {
-          updateId: ctx.update.update_id,
-          timeMs: Date.now() - start,
-        });
-      } catch (e) {
-        const err = e instanceof Error ? e : new Error(String(e));
-        logger.error("Update processing failed", err, {
-          updateId: ctx.update.update_id,
-        });
-      }
+    // Menu registration is off the critical path: fire it alongside the
+    // webhook deletion instead of serializing two Telegram RTTs before
+    // the first poll.
+    void registerTelegramCommandMenu(bot).catch((e) => {
+      logger.warn("Failed to register Telegram command menu", {
+        error: String(e),
+      });
     });
 
     try {
@@ -191,8 +227,11 @@ const startBot = async () => {
     }
 
     logger.info("Starting polling...");
-    // Start polling - this is blocking
+    // Start polling - this is blocking. Only request update types the
+    // handlers consume (commands arrive as messages; callback_query for
+    // inline buttons) instead of Telegram's default everything-set.
     await bot.start({
+      allowed_updates: ["message", "callback_query"],
       onStart: (botInfo) => {
         logger.info("Bot polling started successfully", {
           botId: botInfo.id,
@@ -207,7 +246,11 @@ const startBot = async () => {
     throw new Error("TELEGRAM_WEBHOOK_URL must be set for webhook mode");
   }
 
-  await registerTelegramCommandMenu(bot);
+  void registerTelegramCommandMenu(bot).catch((e) => {
+    logger.warn("Failed to register Telegram command menu", {
+      error: String(e),
+    });
+  });
   logger.info("Setting Telegram webhook", { webhookUrl: config.webhookUrl });
   await bot.api.setWebhook(config.webhookUrl, {
     secret_token: config.webhookSecret || undefined,
@@ -219,22 +262,34 @@ startBot().catch((error) => {
   process.exit(1);
 });
 
-process.on("SIGTERM", () => {
-  logger.info("SIGTERM received, shutting down");
+let shuttingDown = false;
+const shutdown = async (signal: string): Promise<void> => {
+  if (shuttingDown) return;
+  shuttingDown = true;
+  logger.info(`${signal} received, shutting down`);
   clearInterval(sessionCleanupIntervalId);
-  server.stop();
-  if (grpcServer) {
-    grpcServer.forceShutdown();
+  try {
+    await bot.stop();
+  } catch {
+    // Polling may not be running (webhook mode); nothing to stop.
   }
+  if (grpcServer) {
+    // Drain in-flight RPCs briefly, then force — never hang a deploy.
+    await Promise.race([
+      new Promise<void>((resolve) => {
+        grpcServer.tryShutdown(() => resolve());
+      }),
+      new Promise((resolve) => setTimeout(resolve, 5000)),
+    ]).catch(() => undefined);
+    try {
+      grpcServer.forceShutdown();
+    } catch {
+      // Already shut down.
+    }
+  }
+  server.stop(true);
   process.exit(0);
-});
+};
 
-process.on("SIGINT", () => {
-  logger.info("SIGINT received, shutting down");
-  clearInterval(sessionCleanupIntervalId);
-  server.stop();
-  if (grpcServer) {
-    grpcServer.forceShutdown();
-  }
-  process.exit(0);
-});
+process.on("SIGTERM", () => void shutdown("SIGTERM"));
+process.on("SIGINT", () => void shutdown("SIGINT"));

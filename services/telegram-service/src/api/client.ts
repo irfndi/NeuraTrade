@@ -49,7 +49,12 @@ export interface BackendApiClientOptions {
   baseUrl: string;
   adminKey: string;
   rateLimit?: number;
+  /** Per-attempt request timeout in ms (default: env TELEGRAM_API_TIMEOUT_MS or 10000). */
+  timeoutMs?: number;
 }
+
+/** How long a fallback stays sticky before the primary is probed again. */
+const FALLBACK_STICKY_MS = 60_000;
 
 /** Request body for the "update alert" backend endpoint. */
 interface UpdateAlertBody {
@@ -60,16 +65,23 @@ interface UpdateAlertBody {
 export class BackendApiClient {
   private readonly baseUrl: string;
   private activeBaseUrl: string;
+  private activeSinceMs: number;
   private readonly adminKey: string;
   private readonly rateLimiter: RateLimiter;
+  private readonly timeoutMs: number;
 
   constructor(options: BackendApiClientOptions) {
     this.baseUrl = options.baseUrl.replace(/\/$/, "");
     this.activeBaseUrl = this.baseUrl;
+    this.activeSinceMs = Date.now();
     this.adminKey = options.adminKey;
     this.rateLimiter = new RateLimiter({
       tokensPerSecond: options.rateLimit ?? DEFAULT_RATE_LIMIT,
     });
+    const envTimeout = Number(process.env.TELEGRAM_API_TIMEOUT_MS);
+    this.timeoutMs =
+      options.timeoutMs ??
+      (Number.isFinite(envTimeout) && envTimeout > 0 ? envTimeout : 10_000);
   }
 
   async getUserByChatId(
@@ -367,29 +379,44 @@ export class BackendApiClient {
       );
     }
 
-    const requestInit: RequestInit = {
-      method: options.method || "GET",
-      headers,
-      body: options.body,
-    };
+    const method = options.method || "GET";
+    // Fresh init per attempt: each attempt needs its OWN AbortSignal —
+    // reusing the timed-out signal would abort fallbacks instantly.
+    const attempt = (baseUrl: string): Promise<Response> =>
+      fetch(`${baseUrl}${path}`, {
+        method,
+        headers,
+        body: options.body,
+        signal: AbortSignal.timeout(this.timeoutMs),
+      });
 
-    let response: Response | null = null;
+    // Sticky fallback expires: probe the primary again after a minute
+    // instead of pinning to the fallback forever.
+    if (
+      this.activeBaseUrl !== this.baseUrl &&
+      Date.now() - this.activeSinceMs > FALLBACK_STICKY_MS
+    ) {
+      this.activeBaseUrl = this.baseUrl;
+      this.activeSinceMs = Date.now();
+    }
+
+    let response: Response;
     try {
-      response = await fetch(`${this.activeBaseUrl}${path}`, requestInit);
+      response = await attempt(this.activeBaseUrl);
     } catch (primaryError) {
-      let fallbackError = primaryError;
-      for (const fallbackBaseUrl of this.getFallbackBaseUrls()) {
-        try {
-          response = await fetch(`${fallbackBaseUrl}${path}`, requestInit);
-          this.activeBaseUrl = fallbackBaseUrl;
-          break;
-        } catch (retryError) {
-          fallbackError = retryError;
-        }
+      // Fallback replay is only safe for idempotent (GET) requests: a
+      // timed-out POST may already have been processed by the primary
+      // (liquidate, beginAutonomous, …) and replaying it duplicates actions.
+      if (method !== "GET") {
+        throw primaryError;
       }
-      if (!response) {
-        throw fallbackError;
-      }
+      response = await this.fetchViaFallbacks(
+        path,
+        attempt,
+        primaryError instanceof Error
+          ? primaryError
+          : new Error(String(primaryError)),
+      );
     }
 
     if (options.handle404AsNull && response.status === 404) {
@@ -409,6 +436,53 @@ export class BackendApiClient {
     }
 
     return payload as T;
+  }
+
+  /**
+   * Replay a failed GET against fallback hosts with per-attempt rate-limit
+   * tokens and exponential backoff; sticks the active host on success.
+   * Throws the last fallback error when every host fails.
+   */
+  private async fetchViaFallbacks(
+    path: string,
+    attempt: (baseUrl: string) => Promise<Response>,
+    primaryError: Error,
+  ): Promise<Response> {
+    let fallbackError: Error = primaryError;
+    let attemptIndex = 0;
+    for (const fallbackBaseUrl of this.getFallbackBaseUrls()) {
+      await this.rateLimiter.acquireToken();
+      if (attemptIndex > 0) {
+        await new Promise((resolve) =>
+          setTimeout(resolve, 100 * 2 ** attemptIndex),
+        );
+      }
+      attemptIndex += 1;
+      try {
+        const response = await attempt(fallbackBaseUrl);
+        logger.warn("BackendApiClient fell back to alternate host", {
+          path,
+          fallbackBaseUrl,
+        });
+        this.activeBaseUrl = fallbackBaseUrl;
+        this.activeSinceMs = Date.now();
+        return response;
+      } catch (retryError) {
+        fallbackError =
+          retryError instanceof Error
+            ? retryError
+            : new Error(String(retryError));
+        logger.warn("BackendApiClient fallback attempt failed", {
+          path,
+          fallbackBaseUrl,
+          error:
+            retryError instanceof Error
+              ? retryError.message
+              : String(retryError),
+        });
+      }
+    }
+    throw fallbackError;
   }
 
   private getFallbackBaseUrls(): string[] {
