@@ -370,14 +370,19 @@ export function makeBitgetFuturesAdapter(
     // and no status is "not indexed / no record", reported as null.
     getOrder: (request) =>
       Effect.gen(function* () {
-        const { symbol: bsymbol } = toBitgetFuturesSymbol(
+        // Forward the product type resolved from the symbol (placement
+        // does the same): `BTC/USDC:USDC` with a `USDT-FUTURES` request
+        // resolves to `BTCUSDC` + `USDC-FUTURES`, and the client cannot
+        // recover that from the stripped symbol alone (review
+        // 6320349617 #1).
+        const { symbol: bsymbol, productType } = toBitgetFuturesSymbol(
           request.symbol,
           toBitgetProductType(request.productType),
         );
         const data = yield* withError(
           client.getFuturesOrder({
             symbol: bsymbol,
-            productType: toBitgetProductType(request.productType),
+            productType,
             orderId: request.orderId,
           }),
         );
@@ -399,14 +404,17 @@ export function makeBitgetFuturesAdapter(
 
     cancelOrder: (request) =>
       Effect.gen(function* () {
-        const { symbol: bsymbol } = toBitgetFuturesSymbol(
+        // Same resolved product type as placement/lookup above (review
+        // 6320349617 #1): cancelling under `USDT-FUTURES` would target a
+        // different product than the one that accepted the order.
+        const { symbol: bsymbol, productType } = toBitgetFuturesSymbol(
           request.symbol,
           toBitgetProductType(request.productType),
         );
         yield* withError(
           client.cancelFuturesOrder({
             symbol: bsymbol,
-            productType: toBitgetProductType(request.productType),
+            productType,
             orderId: request.orderId,
           }),
         );

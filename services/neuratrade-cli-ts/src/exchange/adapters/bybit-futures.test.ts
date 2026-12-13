@@ -3,6 +3,7 @@ import { Effect, Layer } from "effect";
 import type { MarketDataGatewayService } from "../../market-data/gateway.js";
 import {
   BybitApiError,
+  BybitNetworkError,
   bybitPositionIdx,
   bybitPositionModeFromRows,
   type BybitClientImpl,
@@ -541,6 +542,71 @@ describe("BybitFuturesExchangeAdapter", () => {
 
     expect(calls).toContain("cancelOrder:BTCUSDT:bybit-1");
     expect(calls).toContain("cancelOrder:BTCUSDT:bybit-2");
+  });
+
+  it("propagates a failed order-history lookup instead of reporting no record (6320349617 #2)", async () => {
+    // Realtime returns no order and history TIMES OUT: a successful
+    // null here would let the ladder submit the checkpointed
+    // remainder with no fill evidence. The typed error must
+    // propagate; only a successful empty history result is "no
+    // record" (null).
+    const emptyRealtime: BybitClientImpl["getOrder"] = () =>
+      Effect.succeed({
+        orderId: "",
+        clientOrderId: "",
+        symbol: "BTCUSDT",
+        side: "Sell",
+        orderType: "Limit",
+        orderStatus: "",
+        qty: "0",
+        price: "0",
+        avgPrice: "0",
+        cumExecQty: "0",
+        cumExecFee: "0",
+        updatedTime: "0",
+      });
+    const failingAdapter = makeBybitFuturesAdapter(
+      {
+        ...makeStubClient(),
+        getOrder: emptyRealtime,
+        getOrderHistory: () =>
+          Effect.fail(
+            new BybitNetworkError({
+              cause: "history timeout (test injection)",
+              endpoint: "/v5/order/history",
+            }),
+          ),
+      },
+      stubGateway,
+    );
+    const exit = await Effect.runPromiseExit(
+      failingAdapter.getOrder!({
+        symbol: "BTC/USDT:USDT",
+        orderId: "gone-1",
+        productType: "USDT-FUTURES",
+      }),
+    );
+    expect(exit._tag).toBe("Failure");
+    if (exit._tag === "Failure") {
+      expect(exit.cause.toString()).toContain("history timeout");
+    }
+
+    const emptyAdapter = makeBybitFuturesAdapter(
+      {
+        ...makeStubClient(),
+        getOrder: emptyRealtime,
+        getOrderHistory: () => Effect.succeed(null),
+      },
+      stubGateway,
+    );
+    const status = await Effect.runPromise(
+      emptyAdapter.getOrder!({
+        symbol: "BTC/USDT:USDT",
+        orderId: "gone-1",
+        productType: "USDT-FUTURES",
+      }),
+    );
+    expect(status).toBeNull();
   });
 
   it("derives the hedge-mode position leg from side and reduceOnly", () => {

@@ -179,10 +179,13 @@ export interface FuturesExchangeAdapterService {
 
   /**
    * Cumulative status of one previously submitted order, or null when
-   * the venue has no record of it. Optional: adapters whose fills
-   * settle synchronously (no resting remainder can outlive the
-   * `closePosition` return) omit it, and engines then treat a partial
-   * fill as terminal for that order.
+   * the venue has no record of it. A FAILED lookup must fail with
+   * `ExchangeError`, never resolve null (review 6320349617 #2/#3): null
+   * is a confirmed-empty result, and engines must not read it as
+   * terminal fill evidence for an order they know exists. Optional:
+   * adapters whose fills settle synchronously (no resting remainder can
+   * outlive the `closePosition` return) omit it, and engines then treat
+   * a partial fill as terminal for that order.
    */
   readonly getOrder?: (
     request: FuturesOrderLookupRequest,

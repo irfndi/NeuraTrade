@@ -1645,8 +1645,11 @@ export function makeBybitFuturesAdapter(
   // Cumulative order lookup for partial-close reconciliation (review
   // 6319523445 #2): Bybit limit closes are GTC, so a polling return with
   // a positive fill can leave the remainder resting. Realtime first;
-  // history holds filled/cancelled orders realtime drops, and a null
-  // from both means the venue has no record of the order.
+  // history holds filled/cancelled orders realtime drops, and a
+  // successful empty result from both means the venue has no record of
+  // the order (null). A FAILED history lookup propagates as an error
+  // instead (review 6320349617 #2) — only a confirmed-empty result is
+  // "no record"; callers must not treat a lookup failure as one.
   const getOrder: FuturesExchangeAdapterService["getOrder"] = (request) =>
     Effect.gen(function* () {
       const symbol = toBybitSymbol(request.symbol);
@@ -1654,9 +1657,15 @@ export function makeBybitFuturesAdapter(
         client.getOrder({ symbol, orderId: request.orderId }),
       );
       if (order.orderId === "" || order.orderStatus === "") {
+        // Propagate a failed history lookup (review 6320349617 #2):
+        // converting it to null made a timeout indistinguishable from
+        // "venue has no record", and the ladder read that as zero
+        // additional fill and submitted the checkpointed remainder
+        // without any new fill evidence. A successful empty history
+        // result still falls through to the null return below.
         const past = yield* withError(
           client.getOrderHistory({ symbol, orderId: request.orderId }),
-        ).pipe(Effect.orElseSucceed(() => null));
+        );
         if (past !== null) order = past;
       }
       if (order.orderId === "" || order.orderStatus === "") return null;
