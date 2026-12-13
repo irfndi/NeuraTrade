@@ -39,7 +39,10 @@ function singleObjectProperty(
     return null;
   }
 
-  return property;
+  // @oxlint/plugins 1.97 widens ObjectExpression properties to
+  // ObjectProperty | ObjectMethodProperty; the guards above (kind "init",
+  // not a method) leave only plain properties, which the cast asserts.
+  return property as ESTree.ObjectProperty;
 }
 
 function conditionalEmptyObjectSpread(
