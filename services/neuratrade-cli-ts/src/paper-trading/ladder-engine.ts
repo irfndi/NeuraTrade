@@ -728,7 +728,19 @@ function ladderWeightedExitPrice(
 
 /** Close one rung at `exitPrice`, updating working capital (mirrors the
  *  backtest's closeRung, with Decimal money accounting) and recording the
- *  close event for the live executor. */
+ *  close event for the live executor.
+ *
+ *  `suppressModeledEffects` (review 6321531160 major): a close whose
+ *  original-order lookup is still unresolved (pending) has NOT booked —
+ *  its modeled PnL, funding leg, peak effect, and win/loss count must
+ *  not enter the working capital/peak basis that later bars in the same
+ *  model evaluate against, or a phantom pending loss can trip a
+ *  dependent realized-drawdown exit on the other side (a venue order
+ *  the later pending-loss exclusion cannot undo). The close event still
+ *  emits (the rung still closes in-model and dispatches pending), with
+ *  a zero-PnL chain link so every exclusion reversal downstream stays
+ *  consistent. Independent price-driven exits (stops/targets) are
+ *  unaffected: only the capital/peak bookkeeping is suppressed. */
 function closeRung(
   w: WorkingState,
   r: LadderPaperRungState,
@@ -737,6 +749,7 @@ function closeRung(
   opts: LadderPaperTradingOptions,
   events: MutableBarEvents,
   closedAt: Date,
+  suppressModeledEffects: boolean = false,
 ): void {
   const leverage = Math.max(1, opts.leverage ?? 1);
   const positionFraction = rungPositionFraction(r, opts);
@@ -763,12 +776,17 @@ function closeRung(
     closedAt.getTime(),
     opts,
   );
-  w.capital = Decimal.max(0, capitalBefore.mul(1 + equityReturn).plus(funding));
-  if (w.peak.lessThan(w.capital)) w.peak = w.capital;
-  if (isLiquidation || net < 0) {
-    w.totalLosses += 1;
-  } else {
-    w.totalWins += 1;
+  if (!suppressModeledEffects) {
+    w.capital = Decimal.max(
+      0,
+      capitalBefore.mul(1 + equityReturn).plus(funding),
+    );
+    if (w.peak.lessThan(w.capital)) w.peak = w.capital;
+    if (isLiquidation || net < 0) {
+      w.totalLosses += 1;
+    } else {
+      w.totalWins += 1;
+    }
   }
   const pnl = w.capital.minus(capitalBefore);
   const remainingQty = ladderExactQtyDecimal(r.remainingQtyExact);
@@ -1028,6 +1046,30 @@ interface LadderBarContext {
    * their own entry policy.
    */
   readonly entriesBlocked: boolean;
+  /**
+   * Lifetimes of closes whose original-order lookup is unresolved
+   * (review 6321531160 major): threaded only into the entries-blocked
+   * re-model, where such a close's modeled capital/peak effects are
+   * suppressed (see closeRung) so dependent realized-drawdown exits
+   * evaluate on the booked basis. Absent in every other model pass.
+   */
+  readonly pendingCloseLifetimes?: readonly Pick<
+    LadderCloseEvent,
+    "side" | "rungIndex" | "entryOrderId" | "entryTimestamp"
+  >[];
+}
+
+/** True when this rung's modeled close is an unresolved pending close
+ *  in this model pass (review 6321531160 major). */
+function rungCloseIsPending(
+  ctx: LadderBarContext,
+  rung: LadderPaperRungState,
+): boolean {
+  return (
+    ctx.pendingCloseLifetimes?.some((pending) =>
+      rungMatchesCloseLifetime(rung, pending),
+    ) ?? false
+  );
 }
 
 type LadderSide = "long" | "short";
@@ -1332,6 +1374,7 @@ function applyLadderRiskExit(
       opts,
       events,
       ctx.candle.timestamp,
+      rungCloseIsPending(ctx, rung),
     );
   }
   // Stamp the closes that triggered the pause (review 6312860851 #1) so
@@ -1474,6 +1517,7 @@ function closeLadderTargets(ctx: LadderBarContext, side: LadderSide): void {
         opts,
         events,
         candle.timestamp,
+        rungCloseIsPending(ctx, rung),
       );
       anyFillClosed = true;
       continue;
@@ -1492,6 +1536,7 @@ function closeLadderTargets(ctx: LadderBarContext, side: LadderSide): void {
         opts,
         events,
         candle.timestamp,
+        rungCloseIsPending(ctx, rung),
       );
       anyFillClosed = true;
       continue;
@@ -1537,6 +1582,7 @@ function createLadderBarContext(
   events: MutableBarEvents,
   trendSeries: readonly number[] | null,
   entriesBlocked: boolean = false,
+  pendingCloseLifetimes?: LadderBarContext["pendingCloseLifetimes"],
 ): LadderBarContext | undefined {
   const candle = candles[i];
   const trendFilterPeriod = Math.max(0, opts.trendFilterPeriod ?? 0);
@@ -1576,6 +1622,7 @@ function createLadderBarContext(
         chopGateThreshold,
     onlyWithTrend: opts.onlyWithTrend ?? false,
     entriesBlocked,
+    pendingCloseLifetimes,
   };
 }
 
@@ -1765,6 +1812,12 @@ export function advanceLadderBar(
    * candle. Held exits still evaluate below.
    */
   recoveredBar: boolean = false,
+  /**
+   * Unresolved pending-close lifetimes for the entries-blocked
+   * re-model (review 6321531160 major): their modeled closes emit
+   * with suppressed capital/peak effects. Absent = normal modeling.
+   */
+  pendingCloseLifetimes?: LadderBarContext["pendingCloseLifetimes"],
 ): LadderBarEvents {
   const fills: LadderFillEvent[] = [];
   const closes: LadderCloseEvent[] = [];
@@ -1795,6 +1848,7 @@ export function advanceLadderBar(
       events,
       trendSeries,
       true,
+      pendingCloseLifetimes,
     );
     if (pauseContext) {
       if (opts.isLive === true && !entriesBlocked && !recoveredBar) {
@@ -1813,6 +1867,7 @@ export function advanceLadderBar(
     events,
     trendSeries,
     entriesBlocked,
+    pendingCloseLifetimes,
   );
   if (!context) return { fills, closes };
   // Drawdown-peak re-anchor: a flat account blocked by realized drawdown
@@ -4924,6 +4979,10 @@ function executeLadderBarLive(
     };
     const pendingCloseReasons: string[] = [];
     const pendingCloseIndexes: number[] = [];
+    // Closes whose step already settled in this loop (review
+    // 6321531160 minor): the failure flush below must never persist
+    // a second recovery callback for one of these.
+    const settledCloseIndexes = new Set<number>();
     // Settle one close step's outcome (extracted for complexity):
     // pending closes stay unsettled (no PnL/pause/slot release) and
     // block later entries; every other outcome settles exactly as
@@ -4933,6 +4992,7 @@ function executeLadderBarLive(
       closeIndex: number,
       close: LadderCloseEvent,
     ): void => {
+      settledCloseIndexes.add(closeIndex);
       if (closeOutcome.kind === "pending") {
         pendingCloseReasons.push(closeOutcome.reason);
         pendingCloseIndexes.push(closeIndex);
@@ -4962,11 +5022,130 @@ function executeLadderBarLive(
       // duplicate of the confirmed one.
       ladderReleaseConfirmedSlot(confirmedSlotLifetimes, close);
     };
+    // Persist already-proven terminal completions before a failure
+    // rolls the bar back (review 6321531160 minor): the standalone /
+    // pre-sort pass may have confirmed a later close's terminal
+    // completion (carried delta covering the held remainder) while an
+    // earlier-timestamp close's step is about to fail (e.g. venue no
+    // fill). Without this, the loop exits before that later close
+    // step runs its confirmed-exit callback, the rollback restores
+    // its rung with the order handle, and booking stays blocked
+    // until the earlier close fills — with no recovery row keeping
+    // the proven completion durable. Mirrors the partial-fill
+    // precedent (the partial callback fires immediately before its
+    // failure): flush each unsettled terminal-complete close through
+    // the same onConfirmedExit recovery path, in index order, with
+    // the failed/unrun predecessors passed as pending so their rungs
+    // stay open and their modeled PnL never books. Persisting here
+    // (at the failure boundary, before rollback) rather than
+    // pre-loop keeps the callback's index-prefix invariant intact:
+    // no flushed close step can run afterwards in this batch.
+    const flushConfirmedTerminalCompletions = (
+      failedCloseIndex: number | undefined,
+    ): Effect.Effect<
+      void,
+      ExchangeError | RiskError | PaperTradingRepositoryError | KillSwitchError,
+      never
+    > =>
+      Effect.gen(function* () {
+        if (onConfirmedExit === undefined) return;
+        for (let closeIndex = 0; closeIndex < closes.length; closeIndex++) {
+          if (
+            settledCloseIndexes.has(closeIndex) ||
+            supersededCloseIndexes.has(closeIndex)
+          ) {
+            continue;
+          }
+          const close = closes[closeIndex]!;
+          if (close.carriedReconcileFailure !== undefined) continue;
+          const delta = close.carriedReconciledDelta;
+          if (delta === undefined || delta === null) continue;
+          const matchedEntry = entries.find((entry) =>
+            entryMatchesCloseLifetime(entry, close),
+          );
+          // Same-batch matched entries resolve with a null delta in
+          // the close step, and dependent closes of blocked fills or
+          // unconfirmed modeled fills settle excluded/model-kept —
+          // none of those is a proven terminal completion.
+          if (matchedEntry !== undefined) continue;
+          if (
+            orderableFills.some(
+              (fill) =>
+                fillMatchesCloseLifetime(fill, close) &&
+                blockedFills.has(fill) &&
+                !confirmedFills.has(fill),
+            )
+          ) {
+            continue;
+          }
+          if (fills.some((fill) => fillMatchesCloseLifetime(fill, close))) {
+            continue;
+          }
+          const plan = ladderReconciledClosePlan(
+            close,
+            ladderExactQtyDecimal(close.qtyExact),
+            delta,
+            options,
+            productType,
+            marginMode,
+            leverage,
+          );
+          if (plan.kind !== "complete") continue;
+          if (ladderCompletionTimestampFailure(close) !== undefined) {
+            continue;
+          }
+          const pending = new Set(pendingCloseIndexes);
+          if (failedCloseIndex !== undefined) pending.add(failedCloseIndex);
+          for (let i = 0; i < closeIndex; i++) {
+            if (!settledCloseIndexes.has(i) && !supersededCloseIndexes.has(i)) {
+              pending.add(i);
+            }
+          }
+          yield* onConfirmedExit(
+            close,
+            plan.fill,
+            closeIndex,
+            entries,
+            excludedSoFar(),
+            [...pending],
+          );
+          settledCloseIndexes.add(closeIndex);
+        }
+      });
+    // Flush, then fail with the ORIGINAL failure (extracted for
+    // complexity): a flush failure is more severe (a proven
+    // completion could not be retained) and replaces it.
+    const failAfterTerminalFlush = (
+      failedCloseIndex: number | undefined,
+      failure:
+        | ExchangeError
+        | RiskError
+        | PaperTradingRepositoryError
+        | KillSwitchError,
+    ): Effect.Effect<
+      never,
+      ExchangeError | RiskError | PaperTradingRepositoryError | KillSwitchError,
+      never
+    > =>
+      Effect.gen(function* () {
+        const flushed = yield* flushConfirmedTerminalCompletions(
+          failedCloseIndex,
+        ).pipe(Effect.result);
+        if (flushed._tag === "Failure") {
+          return yield* Effect.fail(flushed.failure);
+        }
+        return yield* Effect.fail(failure);
+      });
     for (const step of steps) {
       if (
         ladderRevivedDeferralBlocksStep(revivedDeferral, step.kind, step.ts)
       ) {
-        return yield* Effect.fail(ladderRevivedDeferralError(revivedDeferral));
+        // Persist proven terminal completions before this failure
+        // rolls the bar back (review 6321531160 minor).
+        return yield* failAfterTerminalFlush(
+          undefined,
+          ladderRevivedDeferralError(revivedDeferral),
+        );
       }
       if (step.kind === "close") {
         const closeIndex = step.closeIndex;
@@ -4977,10 +5156,11 @@ function executeLadderBarLive(
           // revived candidate, never this modeled fill — exclude it
           // exactly like a blocked fill's close.
           excludedCloseIndexes.push(closeIndex);
+          settledCloseIndexes.add(closeIndex);
           noteExcludedClose(close);
           continue;
         }
-        const closeOutcome = yield* executeLadderCloseStep(
+        const closeOutcomeEff = yield* executeLadderCloseStep(
           closeIndex,
           close,
           fills,
@@ -4998,7 +5178,19 @@ function executeLadderBarLive(
           onConfirmedExit,
           onConfirmedPartialExit,
           () => [...pendingCloseIndexes],
-        );
+        ).pipe(Effect.result);
+        if (closeOutcomeEff._tag === "Failure") {
+          // An earlier close's failure (e.g. venue no fill) must not
+          // strand a later close's already-proven terminal completion
+          // behind the rollback (review 6321531160 minor): persist it
+          // through the confirmed-exit recovery path first, with this
+          // failed close pending (rung open, modeled PnL unbooked).
+          return yield* failAfterTerminalFlush(
+            closeIndex,
+            closeOutcomeEff.failure,
+          );
+        }
+        const closeOutcome = closeOutcomeEff.success;
         // Inconclusive lookups stay pending inside the handler
         // (review 6320924732 #3/#4) while independent held exits on
         // later steps still dispatch; the aggregate failure after
@@ -5101,7 +5293,9 @@ function executeLadderBarLive(
           blockRemainingEntries();
           continue;
         }
-        return yield* Effect.fail(outcomeEff.failure);
+        // Persist proven terminal completions before this failure
+        // rolls the bar back (review 6321531160 minor).
+        return yield* failAfterTerminalFlush(undefined, outcomeEff.failure);
       }
       const outcome = outcomeEff.success;
       const confirmed = outcome.fill;
@@ -10383,6 +10577,7 @@ function modelLadderBars(
   breakerOpen: boolean,
   recoveredBarSet: ReadonlySet<number>,
   cursorBeforeTs?: number,
+  pendingCloseLifetimes?: LadderBarContext["pendingCloseLifetimes"],
 ) {
   const fills: LadderFillEvent[] = [];
   const closes: LadderCloseEvent[] = [];
@@ -10432,6 +10627,7 @@ function modelLadderBars(
       trendSeries,
       entriesBlockedForBar,
       recoveredBar,
+      pendingCloseLifetimes,
     );
     const trendValue =
       trendSeries !== null && trendSeries.length > i ? trendSeries[i]! : NaN;
@@ -10634,6 +10830,31 @@ function ladderDispatchInputs(input: {
 }): LadderDispatchInputs {
   if (!input.unresolved) return input.original;
   const remodelW = cloneWorking(input.snapshot);
+  // Pending losses stay out of the re-model's drawdown basis
+  // (review 6321531160 major): every lifetime the sourced pass
+  // already proved unresolved — standalone pending outcomes plus
+  // pre-sort inconclusive closes — models its close with suppressed
+  // capital/peak effects, so dependent realized-drawdown exits
+  // cannot trigger on a loss that has not booked. Independent
+  // stops/targets still evaluate and dispatch.
+  const pendingCloseLifetimes: LadderBarContext["pendingCloseLifetimes"] = [
+    ...input.outcomes
+      .filter((outcome) => outcome.kind === "pending")
+      .map((outcome) => ({
+        side: outcome.rung.side,
+        rungIndex: outcome.rung.rungIndex,
+        entryOrderId: outcome.rung.entryOrderId,
+        entryTimestamp: outcome.rung.entryTimestamp,
+      })),
+    ...(input.presortCloses ?? [])
+      .filter((close) => close.carriedReconcileFailure !== undefined)
+      .map((close) => ({
+        side: close.side,
+        rungIndex: close.rungIndex,
+        entryOrderId: close.entryOrderId,
+        entryTimestamp: close.entryTimestamp,
+      })),
+  ];
   const remodel = modelLadderBars(
     remodelW,
     input.candles,
@@ -10643,6 +10864,7 @@ function ladderDispatchInputs(input: {
     true,
     input.recoveredBarSet,
     input.cursorBeforeTs,
+    pendingCloseLifetimes,
   );
   applyStandaloneTerminalOutcomes(
     input.outcomes,
