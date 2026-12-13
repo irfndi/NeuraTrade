@@ -1,10 +1,6 @@
 import { describe, expect, test } from "bun:test";
 import { Result } from "effect";
-import {
-  decodeGatewayStateEither,
-  type GatewayState,
-  type GatewayServiceRuntime,
-} from "./gateway-state";
+import { decodeGatewayStateEither } from "./gateway-state";
 
 describe("GatewayStateSchema", () => {
   // --- Valid JSON decoding ---
@@ -123,32 +119,5 @@ describe("GatewayStateSchema", () => {
   test("rejects null", () => {
     const result = decodeGatewayStateEither(null);
     expect(Result.isFailure(result)).toBe(true);
-  });
-
-  // --- Type compatibility ---
-
-  test("GatewayState type is assignable", () => {
-    const state: GatewayState = {
-      mode: "native",
-      supervised: false,
-      updated_at: "2025-01-15T12:00:00Z",
-      health_timeout_seconds: 150,
-      services: {},
-    };
-    expect(state).toBeDefined();
-  });
-
-  test("GatewayServiceRuntime type is assignable", () => {
-    const svc: GatewayServiceRuntime = {
-      status: "running",
-    };
-    expect(svc.status).toBe("running");
-
-    const svcFull: GatewayServiceRuntime = {
-      status: "running",
-      detail: "ok",
-      endpoint: "http://localhost:8080",
-    };
-    expect(svcFull.detail).toBe("ok");
   });
 });

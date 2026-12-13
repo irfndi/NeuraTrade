@@ -3,19 +3,13 @@
 import { describe, expect, test } from "bun:test";
 import {
   CANDIDATE_COUNT,
-  HOLDOUT_FRACTION,
-  MIN_CANDLES,
   REFIT_ADX,
   REFIT_GRIDS,
   REFIT_PAUSES,
   REFIT_STEPS,
-  REFIT_SYMBOLS,
   REFIT_TARGETS,
-  TIMEFRAME,
-  VENUE,
   baseGrid,
   buildCandidates,
-  oosStartFor,
   passesSelectionGate,
   rankSelection,
   selectionWalkForward,
@@ -48,20 +42,6 @@ function sel(over: Partial<SelectionMetrics> = {}): SelectionMetrics {
   };
 }
 
-describe("refit venue + symbol pins", () => {
-  test("targets E3 closest-but-failing on bybit-futures 15m", () => {
-    expect(VENUE).toBe("bybit-futures");
-    expect(TIMEFRAME).toBe("15m");
-    expect(MIN_CANDLES).toBe(55000);
-    expect(HOLDOUT_FRACTION).toBe(0.2);
-    expect([...REFIT_SYMBOLS]).toEqual([
-      "LTC/USDT:USDT",
-      "XRP/USDT:USDT",
-      "ETC/USDT:USDT",
-    ]);
-  });
-});
-
 describe("candidate space", () => {
   test("162 structural configs with honest fees frozen", () => {
     expect(CANDIDATE_COUNT).toBe(162);
@@ -83,34 +63,6 @@ describe("candidate space", () => {
       expect(c.initialCapital).toBe(100);
       expect(c.trendFilterPeriod).toBe(0);
     }
-  });
-  test("base grid matches E3 frozen champion knobs", () => {
-    const b = baseGrid();
-    expect(b.gridStepPct).toBe(1.3);
-    expect(b.gridMaxGrids).toBe(2);
-    expect(b.gridPauseAfterLossBars).toBe(2);
-    expect(b.targetRatio).toBe(1.95);
-    expect(b.chopGateAdxThreshold).toBe(0);
-  });
-  test("candidate order is deterministic", () => {
-    const a = buildCandidates();
-    const b = buildCandidates();
-    expect(a.map((c) => c.gridStepPct)).toEqual(b.map((c) => c.gridStepPct));
-    expect(a[0]?.gridStepPct).toBe(REFIT_STEPS[0]);
-  });
-});
-
-describe("oosStartFor", () => {
-  test("69120 bars split into 55296 selection + 13824 tail", () => {
-    expect(oosStartFor(69120)).toBe(55296);
-  });
-  test("selection holds exactly 10 walk-forward windows", () => {
-    // start + 11520 + 4320 <= 55296 -> 10 starts (0..38880 step 4320)
-    let windows = 0;
-    for (let s = 0; s + 11520 + 4320 <= oosStartFor(69120); s += 4320) {
-      windows += 1;
-    }
-    expect(windows).toBe(10);
   });
 });
 

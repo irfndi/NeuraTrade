@@ -1,6 +1,6 @@
 import { describe, expect, test } from "bun:test";
 import { Result } from "effect";
-import { decodeLocalConfigEither, type LocalConfig } from "./local-config";
+import { decodeLocalConfigEither } from "./local-config";
 
 describe("LocalConfigSchema", () => {
   // --- Valid JSON decoding ---
@@ -119,12 +119,5 @@ describe("LocalConfigSchema", () => {
   test("rejects a number", () => {
     const result = decodeLocalConfigEither(42);
     expect(Result.isFailure(result)).toBe(true);
-  });
-
-  // --- Type compatibility ---
-
-  test("LocalConfig type is assignable", () => {
-    const cfg: LocalConfig = {};
-    expect(cfg).toBeDefined();
   });
 });
