@@ -330,6 +330,11 @@ export interface LadderCloseEvent {
   readonly exitOrderId?: string;
   readonly exitFee?: Money;
   readonly exitFilledQty?: number;
+  /** Exact Decimal text of the confirmed exit fill (review
+   *  6316820236 minor): the numeric `exitFilledQty` above is a rounded
+   *  display mirror; the ledger's exact quantity column must carry
+   *  this text so a 0.250000004 fill never persists as 0.25. */
+  readonly exitFilledQtyExact?: string;
   readonly fillSource?: "live";
   /** Entry-time position fraction carried from the rung (review
    *  6312080197 #1): model-close reconciliation sizes from this, not
@@ -663,11 +668,17 @@ function ladderTradeFromClose(
     fillSource: close.fillSource,
     entryOrderId: close.entryOrderId,
     exitOrderId: close.exitOrderId,
-    entryFilledQty: close.qty === undefined ? undefined : money(close.qty),
+    // Exact quantities reach the ledger unrounded (review 6316820236
+    // minor): the exact Decimal text (matched qty / confirmed exit
+    // fill) wins over the numeric mirrors, which round at 8dp.
+    entryFilledQty:
+      ladderExactQtyDecimal(close.qtyExact) ??
+      (close.qty === undefined ? undefined : money(close.qty)),
     exitFilledQty:
-      close.exitFilledQty === undefined
+      ladderExactQtyDecimal(close.exitFilledQtyExact) ??
+      (close.exitFilledQty === undefined
         ? undefined
-        : money(close.exitFilledQty),
+        : money(close.exitFilledQty)),
     entryFee: close.entryFee,
     exitFee: close.exitFee,
     strategyConfigFingerprint: ladderProvenance.fingerprint,
@@ -6118,11 +6129,16 @@ function reconcileLiveLadderAccounting(
         ? "0"
         : pnl.div(capitalBeforeConfirmed).times(100).toString(),
       qty: toNumber(matchedQty),
+      // Exact matched qty + exit fill ride beside the numeric mirrors
+      // (review 6316820236 minor) so the booked trade's exact columns
+      // keep 0.250000004 instead of the rounded 0.25.
+      qtyExact: matchedQty.toString(),
       entryFee,
       entryOrderId: entry?.fill.orderId ?? close.entryOrderId,
       exitOrderId: exit.orderId,
       exitFee: exit.fee,
       exitFilledQty: toNumber(exit.filledQty),
+      exitFilledQtyExact: exit.filledQty.toString(),
       fillSource: "live",
     };
   }
@@ -6435,10 +6451,55 @@ function ensureEntrySideGeometry(
   fill: LadderFillEvent,
   options: LadderPaperTradingOptions,
 ): void {
-  if (sideBase(entryW, fill.side) !== 0) return;
   const theoretical = sideRungs(w, fill.side).find(
     (r) => r.rungIndex === fill.rungIndex && r.filled,
   );
+  // Seed-generation replacement (review 6316820236 major): when the
+  // fill candle seeded a NEW ladder and its own modeled stop already
+  // cleared the post-bar base, the checkpoint cloned from the pre-batch
+  // snapshot still carries the PREVIOUS ladder's nonzero base — and
+  // the old early-return kept it (base 100 pairing with the new rung
+  // at 110 put the stop at 92.3 instead of 102.3). The fill event's
+  // level/step ARE the seed-time geometry, so derive the seed base
+  // from them: a fill belonging to the snapshot ladder derives that
+  // same base (no-op), while a new-seed fill derives a different one
+  // and must replace base (and the armed ladder) wholesale. Only the
+  // fill-carried step is trusted for this comparison — fallback steps
+  // are too approximate to declare a generation change.
+  if (sideBase(entryW, fill.side) !== 0) {
+    if (fill.step === undefined) return;
+    const derivedBase =
+      fill.side === "long"
+        ? fill.level + fill.rungIndex * fill.step
+        : fill.level - fill.rungIndex * fill.step;
+    const currentBase = sideBase(entryW, fill.side);
+    const tolerance =
+      1e-9 * Math.max(1, Math.abs(derivedBase), Math.abs(currentBase));
+    if (Math.abs(derivedBase - currentBase) <= tolerance) return;
+    // Future-lifetime guard: a rung filled AFTER this fill's candle
+    // (a replacement recovery replay restored into the snapshot) is
+    // not this seed's predecessor — never rebuild it away.
+    if (
+      fill.entryTimestamp !== undefined &&
+      sideRungs(entryW, fill.side).some(
+        (r) => r.filled && r.entryTimestamp > fill.entryTimestamp!,
+      )
+    ) {
+      return;
+    }
+    setSideBase(entryW, fill.side, derivedBase);
+    setSideRungs(
+      entryW,
+      fill.side,
+      buildSideRungs(
+        fill.side,
+        derivedBase,
+        fill.step,
+        Math.max(1, Math.floor(options.rungs ?? 1)),
+      ),
+    );
+    return;
+  }
   // Step fallback chain (#5): the FILL EVENT's original step first —
   // when the model already removed the rung, theoretical is gone and
   // any rung-derived step would move the side base/stop boundary —
@@ -6471,10 +6532,21 @@ function ensureEntrySideGeometry(
 }
 
 /** Merge the confirmed-entry checkpoint geometry (bases + armed rungs)
- *  into the partial-close working state (review 6311103299 #6). */
+ *  into the partial-close working state (review 6311103299 #6).
+ *  Lifetimes already closed in the confirmed prefix are NEVER
+ *  re-imported (review 6316820236 major): the geometry source is
+ *  snapshot-based, so a rung closed on an earlier candle of this
+ *  batch would otherwise be pushed back as filled and survive its
+ *  own recovery replay. Only FILLED rungs are skipped — an armed
+ *  rung reseeded in the same slot is new geometry, and a new fill
+ *  stamped into the slot (different lifetime) is untouched. */
 function mergeEntryGeometryIntoPartial(
   partialW: WorkingState,
   entryW: WorkingState,
+  closedLifetimes?: readonly Pick<
+    LadderCloseEvent,
+    "side" | "rungIndex" | "entryOrderId" | "entryTimestamp"
+  >[],
 ): void {
   // Build from the CONFIRMED ENTRY checkpoint geometry first
   // (review 6311103299 #6): bases + armed rungs seeded by this
@@ -6489,6 +6561,14 @@ function mergeEntryGeometryIntoPartial(
     }
     const partialList = sideRungs(partialW, side);
     for (const entryRung of sideRungs(entryW, side)) {
+      if (
+        entryRung.filled &&
+        closedLifetimes?.some((closed) =>
+          rungMatchesCloseLifetime(entryRung, closed),
+        )
+      ) {
+        continue;
+      }
       const at = partialList.findIndex(
         (r) => r.rungIndex === entryRung.rungIndex,
       );
@@ -6726,6 +6806,16 @@ function executeLadderLiveEvents(
     // therefore never discards an earlier confirmed fill, and the
     // unconfirmed rung stays open in the partial state.
     const partialW = cloneWorking(snapshot);
+    // Lifetimes removed from partialW by confirmed/model-kept closes
+    // in this batch (review 6316820236 major): geometry merges must
+    // never re-import them from snapshot-based sources. Rolled back
+    // together with partialW when a recovery persist fails.
+    const partialClosedLifetimes: Array<
+      Pick<
+        LadderCloseEvent,
+        "side" | "rungIndex" | "entryOrderId" | "entryTimestamp"
+      >
+    > = [];
     let partialCumulative = money(0);
     let partialAppliedThrough = -1;
     const partialRecoveryIds: string[] = [];
@@ -6759,12 +6849,23 @@ function executeLadderLiveEvents(
       partialGeometryMergedThroughTs = ts;
       const geometryW = barGeometryForTs(throughTs);
       if (geometryW === undefined) {
-        mergeEntryGeometryIntoPartial(partialW, entryW);
+        mergeEntryGeometryIntoPartial(partialW, entryW, partialClosedLifetimes);
         return;
       }
-      const barEntryW = cloneWorking(snapshot);
+      // Overlay onto the CURRENT partial state, not the pre-batch
+      // snapshot (review 6316820236 major): cloning the snapshot
+      // re-imported lifetimes this batch already closed (a T1 close
+      // removed rung 1 from partialW; the T2 merge added it back).
+      // Cloning partialW keeps the confirmed prefix intact while the
+      // overlay still contributes this candle's bases/armed rungs,
+      // and a new fill in a closed slot arrives via its own stamp.
+      const barEntryW = cloneWorking(partialW);
       overlayEntryGeometry(barEntryW, geometryW, fills);
-      mergeEntryGeometryIntoPartial(partialW, barEntryW);
+      mergeEntryGeometryIntoPartial(
+        partialW,
+        barEntryW,
+        partialClosedLifetimes,
+      );
     };
     // Stamp one confirmed entry into the partial state (lifetime
     // graft: reuse the slot's existing rung geometry only when it IS
@@ -6892,6 +6993,14 @@ function executeLadderLiveEvents(
       current: null,
     };
     const removePartialRung = (close: LadderCloseEvent): void => {
+      // Record the closed lifetime first (review 6316820236 major):
+      // later geometry merges in this batch must not restore it.
+      partialClosedLifetimes.push({
+        side: close.side,
+        rungIndex: close.rungIndex,
+        entryOrderId: close.entryOrderId,
+        entryTimestamp: close.entryTimestamp,
+      });
       // Lifetime match (#4): only the rung THIS close belongs to is
       // removed — a replacement rung stamped into the same slot earlier
       // in this batch (newer entryTimestamp/orderId) survives the old
@@ -6975,11 +7084,16 @@ function executeLadderLiveEvents(
           ? "0"
           : pnl.div(capitalBeforeConfirmed).times(100).toString(),
         qty: toNumber(matchedQty),
+        // Exact matched qty + exit fill (review 6316820236 minor):
+        // the recovery payload's trade must carry the same unrounded
+        // quantities final booking writes, or replay books 0.25.
+        qtyExact: matchedQty.toString(),
         entryFee,
         entryOrderId: entry?.fill.orderId ?? close.entryOrderId,
         exitOrderId: fill.orderId,
         exitFee: fill.fee,
         exitFilledQty: toNumber(fill.filledQty),
+        exitFilledQtyExact: fill.filledQty.toString(),
         fillSource: "live",
       });
     };
@@ -7015,6 +7129,7 @@ function executeLadderLiveEvents(
         // the canonical partial state never claims a close whose fill
         // evidence was not durably retained.
         const beforeClose = cloneWorking(partialW);
+        const closedLifetimesBeforeClose = [...partialClosedLifetimes];
         const excludedSet = new Set(excludedCloseIndexes);
         for (let i = partialAppliedThrough + 1; i < index; i++) {
           const skipped = closes[i];
@@ -7047,6 +7162,8 @@ function executeLadderLiveEvents(
         );
         if (!saved.saved) {
           rollbackWorkingState(partialW, beforeClose);
+          partialClosedLifetimes.length = 0;
+          partialClosedLifetimes.push(...closedLifetimesBeforeClose);
           partialAppliedThrough = index - 1;
           unretainedConfirmedExitRef.current = {
             orderId: fill.orderId,
@@ -7093,6 +7210,40 @@ function executeLadderLiveEvents(
       readonly confirmed: FuturesOrderFill;
       readonly bracket?: LadderLiveBracket;
     }> = [];
+    // Venue-accepted brackets by confirmed order id (review
+    // 6316820236 major): checkpoint REBUILDS restamp earlier fills
+    // with bracketPending:true — an order whose bracket already
+    // attached must stay cleared, or a later deferral retries an
+    // accepted bracket (replacing the second rung's stored prices).
+    // Only orders that actually failed attachment keep the marker.
+    const attachedBracketOrderIds = new Set<string>();
+    // Pending exit-only markers accumulated across EVERY confirmed
+    // entry in this iteration (review 6316820236 major): each save
+    // is a standalone row replace, so a later fill whose own stamp
+    // adds no marker must not drop an earlier fill's marker — the
+    // union rides every checkpoint and bracket-callback save, and
+    // clears only when the batch commits past the candle.
+    const accumulatedCheckpointMarkers = new Set<number>();
+    const entryStateWithAccumulatedMarkers = (
+      entryStateBase: LadderPaperState,
+      fill: LadderFillEvent,
+    ): LadderPaperState => {
+      const ownTs = ladderUnevaluatedRevivedFillTs(fill, closes);
+      if (ownTs !== undefined) accumulatedCheckpointMarkers.add(ownTs);
+      const withOwn = ladderEntryStateWithRevivedMarker(
+        entryStateBase,
+        fill,
+        closes,
+      );
+      if (accumulatedCheckpointMarkers.size === 0) return withOwn;
+      return {
+        ...withOwn,
+        exitOnlyCandles: mergeLadderExitOnlyCandles(
+          withOwn.exitOnlyCandles,
+          accumulatedCheckpointMarkers,
+        ),
+      };
+    };
     let entryCheckpointW: WorkingState | null = null;
     const stampConfirmedEntryInto = (
       targetW: WorkingState,
@@ -7117,7 +7268,7 @@ function executeLadderLiveEvents(
       const matchingClose = closes.find((c) =>
         fillMatchesCloseLifetime(stamp.fill, c),
       );
-      const stamped = confirmedEntryRung(
+      const stamped0 = confirmedEntryRung(
         stamp.fill,
         stamp.confirmed,
         stamp.bracket,
@@ -7126,6 +7277,17 @@ function executeLadderLiveEvents(
         options,
         last.timestamp.getTime(),
       );
+      // Already-attached brackets stay cleared across rebuilds
+      // (review 6316820236 major): restamping with the pending
+      // marker would resurrect a bracket the venue accepted.
+      const stamped = attachedBracketOrderIds.has(stamp.confirmed.orderId)
+        ? {
+            ...stamped0,
+            bracketPending: undefined,
+            bracketTakeProfit: undefined,
+            bracketStopLoss: undefined,
+          }
+        : stamped0;
       const at = list.findIndex((r) => r.rungIndex === stamp.fill.rungIndex);
       if (at >= 0) list[at] = stamped;
       else list.push(stamped);
@@ -7190,10 +7352,9 @@ function executeLadderLiveEvents(
         // path's marker write would otherwise let a restart whose
         // venue history lacks that candle commit the prefix past it
         // without ever checking the rung's stop.
-        const entryState = ladderEntryStateWithRevivedMarker(
+        const entryState = entryStateWithAccumulatedMarkers(
           entryStateBase,
           fill,
-          closes,
         );
         // Record the unretained entry BEFORE the checkpoint/kill-switch
         // attempts (review 6312368739 #5): if all saves fail AND engage
@@ -7244,6 +7405,7 @@ function executeLadderLiveEvents(
       never
     > =>
       Effect.gen(function* () {
+        attachedBracketOrderIds.add(confirmed.orderId);
         for (const target of [
           entryW,
           w,
@@ -7285,13 +7447,14 @@ function executeLadderLiveEvents(
           state.lastTimestamp,
           state,
         );
-        // Keep the checkpoint-time exit-only marker (review
-        // 6315959838 #6): this re-save must not clobber the pending
-        // revived fill candle persisted by onConfirmedEntry.
-        const entryState = ladderEntryStateWithRevivedMarker(
+        // Keep the checkpoint-time exit-only markers (reviews
+        // 6315959838 #6, 6316820236 major): this re-save must not
+        // clobber pending revived fill candles persisted by
+        // onConfirmedEntry — reuse the accumulated union, not just
+        // this fill's own marker.
+        const entryState = entryStateWithAccumulatedMarkers(
           entryStateBase,
           fill,
-          closes,
         );
         const saved = yield* repo
           .saveLadderState(entryState)

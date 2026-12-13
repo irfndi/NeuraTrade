@@ -6614,6 +6614,687 @@ describe("live 2-candle rolling window — target exits", () => {
     rig.db.close();
   });
 
+  // Review 6316820236 major #1: two held longs close on DIFFERENT
+  // candles (rung 1 at the per-position drawdown limit on T1, rung 2
+  // at the ladder boundary on T2). The T2 recovery payload must not
+  // re-import rung 1 from the pre-batch snapshot — after a crash +
+  // replay both closed lifetimes stay absent and no close re-sends.
+  // Also pins the minor: the incremental recovery trade carries the
+  // EXACT held quantity (0.250000004), never the rounded 0.25.
+  it("does not restore an earlier-candle closed rung in the next recovery payload", async () => {
+    const series = [
+      candle(100, 100, 100, 100, 0),
+      candle(100, 100, 97.9, 97.9, 1),
+      candle(97.9, 97.9, 92.5, 93, 2),
+    ];
+    const rig = await ladderLiveRig(series);
+    const opts: LadderPaperTradingOptions = {
+      ...baseOptions({
+        rungs: 2,
+        targetRatio: 10,
+        gridPauseAfterLossBars: 0,
+        maxPositionDrawdownPct: 1,
+      }),
+      isLive: true,
+      maxPositionPct: 50,
+      productType: "USDT-FUTURES",
+      marginMode: "isolated",
+    };
+    await Effect.runPromise(rig.repo.ensureTables());
+    await Effect.runPromise(
+      rig.repo.saveLadderState({
+        ...freshLadderState(opts),
+        capital: money(100),
+        peakCapital: money(100),
+        longBase: 100,
+        longRungs: [
+          {
+            rungIndex: 1,
+            side: "long",
+            level: 99,
+            step: 1,
+            filled: true,
+            entryPrice: 99,
+            entryBar: 0,
+            entryTimestamp: 0,
+            filledQty: 0.25,
+            filledQtyExact: "0.250000004",
+            entryFillSource: "live" as const,
+            entryOrderId: "seed-cr25-long1",
+            positionFraction: 0.25,
+          },
+          {
+            rungIndex: 2,
+            side: "long",
+            level: 98,
+            step: 1,
+            filled: true,
+            entryPrice: 98,
+            entryBar: 0,
+            entryTimestamp: 0,
+            filledQty: 0.1,
+            entryFillSource: "live" as const,
+            entryOrderId: "seed-cr25-long2",
+            positionFraction: 0.25,
+          },
+        ],
+        lastTimestamp: series[0]!.timestamp,
+        updatedAt: series[0]!.timestamp,
+      }),
+    );
+    let closeCalls = 0;
+    let placeAttempts = 0;
+    const adapter: FuturesExchangeAdapterService = {
+      ...rig.adapter,
+      placeOrder: (req) => {
+        placeAttempts += 1;
+        return rig.adapter.placeOrder(req);
+      },
+      closePosition: (req) => {
+        closeCalls += 1;
+        return Effect.succeed({
+          orderId: `venue-cr25-close-${closeCalls}`,
+          symbol: req.symbol,
+          side: req.side,
+          productType: req.productType,
+          marginMode: req.marginMode,
+          filledQty: req.size,
+          filledPrice: req.price ?? money(97),
+          fee: money(0),
+          timestamp: new Date(),
+        });
+      },
+    };
+    let bookingFailuresLeft = 10;
+    const flakyRepo: PaperTradingRepositoryService = Object.create(rig.repo);
+    Object.assign(flakyRepo, {
+      recordLadderClose: (
+        ...args: Parameters<PaperTradingRepositoryService["recordLadderClose"]>
+      ) =>
+        bookingFailuresLeft-- > 0
+          ? Effect.fail(
+              new PaperTradingRepositoryError("booking boom (test injection)"),
+            )
+          : rig.repo.recordLadderClose(...args),
+    });
+    const runIteration = (repo: PaperTradingRepositoryService) =>
+      Effect.runPromise(
+        runLadderPaperTradingIteration(opts).pipe(
+          Effect.provideService(PaperTradingRepository, repo),
+          Effect.provideService(MarketDataGateway, rig.gateway),
+          Effect.provideService(RiskGuard, rig.riskGuard),
+          Effect.provideService(FuturesExchangeAdapter, adapter),
+        ),
+      );
+    // Iteration 1: both closes confirm + recovery-persist, then the
+    // batch booking fails (the crash-before-booking shape).
+    const first = await runIteration(flakyRepo);
+    expect(first.bookingStatus).toBe("unbooked");
+    expect(closeCalls).toBe(2);
+    type Cr25Payload = {
+      state: { longRungs: Array<{ rungIndex: number; filled: boolean }> };
+      trades: Array<{
+        rungIndex: number;
+        entryFilledQty?: string;
+        exitFilledQty?: string;
+      }>;
+    };
+    const payloads = (
+      rig.db
+        .query("SELECT payload FROM confirmed_close_recovery ORDER BY rowid")
+        .all() as Array<{ payload: string }>
+    ).map((r) => JSON.parse(r.payload) as Cr25Payload);
+    const rung1Payload = payloads.find((p) => p.trades[0]?.rungIndex === 1);
+    const rung2Payload = payloads.find((p) => p.trades[0]?.rungIndex === 2);
+    expect(rung1Payload).toBeDefined();
+    expect(rung2Payload).toBeDefined();
+    // The second payload is built from the pre-batch snapshot merge —
+    // rung 1 must NOT be back as filled there.
+    expect(
+      rung2Payload!.state.longRungs.some((r) => r.rungIndex === 1 && r.filled),
+    ).toBe(false);
+    // Exact quantities in the incremental recovery trade (minor).
+    expect(rung1Payload!.trades[0]?.entryFilledQty).toBe("0.250000004");
+    expect(rung1Payload!.trades[0]?.exitFilledQty).toBe("0.250000004");
+    // Healthy retry: replay books both closes locally, no venue order.
+    bookingFailuresLeft = 0;
+    await runIteration(flakyRepo);
+    expect(closeCalls).toBe(2);
+    expect(placeAttempts).toBe(0);
+    const trades = rig.db
+      .query("SELECT side, rung_index FROM ladder_paper_trades ORDER BY rowid")
+      .all() as Array<{ side: string; rung_index: number }>;
+    expect(trades.map((t) => `${t.side}:${t.rung_index}`)).toEqual([
+      "long:1",
+      "long:2",
+    ]);
+    const saved = await Effect.runPromise(
+      rig.repo.getLadderState(opts.exchange, opts.symbol, opts.timeframe),
+    );
+    expect(saved?.longRungs.some((r) => r.filled && r.rungIndex === 1)).toBe(
+      false,
+    );
+    expect(saved?.longRungs.some((r) => r.filled && r.rungIndex === 2)).toBe(
+      false,
+    );
+    const exactRow = rig.db
+      .query(
+        "SELECT entry_filled_qty_decimal AS e, exit_filled_qty_decimal AS x FROM ladder_paper_trades WHERE side = 'long' AND rung_index = 1",
+      )
+      .get() as { e: string; x: string };
+    expect(exactRow.e).toBe("0.250000004");
+    expect(exactRow.x).toBe("0.250000004");
+    rig.db.close();
+  });
+
+  // Review 6316820236 major #2: T1 stops the long ladder (base 100);
+  // T2 seeds a NEW ladder at 110, fills both rungs and hits its own
+  // stop (102.3) on the same candle, clearing the post-bar base to 0.
+  // The entry checkpoint must carry the SEED base (110, step 1.1) —
+  // pre-fix it kept the stale snapshot base 100 (stop 92.3).
+  it("captures seed geometry for a fill whose ladder stops on its fill candle", async () => {
+    const series = [
+      candle(100, 100, 100, 100, 0),
+      candle(100, 100, 92, 95, 1),
+      candle(110, 109, 101, 105, 2),
+    ];
+    const rig = await ladderLiveRig(series);
+    const opts: LadderPaperTradingOptions = {
+      ...baseOptions({
+        rungs: 2,
+        gridStepPct: 1,
+        gridMaxGrids: 5,
+        targetRatio: 10,
+        gridPauseAfterLossBars: 0,
+      }),
+      isLive: true,
+      maxPositionPct: 50,
+      productType: "USDT-FUTURES",
+      marginMode: "isolated",
+    };
+    await Effect.runPromise(rig.repo.ensureTables());
+    await Effect.runPromise(
+      rig.repo.saveLadderState({
+        ...freshLadderState(opts),
+        capital: money(100),
+        peakCapital: money(100),
+        longBase: 100,
+        longRungs: [
+          {
+            rungIndex: 1,
+            side: "long",
+            level: 99,
+            step: 1,
+            filled: true,
+            entryPrice: 99,
+            entryBar: 0,
+            entryTimestamp: 0,
+            filledQty: 0.5,
+            entryFillSource: "live" as const,
+            entryOrderId: "seed-cr25-old-long1",
+            positionFraction: 0.25,
+          },
+          {
+            rungIndex: 2,
+            side: "long",
+            level: 98,
+            step: 1,
+            filled: true,
+            entryPrice: 98,
+            entryBar: 0,
+            entryTimestamp: 0,
+            filledQty: 0.5,
+            entryFillSource: "live" as const,
+            entryOrderId: "seed-cr25-old-long2",
+            positionFraction: 0.25,
+          },
+        ],
+        shortBase: 100,
+        shortRungs: [
+          {
+            rungIndex: 1,
+            side: "short",
+            level: 115,
+            step: 1,
+            filled: false,
+            entryPrice: 0,
+            entryBar: 0,
+            entryTimestamp: 0,
+          },
+          {
+            rungIndex: 2,
+            side: "short",
+            level: 116,
+            step: 1,
+            filled: false,
+            entryPrice: 0,
+            entryBar: 0,
+            entryTimestamp: 0,
+          },
+        ],
+        lastTimestamp: series[0]!.timestamp,
+        updatedAt: series[0]!.timestamp,
+      }),
+    );
+    let closeCalls = 0;
+    let placeAttempts = 0;
+    const adapter: FuturesExchangeAdapterService = {
+      ...rig.adapter,
+      placeOrder: (req) => {
+        placeAttempts += 1;
+        return rig.adapter.placeOrder(req);
+      },
+      closePosition: (req) => {
+        closeCalls += 1;
+        return Effect.succeed({
+          orderId: `venue-cr25-seed-close-${closeCalls}`,
+          symbol: req.symbol,
+          side: req.side,
+          productType: req.productType,
+          marginMode: req.marginMode,
+          filledQty: req.size,
+          filledPrice: req.price ?? money(95),
+          fee: money(0),
+          timestamp: new Date(),
+        });
+      },
+    };
+    let bookingFailuresLeft = 10;
+    const flakyRepo: PaperTradingRepositoryService = Object.create(rig.repo);
+    Object.assign(flakyRepo, {
+      recordLadderClose: (
+        ...args: Parameters<PaperTradingRepositoryService["recordLadderClose"]>
+      ) =>
+        bookingFailuresLeft-- > 0
+          ? Effect.fail(
+              new PaperTradingRepositoryError("booking boom (test injection)"),
+            )
+          : rig.repo.recordLadderClose(...args),
+    });
+    const runIteration = (repo: PaperTradingRepositoryService) =>
+      Effect.runPromise(
+        runLadderPaperTradingIteration(opts).pipe(
+          Effect.provideService(PaperTradingRepository, repo),
+          Effect.provideService(MarketDataGateway, rig.gateway),
+          Effect.provideService(RiskGuard, rig.riskGuard),
+          Effect.provideService(FuturesExchangeAdapter, adapter),
+        ),
+      );
+    const first = await runIteration(flakyRepo);
+    expect(first.bookingStatus).toBe("unbooked");
+    expect(placeAttempts).toBe(2);
+    // The durable canonical state is the entry checkpoint: it must
+    // pair the new rung with the T2 seed base/step, not stale 100/1.
+    const checkpoint = await Effect.runPromise(
+      rig.repo.getLadderState(opts.exchange, opts.symbol, opts.timeframe),
+    );
+    expect(checkpoint?.longBase).toBe(110);
+    const seededRung1 = checkpoint?.longRungs.find((r) => r.rungIndex === 1);
+    expect(seededRung1?.filled).toBe(true);
+    expect(seededRung1?.step).toBeCloseTo(1.1, 10);
+    // Healthy retry books all four closes once (old ladder T1, new T2).
+    bookingFailuresLeft = 0;
+    await runIteration(flakyRepo);
+    expect(placeAttempts).toBe(2);
+    const trades = rig.db
+      .query("SELECT side, rung_index FROM ladder_paper_trades ORDER BY rowid")
+      .all() as Array<{ side: string; rung_index: number }>;
+    expect(trades.map((t) => `${t.side}:${t.rung_index}`).sort()).toEqual([
+      "long:1",
+      "long:1",
+      "long:2",
+      "long:2",
+    ]);
+    rig.db.close();
+  });
+
+  // Review 6316820236 major #3: two same-candle revived longs both
+  // attach their venue brackets. The second confirmation REBUILDS
+  // the checkpoint from both stamps — the first rung's cleared
+  // bracket marker must stay cleared (pre-fix it came back pending
+  // and the next iteration retried an accepted bracket, replacing
+  // the second rung's stored prices on the simulated adapter).
+  it("keeps an accepted bracket cleared when a later fill rebuilds the checkpoint", async () => {
+    const series = [
+      candle(100, 100, 100, 100, 0),
+      candle(100, 104, 100, 103, 1),
+      candle(100, 100, 97.5, 99, 2),
+    ];
+    const rig = await ladderLiveRig(series);
+    const opts: LadderPaperTradingOptions = {
+      ...baseOptions({
+        rungs: 3,
+        stopRatio: 2,
+        targetRatio: 10,
+        gridPauseAfterLossBars: 1,
+      }),
+      isLive: true,
+      maxPositionPct: 50,
+      productType: "USDT-FUTURES",
+      marginMode: "isolated",
+    };
+    await Effect.runPromise(rig.repo.ensureTables());
+    await Effect.runPromise(
+      rig.repo.saveLadderState({
+        ...freshLadderState(opts),
+        capital: money(100),
+        peakCapital: money(100),
+        longBase: 100,
+        longRungs: [
+          {
+            rungIndex: 1,
+            side: "long",
+            level: 99,
+            step: 1,
+            filled: false,
+            entryPrice: 0,
+            entryBar: 0,
+            entryTimestamp: 0,
+          },
+          {
+            rungIndex: 2,
+            side: "long",
+            level: 98,
+            step: 1,
+            filled: false,
+            entryPrice: 0,
+            entryBar: 0,
+            entryTimestamp: 0,
+          },
+          {
+            rungIndex: 3,
+            side: "long",
+            level: 97,
+            step: 1,
+            filled: true,
+            entryPrice: 97,
+            entryBar: 0,
+            entryTimestamp: 0,
+            filledQty: 0.1,
+            entryFillSource: "live" as const,
+            entryOrderId: "seed-cr25-held-long3",
+            positionFraction: 0.25,
+          },
+        ],
+        shortBase: 100,
+        shortRungs: [
+          {
+            rungIndex: 1,
+            side: "short",
+            level: 101,
+            step: 1,
+            filled: true,
+            entryPrice: 101,
+            entryBar: 0,
+            entryTimestamp: 0,
+            filledQty: 0.5,
+            entryFillSource: "live" as const,
+            entryOrderId: "seed-cr25-held-short1",
+            positionFraction: 0.5,
+          },
+          {
+            rungIndex: 2,
+            side: "short",
+            level: 105,
+            step: 1,
+            filled: false,
+            entryPrice: 0,
+            entryBar: 0,
+            entryTimestamp: 0,
+          },
+          {
+            rungIndex: 3,
+            side: "short",
+            level: 106,
+            step: 1,
+            filled: false,
+            entryPrice: 0,
+            entryBar: 0,
+            entryTimestamp: 0,
+          },
+        ],
+        lastTimestamp: series[0]!.timestamp,
+        updatedAt: series[0]!.timestamp,
+      }),
+    );
+    let placeAttempts = 0;
+    let closeCalls = 0;
+    let bracketCalls = 0;
+    const adapter: FuturesExchangeAdapterService = {
+      ...rig.adapter,
+      placeOrder: (req) => {
+        placeAttempts += 1;
+        return rig.adapter.placeOrder(req);
+      },
+      setTradingStop: (req) => {
+        bracketCalls += 1;
+        return rig.adapter.setTradingStop!(req);
+      },
+      closePosition: (req) => {
+        closeCalls += 1;
+        return Effect.succeed({
+          orderId: `venue-cr25-bracket-close-${closeCalls}`,
+          symbol: req.symbol,
+          side: req.side,
+          productType: req.productType,
+          marginMode: req.marginMode,
+          filledQty: req.size,
+          filledPrice:
+            req.side === "buy" ? money(100) : (req.price ?? money(97)),
+          fee: money(0),
+          timestamp: new Date(),
+        });
+      },
+    };
+    const runIteration = () =>
+      Effect.runPromise(
+        runLadderPaperTradingIteration(opts).pipe(
+          Effect.provideService(PaperTradingRepository, rig.repo),
+          Effect.provideService(MarketDataGateway, rig.gateway),
+          Effect.provideService(RiskGuard, rig.riskGuard),
+          Effect.provideService(FuturesExchangeAdapter, adapter),
+        ),
+      );
+    await runIteration();
+    expect(placeAttempts).toBe(2);
+    expect(bracketCalls).toBe(2);
+    const saved1 = await Effect.runPromise(
+      rig.repo.getLadderState(opts.exchange, opts.symbol, opts.timeframe),
+    );
+    // Both accepted brackets stay cleared in the durable checkpoint.
+    expect(
+      saved1?.longRungs.find((r) => r.rungIndex === 1)?.bracketPending,
+    ).toBeUndefined();
+    expect(
+      saved1?.longRungs.find((r) => r.rungIndex === 2)?.bracketPending,
+    ).toBeUndefined();
+    // Iteration 2 settles T2 — neither bracket is retried.
+    await runIteration();
+    expect(placeAttempts).toBe(2);
+    expect(bracketCalls).toBe(2);
+    rig.db.close();
+  });
+
+  // Review 6316820236 major #4: a capture-only long and a modeled-
+  // filled short confirm on the SAME candle (multi-revival fixture
+  // with T2 high 101.5 touching the fresh short at 101). The long
+  // checkpoint pends T2 exit-only; the short checkpoint (and its
+  // bracket re-save) must not drop that marker — every save from
+  // the first long checkpoint onward carries it.
+  it("keeps a pending exit candle across every later checkpoint save in the iteration", async () => {
+    const series = [
+      candle(100, 100, 100, 100, 0),
+      candle(100, 104, 100, 103, 1),
+      candle(100, 101.5, 97.5, 99, 2),
+    ];
+    const rig = await ladderLiveRig(series);
+    const opts: LadderPaperTradingOptions = {
+      ...baseOptions({
+        rungs: 3,
+        stopRatio: 2,
+        targetRatio: 10,
+        gridPauseAfterLossBars: 1,
+      }),
+      isLive: true,
+      maxPositionPct: 50,
+      productType: "USDT-FUTURES",
+      marginMode: "isolated",
+    };
+    await Effect.runPromise(rig.repo.ensureTables());
+    await Effect.runPromise(
+      rig.repo.saveLadderState({
+        ...freshLadderState(opts),
+        capital: money(100),
+        peakCapital: money(100),
+        longBase: 100,
+        longRungs: [
+          {
+            rungIndex: 1,
+            side: "long",
+            level: 99,
+            step: 1,
+            filled: false,
+            entryPrice: 0,
+            entryBar: 0,
+            entryTimestamp: 0,
+          },
+          {
+            rungIndex: 2,
+            side: "long",
+            level: 98,
+            step: 1,
+            filled: false,
+            entryPrice: 0,
+            entryBar: 0,
+            entryTimestamp: 0,
+          },
+          {
+            rungIndex: 3,
+            side: "long",
+            level: 97,
+            step: 1,
+            filled: true,
+            entryPrice: 97,
+            entryBar: 0,
+            entryTimestamp: 0,
+            filledQty: 0.1,
+            entryFillSource: "live" as const,
+            entryOrderId: "seed-cr25-marker-long3",
+            positionFraction: 0.25,
+          },
+        ],
+        shortBase: 100,
+        shortRungs: [
+          {
+            rungIndex: 1,
+            side: "short",
+            level: 101,
+            step: 1,
+            filled: true,
+            entryPrice: 101,
+            entryBar: 0,
+            entryTimestamp: 0,
+            filledQty: 0.5,
+            entryFillSource: "live" as const,
+            entryOrderId: "seed-cr25-marker-short1",
+            positionFraction: 0.5,
+          },
+          {
+            rungIndex: 2,
+            side: "short",
+            level: 105,
+            step: 1,
+            filled: false,
+            entryPrice: 0,
+            entryBar: 0,
+            entryTimestamp: 0,
+          },
+          {
+            rungIndex: 3,
+            side: "short",
+            level: 106,
+            step: 1,
+            filled: false,
+            entryPrice: 0,
+            entryBar: 0,
+            entryTimestamp: 0,
+          },
+        ],
+        lastTimestamp: series[0]!.timestamp,
+        updatedAt: series[0]!.timestamp,
+      }),
+    );
+    let placeAttempts = 0;
+    let closeCalls = 0;
+    const longEntryOrderIds: string[] = [];
+    const savedStates: LadderPaperState[] = [];
+    const recordingRepo: PaperTradingRepositoryService = Object.create(
+      rig.repo,
+    );
+    Object.assign(recordingRepo, {
+      saveLadderState: (state: LadderPaperState) =>
+        Effect.gen(function* () {
+          yield* rig.repo.saveLadderState(state);
+          savedStates.push(state);
+        }),
+    });
+    const adapter: FuturesExchangeAdapterService = {
+      ...rig.adapter,
+      placeOrder: (req) =>
+        Effect.map(rig.adapter.placeOrder(req), (fill) => {
+          placeAttempts += 1;
+          if (req.side === "buy") longEntryOrderIds.push(fill.orderId);
+          return fill;
+        }),
+      closePosition: (req) => {
+        closeCalls += 1;
+        return Effect.succeed({
+          orderId: `venue-cr25-marker-close-${closeCalls}`,
+          symbol: req.symbol,
+          side: req.side,
+          productType: req.productType,
+          marginMode: req.marginMode,
+          filledQty: req.size,
+          filledPrice:
+            req.side === "buy" ? money(100) : (req.price ?? money(97)),
+          fee: money(0),
+          timestamp: new Date(),
+        });
+      },
+    };
+    const runIteration = () =>
+      Effect.runPromise(
+        runLadderPaperTradingIteration(opts).pipe(
+          Effect.provideService(PaperTradingRepository, recordingRepo),
+          Effect.provideService(MarketDataGateway, rig.gateway),
+          Effect.provideService(RiskGuard, rig.riskGuard),
+          Effect.provideService(FuturesExchangeAdapter, adapter),
+        ),
+      );
+    await runIteration();
+    // Both capture-only longs AND the fresh modeled short submitted.
+    expect(placeAttempts).toBe(3);
+    expect(longEntryOrderIds).toHaveLength(2);
+    const t2Ts = series[2]!.timestamp.getTime();
+    const firstLongSaveIndex = savedStates.findIndex((state) =>
+      state.longRungs.some((r) => r.entryOrderId === longEntryOrderIds[0]),
+    );
+    expect(firstLongSaveIndex).toBeGreaterThanOrEqual(0);
+    // From that save on — later checkpoints, bracket re-saves, the
+    // deferral settle — the pending T2 marker is never dropped.
+    for (const state of savedStates.slice(firstLongSaveIndex)) {
+      expect(state.exitOnlyCandles).toContain(t2Ts);
+    }
+    const saved1 = await Effect.runPromise(
+      rig.repo.getLadderState(opts.exchange, opts.symbol, opts.timeframe),
+    );
+    expect(saved1?.exitOnlyCandles).toContain(t2Ts);
+    expect(saved1?.shortRungs.find((r) => r.rungIndex === 1)?.filled).toBe(
+      true,
+    );
+    rig.db.close();
+  });
+
   // Review 6316236166 (minor): the confirmed quantity stays EXACT
   // across the capture-only deferral. The venue fills the revived
   // entry at 0.250000004 (the numeric filledQty rounds to 0.25); the
@@ -6762,6 +7443,161 @@ describe("live 2-candle rolling window — target exits", () => {
       "long:1",
       "long:2",
     ]);
+    // Review 6316820236 minor: the booked trade writes the EXACT
+    // quantities to the ledger's exact columns (numeric REAL mirrors
+    // stay rounded display values).
+    const exactRow = rig.db
+      .query(
+        "SELECT entry_filled_qty_decimal AS e, exit_filled_qty_decimal AS x, entry_filled_qty AS r FROM ladder_paper_trades WHERE side = 'long' AND rung_index = 1",
+      )
+      .get() as { e: string; x: string; r: number };
+    expect(exactRow.e).toBe("0.250000004");
+    expect(exactRow.x).toBe("0.250000004");
+    expect(exactRow.r).toBeCloseTo(0.25, 10);
+    rig.db.close();
+  });
+
+  // Review 6316820236 nitpick: partial confirmation against the EXACT
+  // held quantity. The close request stays 0.250000004 but the venue
+  // confirms only 0.25 — the rung's exit must NOT book complete
+  // (the full-fill control above books it). The stub must not echo
+  // req.size, or the comparison against the rounded qty hides dust.
+  it("does not book a revived rung exit when the venue confirms only the rounded quantity", async () => {
+    const series = [
+      candle(100, 100, 100, 100, 0),
+      candle(100, 104, 100, 103, 1),
+      candle(100, 100, 96.5, 99, 2),
+    ];
+    const rig = await ladderLiveRig(series);
+    const opts: LadderPaperTradingOptions = {
+      ...baseOptions({
+        rungs: 2,
+        stopRatio: 2,
+        targetRatio: 10,
+        gridPauseAfterLossBars: 1,
+      }),
+      isLive: true,
+      maxPositionPct: 50,
+      productType: "USDT-FUTURES",
+      marginMode: "isolated",
+    };
+    await Effect.runPromise(rig.repo.ensureTables());
+    await Effect.runPromise(
+      rig.repo.saveLadderState({
+        ...freshLadderState(opts),
+        capital: money(100),
+        peakCapital: money(100),
+        longBase: 100,
+        longRungs: [
+          {
+            rungIndex: 1,
+            side: "long",
+            level: 99,
+            step: 1,
+            filled: false,
+            entryPrice: 0,
+            entryBar: 0,
+            entryTimestamp: 0,
+          },
+          {
+            rungIndex: 2,
+            side: "long",
+            level: 98,
+            step: 1,
+            filled: true,
+            entryPrice: 98,
+            entryBar: 0,
+            entryTimestamp: 0,
+            filledQty: 0.1,
+            entryFillSource: "live" as const,
+            entryOrderId: "seed-held-long-partialqty",
+            positionFraction: 0.25,
+          },
+        ],
+        shortBase: 100,
+        shortRungs: [
+          {
+            rungIndex: 1,
+            side: "short",
+            level: 101,
+            step: 1,
+            filled: true,
+            entryPrice: 101,
+            entryBar: 0,
+            entryTimestamp: 0,
+            filledQty: 0.5,
+            entryFillSource: "live" as const,
+            entryOrderId: "seed-held-short-partialqty",
+            positionFraction: 0.5,
+          },
+          {
+            rungIndex: 2,
+            side: "short",
+            level: 105,
+            step: 1,
+            filled: false,
+            entryPrice: 0,
+            entryBar: 0,
+            entryTimestamp: 0,
+          },
+        ],
+        lastTimestamp: series[0]!.timestamp,
+        updatedAt: series[0]!.timestamp,
+      }),
+    );
+    const longCloseSizes: string[] = [];
+    const adapter: FuturesExchangeAdapterService = {
+      ...rig.adapter,
+      placeOrder: (req) =>
+        Effect.map(rig.adapter.placeOrder(req), (fill) => ({
+          ...fill,
+          filledQty: money("0.250000004"),
+        })),
+      closePosition: (req) => {
+        if (req.side === "sell") longCloseSizes.push(req.size.toString());
+        return Effect.succeed({
+          orderId: `venue-partialqty-close-${req.side}`,
+          symbol: req.symbol,
+          side: req.side,
+          productType: req.productType,
+          marginMode: req.marginMode,
+          // The revived rung's exact-size request comes back 0.25
+          // short of the held 0.250000004 — a partial fill.
+          filledQty:
+            req.side === "sell" && req.size.greaterThan(money("0.25"))
+              ? money("0.25")
+              : req.size,
+          filledPrice:
+            req.side === "buy" ? money(100) : (req.price ?? money(97)),
+          fee: money(0),
+          timestamp: new Date(),
+        });
+      },
+    };
+    const runIteration = () =>
+      Effect.runPromise(
+        runLadderPaperTradingIteration(opts).pipe(
+          Effect.provideService(PaperTradingRepository, rig.repo),
+          Effect.provideService(MarketDataGateway, rig.gateway),
+          Effect.provideService(RiskGuard, rig.riskGuard),
+          Effect.provideService(FuturesExchangeAdapter, adapter),
+        ),
+      );
+    await runIteration();
+    await runIteration();
+    // The request stayed exact; the 0.25 confirmation did not book
+    // the rung closed.
+    expect(longCloseSizes).toEqual(["0.250000004"]);
+    const trades = rig.db
+      .query("SELECT side, rung_index FROM ladder_paper_trades ORDER BY rowid")
+      .all() as Array<{ side: string; rung_index: number }>;
+    expect(trades.map((t) => `${t.side}:${t.rung_index}`)).toEqual(["short:1"]);
+    const saved = await Effect.runPromise(
+      rig.repo.getLadderState(opts.exchange, opts.symbol, opts.timeframe),
+    );
+    const rung1 = saved?.longRungs.find((r) => r.rungIndex === 1);
+    expect(rung1?.filled).toBe(true);
+    expect(rung1?.filledQtyExact).toBe("0.250000004");
     rig.db.close();
   });
 
