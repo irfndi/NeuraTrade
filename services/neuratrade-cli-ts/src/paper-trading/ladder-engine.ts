@@ -342,6 +342,12 @@ export interface LadderCloseEvent {
    *  rung (review 6319523445 #2) so a later partial fill recorded
    *  from this close stamps its own candle. */
   readonly partialCloseTriggerTimestamp?: number;
+  /** Original exit reason + pause eligibility of
+   *  `partialCloseOrderId`, carried from the rung (review 6322651496
+   *  #2) so a later partial fill recorded from this close re-persists
+   *  the reason that triggered the outstanding order. */
+  readonly partialCloseReason?: "target" | "stop" | "liquidation" | "max_hold";
+  readonly partialClosePauseEligible?: boolean;
   /** Verified original-order delta carried into dispatch (review
    *  6320924732 #2): standalone reconciliation (or the executor's
    *  pre-sort resolution) already proved this delta, so the close
@@ -842,6 +848,8 @@ function closeRung(
     partialCloseOrderNotionalExact: r.partialCloseOrderNotionalExact,
     partialCloseOrderFeeExact: r.partialCloseOrderFeeExact,
     partialCloseTriggerTimestamp: r.partialCloseTriggerTimestamp,
+    partialCloseReason: r.partialCloseReason,
+    partialClosePauseEligible: r.partialClosePauseEligible,
     entryFee: r.entryFee,
     entryOrderId: r.entryOrderId,
     positionFraction,
@@ -1111,6 +1119,31 @@ interface LadderVerifiedTerminalClose {
    *  partials + this delta), used only when the completion is
    *  applied proactively without a modeled close to carry one. */
   readonly exitPrice?: number;
+  /** Original exit reason of the outstanding order (review
+   *  6322651496 #2): the proactive completion books THIS reason, not
+   *  a hardcoded `stop`. Undefined on legacy evidence (stop). */
+  readonly exitReason?: LadderCloseEvent["reason"];
+  /** Pause eligibility of the original exit (review 6322651496 #2):
+   *  only a pausing risk exit restores a pause on completion.
+   *  Undefined on legacy evidence (eligible, as before). */
+  readonly pauseEligible?: boolean;
+}
+
+/** Original-order reason + pause eligibility for a modeled close's
+ *  verified completion (review 6322651496 #2): the outstanding
+ *  order's snapshot wins over this modeled close's own stamp; the
+ *  modeled reason/stamp are the fallback for evidence without the
+ *  snapshot. Extracted to keep the verified-close computation's
+ *  branch count flat. */
+function verifiedCloseEligibilityFromClose(
+  close: LadderCloseEvent,
+): Pick<LadderVerifiedTerminalClose, "exitReason" | "pauseEligible"> {
+  return {
+    exitReason: close.partialCloseReason ?? close.reason,
+    pauseEligible:
+      close.partialClosePauseEligible ??
+      (close.pauseAfterLoss === true ? true : undefined),
+  };
 }
 
 /** True when this rung's modeled close is an unresolved pending close
@@ -1134,9 +1167,26 @@ function rungVerifiedTerminalClose(
   ctx: LadderBarContext,
   rung: LadderPaperRungState,
 ): LadderVerifiedTerminalClose | undefined {
-  return ctx.verifiedTerminalCloses?.find((verified) =>
-    rungMatchesCloseLifetime(rung, verified),
+  const verified = ctx.verifiedTerminalCloses?.find((candidate) =>
+    rungMatchesCloseLifetime(rung, candidate),
   );
+  // Trigger gate (review 6322651496 #1): the proactive path applies
+  // a completion only on/after its trigger candle, but the ordinary
+  // modeled paths below read the same list — a replay reaching an
+  // earlier candle T1 for a rung whose completion triggers at T2
+  // must evaluate T1's modeled exit WITHOUT the T2 economics (its
+  // funding interval and capital effect included), or the short
+  // ladder's drawdown check closes one candle early. A missing/
+  // unrepresentable trigger keeps the legacy behavior (component
+  // applies at the modeled close, funding to the modeled candle).
+  if (
+    verified !== undefined &&
+    isRepresentableEpochMs(verified.triggerTimestamp) &&
+    verified.triggerTimestamp > ctx.candle.timestamp.getTime()
+  ) {
+    return undefined;
+  }
+  return verified;
 }
 
 /** Apply proven terminal completions that come due on this candle
@@ -1186,7 +1236,9 @@ function applyDueVerifiedTerminalCloses(ctx: LadderBarContext): void {
       ctx.w,
       rung,
       verified.exitPrice ?? rung.entryPrice,
-      "stop",
+      // The ORIGINAL exit reason (review 6322651496 #2): a losing
+      // max-hold completion books as max_hold, never a hardcoded stop.
+      verified.exitReason ?? "stop",
       ctx.opts,
       ctx.events,
       new Date(triggerTimestamp),
@@ -1195,11 +1247,15 @@ function applyDueVerifiedTerminalCloses(ctx: LadderBarContext): void {
       triggerTimestamp,
     );
     // Mirror the standalone synthetic close (which the post-model
-    // replay would have inserted for this completion): a proven
-    // stop completion is pause-eligible, settled later from the
-    // booked PnL sign — see ladderCloseFromPartialRung.
+    // replay would have inserted for this completion): pause stamp
+    // only when the original exit was pause-eligible (review
+    // 6322651496 #2) — a boundary stop restores its pause, a losing
+    // max-hold/target completion does not. Legacy evidence without
+    // the flag keeps the previous eligible default.
     const emitted = ctx.events.closes[ctx.events.closes.length - 1];
-    if (emitted !== undefined) emitted.pauseAfterLoss = true;
+    if (emitted !== undefined && (verified.pauseEligible ?? true)) {
+      emitted.pauseAfterLoss = true;
+    }
     setSideRungs(
       ctx.w,
       verified.side,
@@ -3152,6 +3208,8 @@ function ladderRestoredArmedRung(
     partialCloseOrderNotionalExact: undefined,
     partialCloseOrderFeeExact: undefined,
     partialCloseTriggerTimestamp: undefined,
+    partialCloseReason: undefined,
+    partialClosePauseEligible: undefined,
     entryFillSource: undefined,
     entryOrderId: undefined,
     entryFee: undefined,
@@ -3543,6 +3601,13 @@ function ladderPartialFieldsAfterFill(
     // order snapshot so standalone reconciliation stamps the
     // synthetic close with it instead of the oldest pending marker.
     partialCloseTriggerTimestamp: close.closedTimestamp,
+    // Original reason + pause eligibility (review 6322651496 #2):
+    // THIS fill's order was triggered by `close`, so it snapshots
+    // close.reason and the close's stamped pause eligibility — a
+    // later completion (proactive or synthetic) reuses both instead
+    // of restating every completion as a pausing stop.
+    partialCloseReason: close.reason,
+    partialClosePauseEligible: close.pauseAfterLoss === true,
   };
 }
 
@@ -3684,7 +3749,10 @@ function ladderCloseFromPartialRung(
     side: rung.side,
     entryPrice: rung.entryPrice,
     exitPrice,
-    reason: "stop",
+    // Original exit reason (review 6322651496 #2): the outstanding
+    // order's own trigger reason from the rung snapshot; legacy
+    // rungs without it keep the previous stop restatement.
+    reason: rung.partialCloseReason ?? "stop",
     capitalBefore: capitalBeforeModel.toString(),
     capitalAfter: capitalBeforeModel.toString(),
     pnl: "0",
@@ -3701,10 +3769,14 @@ function ladderCloseFromPartialRung(
     partialCloseOrderNotionalExact: rung.partialCloseOrderNotionalExact,
     partialCloseOrderFeeExact: rung.partialCloseOrderFeeExact,
     partialCloseTriggerTimestamp: rung.partialCloseTriggerTimestamp,
+    partialCloseReason: rung.partialCloseReason,
+    partialClosePauseEligible: rung.partialClosePauseEligible,
     entryFee: rung.entryFee,
     entryOrderId: rung.entryOrderId,
     positionFraction: rungPositionFraction(rung, options),
-    pauseAfterLoss: true,
+    // Pause stamp only when the original exit was pause-eligible
+    // (review 6322651496 #2); legacy rungs keep the eligible default.
+    pauseAfterLoss: rung.partialClosePauseEligible ?? true,
   };
 }
 
@@ -3912,6 +3984,8 @@ function reconcileStandalonePartialRung(
       partialCloseOrderNotionalExact: undefined,
       partialCloseOrderFeeExact: undefined,
       partialCloseTriggerTimestamp: undefined,
+      partialCloseReason: undefined,
+      partialClosePauseEligible: undefined,
     };
     if (delta === null || delta.qty.isZero()) {
       wList[wAt] = { ...wList[wAt]!, ...clearOrderHandle };
@@ -4203,6 +4277,8 @@ function applyOneStandaloneOutcome(
       partialCloseOrderNotionalExact: undefined,
       partialCloseOrderFeeExact: undefined,
       partialCloseTriggerTimestamp: undefined,
+      partialCloseReason: undefined,
+      partialClosePauseEligible: undefined,
     };
     return;
   }
@@ -4228,6 +4304,8 @@ function applyOneStandaloneOutcome(
       partialCloseOrderNotionalExact: undefined,
       partialCloseOrderFeeExact: undefined,
       partialCloseTriggerTimestamp: undefined,
+      partialCloseReason: undefined,
+      partialClosePauseEligible: undefined,
     };
     return;
   }
@@ -6391,7 +6469,10 @@ function killSwitchEngagementNote(
  * engagement inside saveLadderStateWithRetry and threaded its exact
  * outcome — report it verbatim and never engage twice. Only when no
  * attempt was made (recovery-insert path) does this engage, once,
- * capturing engage-failed distinctly from engaged.
+ * capturing engage-failed distinctly from engaged. A persisted
+ * engagement in ANY entry wins over the mixed case (review
+ * 6322651496 #3): `engaged = 1` is already stored, so a later
+ * reason-update failure must never be reported as disengaged.
  */
 function unretainedExitEngagementNote(
   services: LadderOptionalServices,
@@ -6406,6 +6487,20 @@ function unretainedExitEngagementNote(
       ? `confirmed ladder rung exit ${exits[0]!.orderId} could not be recovery-persisted (${exits[0]!.recoveryId}); manual reconciliation required`
       : `confirmed ladder rung exits ${exits.map((exit) => exit.orderId).join(", ")} could not be recovery-persisted (${exits.map((exit) => exit.recoveryId).join(", ")}); manual reconciliation required`;
   return Effect.gen(function* () {
+    // A persisted engagement anywhere in the map is preserved
+    // verbatim (review 6322651496 #3): the first successful engage
+    // already set `engaged = 1` in the single kill-switch row, and a
+    // later failed reason update (or a sibling exit that never
+    // attempted engagement) cannot undo that write. Reporting
+    // "engage failed" here would falsely warn that a restart may
+    // read the switch disengaged — so never re-engage in the mixed
+    // case; the reason-update shortfall is logged only.
+    if (exits.some((exit) => exit.killSwitchEngagement === "engaged")) {
+      yield* Effect.logWarning(
+        `[ladder] kill-switch engagement already persisted (engaged=1) for ${exits.map((exit) => exit.orderId).join(", ")}; reporting ENGAGED without a second engage attempt — a failed combined-reason update does not undo the stored engagement, manual reconciliation required`,
+      );
+      return killSwitchEngagementNote("engaged", reason);
+    }
     // Threaded outcomes verbatim when EVERY exit already attempted
     // engagement: report the worst of them, never re-engage. A
     // failed-to-persist engage outranks unavailable, which
@@ -6699,6 +6794,18 @@ const ladderRecoveryRungSchema = S.Struct({
   // #2): optional so legacy payloads (order snapshot without the
   // stamp) still decode; validated positive when present.
   partialCloseTriggerTimestamp: S.optional(S.Finite),
+  // Original exit reason + pause eligibility (review 6322651496 #2):
+  // optional so legacy payloads still decode; validated as a member
+  // of the partial-evidence set below.
+  partialCloseReason: S.optional(
+    S.Union([
+      S.Literal("target"),
+      S.Literal("stop"),
+      S.Literal("liquidation"),
+      S.Literal("max_hold"),
+    ]),
+  ),
+  partialClosePauseEligible: S.optional(S.Boolean),
   entryFillSource: S.optional(S.Literal("live")),
   entryOrderId: S.optional(S.String),
   entryFee: S.optional(ladderDecimalText),
@@ -6864,6 +6971,8 @@ function validLadderRecoveryPartialQty(
     rung.partialCloseOrderNotionalExact,
     rung.partialCloseOrderFeeExact,
     rung.partialCloseTriggerTimestamp,
+    rung.partialCloseReason,
+    rung.partialClosePauseEligible,
   ];
   if (partialFields.every((f) => f === undefined)) return true;
   // Complete evidence: the original held quantity plus all four
@@ -6916,18 +7025,24 @@ function validLadderRecoveryRungQty(
         exactQty !== undefined)
     );
   }
+  // Unfilled rungs carry no quantity/partial evidence at all (the
+  // field list keeps this branch-count flat as fields are added).
+  const evidenceAbsent = [
+    rung.filledQtyExact,
+    rung.remainingQtyExact,
+    rung.partialExitQtyExact,
+    rung.partialExitComponentExact,
+    rung.partialExitFeeExact,
+    rung.partialCloseOrderId,
+    rung.partialCloseOrderQtyExact,
+    rung.partialCloseOrderNotionalExact,
+    rung.partialCloseOrderFeeExact,
+    rung.partialCloseTriggerTimestamp,
+    rung.partialCloseReason,
+    rung.partialClosePauseEligible,
+  ].every((f) => f === undefined);
   return (
-    (rung.filledQty === undefined || rung.filledQty >= 0) &&
-    rung.filledQtyExact === undefined &&
-    rung.remainingQtyExact === undefined &&
-    rung.partialExitQtyExact === undefined &&
-    rung.partialExitComponentExact === undefined &&
-    rung.partialExitFeeExact === undefined &&
-    rung.partialCloseOrderId === undefined &&
-    rung.partialCloseOrderQtyExact === undefined &&
-    rung.partialCloseOrderNotionalExact === undefined &&
-    rung.partialCloseOrderFeeExact === undefined &&
-    rung.partialCloseTriggerTimestamp === undefined
+    (rung.filledQty === undefined || rung.filledQty >= 0) && evidenceAbsent
   );
 }
 
@@ -7010,6 +7125,8 @@ function parseLadderRecovery(payload: string): LadderRecoveryPayload | null {
       partialCloseOrderNotionalExact: r.partialCloseOrderNotionalExact,
       partialCloseOrderFeeExact: r.partialCloseOrderFeeExact,
       partialCloseTriggerTimestamp: r.partialCloseTriggerTimestamp,
+      partialCloseReason: r.partialCloseReason,
+      partialClosePauseEligible: r.partialClosePauseEligible,
       entryFillSource: r.entryFillSource,
       entryOrderId: r.entryOrderId,
       entryFee: r.entryFee === undefined ? undefined : money(r.entryFee),
@@ -8739,6 +8856,8 @@ function overlayEntryGeometry(
             partialCloseOrderNotionalExact: undefined,
             partialCloseOrderFeeExact: undefined,
             partialCloseTriggerTimestamp: undefined,
+            partialCloseReason: undefined,
+            partialClosePauseEligible: undefined,
             entryFillSource: undefined,
             entryOrderId: undefined,
             entryFee: undefined,
@@ -8995,6 +9114,8 @@ function partialConfirmedEntryRung(
     partialCloseOrderNotionalExact: undefined,
     partialCloseOrderFeeExact: undefined,
     partialCloseTriggerTimestamp: undefined,
+    partialCloseReason: undefined,
+    partialClosePauseEligible: undefined,
     entryFillSource: "live",
     entryOrderId: entry.fill.orderId,
     entryFee: entry.fill.fee,
@@ -9051,6 +9172,8 @@ function confirmedEntryRung(
     partialCloseOrderNotionalExact: undefined,
     partialCloseOrderFeeExact: undefined,
     partialCloseTriggerTimestamp: undefined,
+    partialCloseReason: undefined,
+    partialClosePauseEligible: undefined,
     entryFillSource: "live",
     entryOrderId: confirmed.orderId,
     entryFee: confirmed.fee,
@@ -11260,6 +11383,11 @@ function ladderDispatchInputs(input: {
         // #1/#3): funding counts to it, and the completion is due
         // on the first re-modeled candle at/after it.
         triggerTimestamp: rung.partialCloseTriggerTimestamp,
+        // Original reason + pause eligibility (review 6322651496 #2):
+        // carried so the proactive completion books/restores exactly
+        // what the outstanding order triggered.
+        exitReason: rung.partialCloseReason,
+        pauseEligible: rung.partialClosePauseEligible,
         exitPrice: verifiedExitPriceOf(
           rung.side,
           money(rung.entryPrice),
@@ -11312,6 +11440,8 @@ function ladderDispatchInputs(input: {
           delta,
         ),
         triggerTimestamp: close.partialCloseTriggerTimestamp,
+        // Original order's reason/eligibility (review 6322651496 #2).
+        ...verifiedCloseEligibilityFromClose(close),
         exitPrice: verifiedExitPriceOf(
           close.side,
           money(close.entryPrice),

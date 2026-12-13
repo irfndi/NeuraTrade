@@ -220,6 +220,10 @@ interface LadderRungJson {
   /** Triggering candle timestamp (ms) of that order (review
    *  6319523445 #2), persisted for the standalone synthetic close. */
   readonly partialCloseTriggerTimestamp?: number;
+  /** Original exit reason + pause eligibility of that order (review
+   *  6322651496 #2), persisted for completion booking after restart. */
+  readonly partialCloseReason?: "target" | "stop" | "liquidation" | "max_hold";
+  readonly partialClosePauseEligible?: boolean;
   readonly entryFillSource?: "live";
   readonly entryOrderId?: string;
   /** Confirmed venue fee, persisted as a decimal string. */
@@ -2904,6 +2908,8 @@ export class PaperTradingRepositorySQLite implements PaperTradingRepositoryServi
             partialCloseOrderNotionalExact: r.partialCloseOrderNotionalExact,
             partialCloseOrderFeeExact: r.partialCloseOrderFeeExact,
             partialCloseTriggerTimestamp: r.partialCloseTriggerTimestamp,
+            partialCloseReason: r.partialCloseReason,
+            partialClosePauseEligible: r.partialClosePauseEligible,
             entryFillSource: r.entryFillSource,
             entryOrderId: r.entryOrderId,
             entryFee: r.entryFee === undefined ? undefined : money(r.entryFee),
@@ -2932,6 +2938,8 @@ export class PaperTradingRepositorySQLite implements PaperTradingRepositoryServi
             partialCloseOrderNotionalExact: r.partialCloseOrderNotionalExact,
             partialCloseOrderFeeExact: r.partialCloseOrderFeeExact,
             partialCloseTriggerTimestamp: r.partialCloseTriggerTimestamp,
+            partialCloseReason: r.partialCloseReason,
+            partialClosePauseEligible: r.partialClosePauseEligible,
             entryFillSource: r.entryFillSource,
             entryOrderId: r.entryOrderId,
             entryFee: r.entryFee === undefined ? undefined : money(r.entryFee),
@@ -3038,6 +3046,8 @@ export class PaperTradingRepositorySQLite implements PaperTradingRepositoryServi
       partialCloseOrderNotionalExact: r.partialCloseOrderNotionalExact,
       partialCloseOrderFeeExact: r.partialCloseOrderFeeExact,
       partialCloseTriggerTimestamp: r.partialCloseTriggerTimestamp,
+      partialCloseReason: r.partialCloseReason,
+      partialClosePauseEligible: r.partialClosePauseEligible,
       entryFillSource: r.entryFillSource,
       entryOrderId: r.entryOrderId,
       entryFee: r.entryFee === undefined ? undefined : money(r.entryFee),

@@ -356,6 +356,22 @@ export interface LadderPaperRungState {
    */
   readonly partialCloseTriggerTimestamp?: number;
   /**
+   * Original exit reason of `partialCloseOrderId` (review 6322651496
+   * #2): persisted with the outstanding order so a later completion
+   * books the reason that actually triggered the order — a losing
+   * `max_hold` completion must not be restated as a `stop`. Absent on
+   * pre-fix checkpoints (legacy rows keep the stop fallback).
+   */
+  readonly partialCloseReason?: "target" | "stop" | "liquidation" | "max_hold";
+  /**
+   * Whether the original exit was eligible to start the post-loss
+   * pause (review 6322651496 #2): the stamped risk-exit closes only.
+   * Persisted with the outstanding order so completion/recovery can
+   * tell a pausing boundary stop from a non-pausing account-drawdown
+   * stop or max-hold exit. Absent on pre-fix checkpoints.
+   */
+  readonly partialClosePauseEligible?: boolean;
+  /**
    * Venue evidence for a LIVE fill: `entryPrice`/`filledQty` above carry the
    * CONFIRMED values from this order, and the absolute quote-currency fee it
    * charged. Absent for simulated fills (no venue order exists).
