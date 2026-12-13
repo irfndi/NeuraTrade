@@ -185,19 +185,58 @@ export function makeCausalSymbolStats(
   void timeframe; // timeframe currently unused (annualizedVolatility is 0, matching batch behavior)
 
   // Memoize per bar: walk-forward selection hits the same barIndex many
-  // times (per search-space candidate), and each uncached call copies +
-  // sorts the trailing lookback window. Results are deterministic per i.
+  // times (per search-space candidate). Results are deterministic per i.
   const statsCache = new Map<number, SymbolStatistics>();
+  // Sliding sorted window over the trailing ATR% values: sequential bar
+  // access (backtests) updates it with one binary insert + one delete
+  // instead of copying and re-sorting the whole lookback window per bar
+  // (the sorted multiset is identical, so percentiles are bit-identical).
+  // Arbitrary jumps rebuild from scratch.
+  const width = Math.max(lookback, 20);
+  let sortedWindow: number[] = [];
+  let sortedIndex = -1;
+  let sortedFrom = 0;
+  const lowerBound = (arr: readonly number[], value: number): number => {
+    let lo = 0;
+    let hi = arr.length;
+    while (lo < hi) {
+      const mid = (lo + hi) >> 1;
+      if (arr[mid] < value) lo = mid + 1;
+      else hi = mid;
+    }
+    return lo;
+  };
+  const sortedFor = (i: number, from: number): number[] => {
+    if (sortedIndex === i - 1 && from >= sortedFrom) {
+      // Slide by one bar: drop values that left [from, i], add bar i.
+      for (let j = sortedFrom; j < from; j++) {
+        const leaving = atrPctSeries[j];
+        if (!Number.isNaN(leaving)) {
+          const at = lowerBound(sortedWindow, leaving);
+          if (sortedWindow[at] === leaving) sortedWindow.splice(at, 1);
+        }
+      }
+      const entering = atrPctSeries[i];
+      if (!Number.isNaN(entering)) {
+        sortedWindow.splice(lowerBound(sortedWindow, entering), 0, entering);
+      }
+    } else {
+      sortedWindow = [];
+      for (let j = from; j <= i; j++) {
+        if (!Number.isNaN(atrPctSeries[j])) sortedWindow.push(atrPctSeries[j]);
+      }
+      sortedWindow.sort((a, b) => a - b);
+    }
+    sortedIndex = i;
+    sortedFrom = from;
+    return sortedWindow;
+  };
   return (barIndex: number): SymbolStatistics => {
     const i = Math.max(0, Math.min(n - 1, barIndex));
     const cached = statsCache.get(i);
     if (cached) return cached;
-    const from = Math.max(0, i - Math.max(lookback, 20) + 1);
-    const windowValues: number[] = [];
-    for (let j = from; j <= i; j++) {
-      if (!Number.isNaN(atrPctSeries[j])) windowValues.push(atrPctSeries[j]);
-    }
-    const sorted = windowValues.sort((a, b) => a - b);
+    const from = Math.max(0, i - width + 1);
+    const sorted = sortedFor(i, from);
     const adx14 = Number.isNaN(adxSeries[i]) ? 0 : adxSeries[i];
     const stats: SymbolStatistics = {
       atr14Pct: Number.isNaN(atrPctSeries[i]) ? 0 : atrPctSeries[i],

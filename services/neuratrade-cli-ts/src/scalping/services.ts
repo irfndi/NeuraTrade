@@ -23,6 +23,7 @@ import {
   type LadderResult,
 } from "./ladder-grid.js";
 import { composeSignal } from "./composer.js";
+import { IndicatorSeries } from "./indicators.js";
 import {
   checkRsiExit,
   computeExitLevels,
@@ -123,8 +124,20 @@ export class SignalComposer extends Context.Service<
 export const SignalComposerLive: Layer.Layer<SignalComposer> = Layer.succeed(
   SignalComposer,
   {
+    // One precomputed IndicatorSeries per call (cursor = last bar): every
+    // rule/filter reads O(1) lookups instead of ~8 full passes over the
+    // same candle array. Values are bit-identical to the legacy per-rule
+    // computations over this array (series seeded at its first bar).
     composeSignal: (ohlcv, obMetrics, config) =>
-      Effect.sync(() => composeSignal(ohlcv, obMetrics, config)),
+      Effect.sync(() =>
+        composeSignal(
+          ohlcv,
+          obMetrics,
+          config,
+          undefined,
+          new IndicatorSeries(ohlcv.candles),
+        ),
+      ),
   } satisfies SignalComposerImpl,
 );
 

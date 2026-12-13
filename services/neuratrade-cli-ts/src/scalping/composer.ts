@@ -22,6 +22,7 @@ import {
   calculateSMA,
   calculateVolatility,
   calculateVolumeRatio,
+  type IndicatorSeries,
 } from "./indicators.js";
 import {
   passesDirectionalMarketFilter,
@@ -163,12 +164,31 @@ export function analyzeRegime(
     | "volatilityModeratePct"
     | "volatilityHighPct"
   >,
+  series?: IndicatorSeries,
 ): RegimeAnalysis | null {
   if (candles.length < 30) return null;
 
-  const { adx, plusDI, minusDI } = calculateADX(candles, 14);
-  const atr = calculateATR(candles, 14);
-  const bb = calculateBollingerBands(candles, 20);
+  let adx: number | null;
+  let plusDI: number | null;
+  let minusDI: number | null;
+  let atr: number | null;
+  let bb: ReturnType<typeof calculateBollingerBands>;
+  if (series) {
+    const point = series.adxAt(14);
+    adx = Number.isNaN(point.adx) ? null : point.adx;
+    plusDI = Number.isNaN(point.plusDI) ? null : point.plusDI;
+    minusDI = Number.isNaN(point.minusDI) ? null : point.minusDI;
+    const atrValue = series.atrAt(14);
+    atr = Number.isNaN(atrValue) ? null : atrValue;
+    bb = series.bollinger(20, 2);
+  } else {
+    const point = calculateADX(candles, 14);
+    adx = point.adx;
+    plusDI = point.plusDI;
+    minusDI = point.minusDI;
+    atr = calculateATR(candles, 14);
+    bb = calculateBollingerBands(candles, 20);
+  }
   if (adx === null || plusDI === null || minusDI === null || atr === null) {
     return null;
   }
@@ -357,9 +377,17 @@ function buildMarketComponents(
   ohlcv: OHLCVInput,
   config: ComposerConfig,
   registry: RuleRegistry,
+  series?: IndicatorSeries,
 ): readonly SignalComponent[] | null {
   return buildRuleGroupComponents(
-    { candles, obMetrics, ohlcv, config, thresholds: config.thresholds },
+    {
+      candles,
+      series,
+      obMetrics,
+      ohlcv,
+      config,
+      thresholds: config.thresholds,
+    },
     "market",
     registry,
   );
@@ -371,10 +399,18 @@ function buildOscillatorComponents(
   ohlcv: OHLCVInput,
   config: ComposerConfig,
   registry: RuleRegistry,
+  series?: IndicatorSeries,
 ): readonly SignalComponent[] {
   return (
     buildRuleGroupComponents(
-      { candles, obMetrics, ohlcv, config, thresholds: config.thresholds },
+      {
+        candles,
+        series,
+        obMetrics,
+        ohlcv,
+        config,
+        thresholds: config.thresholds,
+      },
       "oscillator",
       registry,
     ) ?? []
@@ -387,10 +423,18 @@ function buildContextComponents(
   ohlcv: OHLCVInput,
   config: ComposerConfig,
   registry: RuleRegistry,
+  series?: IndicatorSeries,
 ): readonly SignalComponent[] {
   return (
     buildRuleGroupComponents(
-      { candles, obMetrics, ohlcv, config, thresholds: config.thresholds },
+      {
+        candles,
+        series,
+        obMetrics,
+        ohlcv,
+        config,
+        thresholds: config.thresholds,
+      },
       "context",
       registry,
     ) ?? []
@@ -406,6 +450,7 @@ function validateSignalComponents(
   candles: readonly CandleLike[],
   components: SignalComponent[],
   thresholds: ComposerThresholds,
+  series?: IndicatorSeries,
 ): ValidatedSignalComponents | null {
   if (components.length === 0) return null;
   const directionalComponents = thresholds.directionalOnly
@@ -448,7 +493,7 @@ function validateSignalComponents(
     )
   )
     return null;
-  if (!passesDirectionalMarketFilter(candles, direction, thresholds))
+  if (!passesDirectionalMarketFilter(candles, direction, thresholds, series))
     return null;
   if (
     thresholds.entryCandleConfirm &&
@@ -472,6 +517,7 @@ export function composeSignal(
   obMetrics: OrderBookMetricsInput,
   config: ComposerConfig = defaultComposerConfig,
   registry?: RuleRegistry,
+  series?: IndicatorSeries,
 ): ScalpingSignal | null {
   const enabledConfig = applyEnabledWeights(config);
   const effectiveConfig = isSyntheticInput(ohlcv, obMetrics)
@@ -486,7 +532,7 @@ export function composeSignal(
 
   const thresholds = effectiveConfig.thresholds;
 
-  if (!passesMarketFilters(candles, obMetrics, thresholds)) {
+  if (!passesMarketFilters(candles, obMetrics, thresholds, series)) {
     return null;
   }
 
@@ -497,6 +543,7 @@ export function composeSignal(
     ohlcv,
     effectiveConfig,
     ruleRegistry,
+    series,
   );
   if (marketComponents === null) return null;
   const components = [
@@ -507,6 +554,7 @@ export function composeSignal(
       ohlcv,
       effectiveConfig,
       ruleRegistry,
+      series,
     ),
     ...buildContextComponents(
       candles,
@@ -514,10 +562,16 @@ export function composeSignal(
       ohlcv,
       effectiveConfig,
       ruleRegistry,
+      series,
     ),
   ];
 
-  const validated = validateSignalComponents(candles, components, thresholds);
+  const validated = validateSignalComponents(
+    candles,
+    components,
+    thresholds,
+    series,
+  );
   if (validated === null) return null;
   const { direction, confidence } = validated;
   const attributionWeights: Record<string, number> = {};
@@ -663,24 +717,69 @@ export function passesVolatilityFilter(
   );
 }
 
+interface EmaCrossValues {
+  readonly lastFast: number;
+  readonly lastSlow: number;
+  readonly prevFast: number;
+  readonly prevSlow: number;
+}
+
+/** Last/previous fast+slow EMA values, series fast-path or legacy compute. */
+function emaCrossValues(
+  candles: readonly CandleLike[],
+  fastPeriod: number,
+  slowPeriod: number,
+  series?: IndicatorSeries,
+): EmaCrossValues {
+  if (series && fastPeriod > 0 && slowPeriod > 0) {
+    return {
+      lastFast: series.emaAt(fastPeriod),
+      lastSlow: series.emaAt(slowPeriod),
+      prevFast: series.emaAt(fastPeriod, 1),
+      prevSlow: series.emaAt(slowPeriod, 1),
+    };
+  }
+  const closes = candles.map((c) => c.close);
+  const emaFast = calculateEMA(closes, fastPeriod);
+  const emaSlow = calculateEMA(closes, slowPeriod);
+  return {
+    lastFast: emaFast[emaFast.length - 1],
+    lastSlow: emaSlow[emaSlow.length - 1],
+    prevFast: emaFast[emaFast.length - 2],
+    prevSlow: emaSlow[emaSlow.length - 2],
+  };
+}
+
+/** RSI at the last bar (series fast-path or legacy), null when invalid. */
+function resolveRsiValue(
+  candles: readonly CandleLike[],
+  period: number,
+  series?: IndicatorSeries,
+): number | null {
+  if (series && period > 0) {
+    const value = series.rsiAt(period);
+    return Number.isNaN(value) ? null : value;
+  }
+  return calculateRSI(candles, period);
+}
+
 export function buildTrendComponent(
   candles: readonly CandleLike[],
   weight: number,
   thresholds: ComposerThresholds,
+  series?: IndicatorSeries,
 ): SignalComponent | null {
   const fastPeriod = thresholds.trendFastPeriod ?? 9;
   const slowPeriod = thresholds.trendSlowPeriod ?? 21;
   const minLength = Math.max(fastPeriod, slowPeriod) + 2;
   if (candles.length < minLength) return null;
 
-  const closes = candles.map((c) => c.close);
-  const emaFast = calculateEMA(closes, fastPeriod);
-  const emaSlow = calculateEMA(closes, slowPeriod);
-
-  const lastFast = emaFast[emaFast.length - 1];
-  const lastSlow = emaSlow[emaSlow.length - 1];
-  const prevFast = emaFast[emaFast.length - 2];
-  const prevSlow = emaSlow[emaSlow.length - 2];
+  const { lastFast, lastSlow, prevFast, prevSlow } = emaCrossValues(
+    candles,
+    fastPeriod,
+    slowPeriod,
+    series,
+  );
   if (
     Number.isNaN(lastFast) ||
     Number.isNaN(lastSlow) ||
@@ -772,11 +871,12 @@ export function buildRsiComponent(
   candles: readonly CandleLike[],
   weight: number,
   thresholds: ComposerThresholds,
+  series?: IndicatorSeries,
 ): SignalComponent | null {
   const rsiPeriod = thresholds.rsiPeriod ?? 14;
   if (candles.length < rsiPeriod + 1) return null;
 
-  const rsi = calculateRSI(candles, rsiPeriod);
+  const rsi = resolveRsiValue(candles, rsiPeriod, series);
   if (rsi === null) return null;
 
   const followTrend =
@@ -841,6 +941,7 @@ export function buildConnorsRsi2Component(
   candles: readonly CandleLike[],
   weight: number,
   thresholds: ComposerThresholds,
+  series?: IndicatorSeries,
 ): SignalComponent | null {
   if (weight <= 0) return null;
 
@@ -849,13 +950,18 @@ export function buildConnorsRsi2Component(
   const minLength = Math.max(rsiPeriod + 1, trendFilterPeriod);
   if (candles.length < minLength) return null;
 
-  const rsi = calculateRSI(candles, rsiPeriod);
+  const rsi = resolveRsiValue(candles, rsiPeriod, series);
   if (rsi === null) return null;
 
-  const closes = candles.map((c) => c.close);
-  const sma = calculateSMA(closes, trendFilterPeriod);
-  const lastClose = closes[closes.length - 1];
-  const lastSma = sma[sma.length - 1];
+  const lastClose = candles[candles.length - 1].close;
+  let lastSma: number;
+  if (series && trendFilterPeriod > 0) {
+    lastSma = series.smaAt(trendFilterPeriod);
+  } else {
+    const closes = candles.map((c) => c.close);
+    const sma = calculateSMA(closes, trendFilterPeriod);
+    lastSma = sma[sma.length - 1];
+  }
   if (Number.isNaN(lastSma) || lastSma === 0) return null;
 
   const entryLongThreshold = thresholds.entryRsiLongThreshold ?? 10;
@@ -884,28 +990,67 @@ export function buildConnorsRsi2Component(
   };
 }
 
+interface RsiPullbackValues {
+  readonly rsi: number;
+  readonly prevRsi: readonly number[];
+  readonly lastFast: number;
+  readonly lastSlow: number;
+}
+
+/** RSI (+ previous 5) and fast/slow EMA lasts; null when the legacy gates fail. */
+function rsiPullbackValues(
+  candles: readonly CandleLike[],
+  rsiPeriod: number,
+  fastPeriod: number,
+  slowPeriod: number,
+  series?: IndicatorSeries,
+): RsiPullbackValues | null {
+  if (series && rsiPeriod > 0 && fastPeriod > 0 && slowPeriod > 0) {
+    // Legacy gate: RSI series over the window must hold >= 6 values, i.e.
+    // the cursor sits at least period+5 bars into the series.
+    if (series.index < rsiPeriod + 5) return null;
+    return {
+      rsi: series.rsiAt(rsiPeriod),
+      prevRsi: [1, 2, 3, 4, 5].map((back) => series.rsiAt(rsiPeriod, back)),
+      lastFast: series.emaAt(fastPeriod),
+      lastSlow: series.emaAt(slowPeriod),
+    };
+  }
+  const rsiSeries = calculateRSISeries(candles, rsiPeriod);
+  if (rsiSeries.length < 6) return null;
+  const closes = candles.map((c) => c.close);
+  const emaFast = calculateEMA(closes, fastPeriod);
+  const emaSlow = calculateEMA(closes, slowPeriod);
+  return {
+    rsi: rsiSeries[rsiSeries.length - 1],
+    prevRsi: rsiSeries.slice(-6, -1),
+    lastFast: emaFast[emaFast.length - 1],
+    lastSlow: emaSlow[emaSlow.length - 1],
+  };
+}
+
 export function buildRsiPullbackComponent(
   candles: readonly CandleLike[],
   weight: number,
   thresholds: ComposerThresholds,
+  series?: IndicatorSeries,
 ): SignalComponent | null {
   const rsiPeriod = thresholds.rsiPeriod ?? 14;
   if (weight <= 0 || candles.length < Math.max(20, rsiPeriod + 1)) return null;
-
-  const rsiSeries = calculateRSISeries(candles, rsiPeriod);
-  if (rsiSeries.length < 6) return null;
 
   const fastPeriod = thresholds.trendFastPeriod ?? 9;
   const slowPeriod = thresholds.trendSlowPeriod ?? 21;
   if (candles.length < Math.max(fastPeriod, slowPeriod) + 2) return null;
 
-  const closes = candles.map((c) => c.close);
-  const emaFast = calculateEMA(closes, fastPeriod);
-  const emaSlow = calculateEMA(closes, slowPeriod);
-  const lastFast = emaFast[emaFast.length - 1];
-  const lastSlow = emaSlow[emaSlow.length - 1];
-  const rsi = rsiSeries[rsiSeries.length - 1];
-  const prevRsi = rsiSeries.slice(-6, -1);
+  const values = rsiPullbackValues(
+    candles,
+    rsiPeriod,
+    fastPeriod,
+    slowPeriod,
+    series,
+  );
+  if (values === null) return null;
+  const { rsi, prevRsi, lastFast, lastSlow } = values;
 
   const isUptrend = lastFast > lastSlow;
   const isDowntrend = lastFast < lastSlow;
@@ -942,6 +1087,7 @@ export function buildEmaPullbackComponent(
   candles: readonly CandleLike[],
   weight: number,
   thresholds: ComposerThresholds,
+  series?: IndicatorSeries,
 ): SignalComponent | null {
   if (weight <= 0 || candles.length < 5) return null;
 
@@ -949,12 +1095,21 @@ export function buildEmaPullbackComponent(
   const slowPeriod = thresholds.trendSlowPeriod ?? 21;
   if (candles.length < Math.max(fastPeriod, slowPeriod) + 2) return null;
 
-  const closes = candles.map((c) => c.close);
-  const emaFast = calculateEMA(closes, fastPeriod);
-  const emaSlow = calculateEMA(closes, slowPeriod);
-  const lastFast = emaFast[emaFast.length - 1];
-  const lastSlow = emaSlow[emaSlow.length - 1];
-  const prevFast = emaFast[emaFast.length - 2];
+  let lastFast: number;
+  let lastSlow: number;
+  let prevFast: number;
+  if (series && fastPeriod > 0 && slowPeriod > 0) {
+    lastFast = series.emaAt(fastPeriod);
+    lastSlow = series.emaAt(slowPeriod);
+    prevFast = series.emaAt(fastPeriod, 1);
+  } else {
+    const closes = candles.map((c) => c.close);
+    const emaFast = calculateEMA(closes, fastPeriod);
+    const emaSlow = calculateEMA(closes, slowPeriod);
+    lastFast = emaFast[emaFast.length - 1];
+    lastSlow = emaSlow[emaSlow.length - 1];
+    prevFast = emaFast[emaFast.length - 2];
+  }
   const prevClose = candles[candles.length - 2].close;
   const lastClose = candles[candles.length - 1].close;
 
@@ -1042,6 +1197,7 @@ function resolveBreakoutRegime(
   allowLong: boolean,
   allowShort: boolean,
   thresholds: ComposerThresholds,
+  series?: IndicatorSeries,
 ): RegimeSignal {
   const breakoutLookback = thresholds.breakoutLookback ?? 20;
   if (candles.length < breakoutLookback + 2) {
@@ -1051,10 +1207,9 @@ function resolveBreakoutRegime(
   const window = candles.slice(-breakoutLookback - 1, -1);
   const highestHigh = Math.max(...window.map((candle) => candle.high));
   const lowestLow = Math.min(...window.map((candle) => candle.low));
-  const volumeRatio = calculateVolumeRatio(
-    candles,
-    thresholds.volumeLookback ?? 20,
-  );
+  const volumeRatio = series
+    ? series.volumeRatio(thresholds.volumeLookback ?? 20)
+    : calculateVolumeRatio(candles, thresholds.volumeLookback ?? 20);
   const minAdx = thresholds.breakoutAdxMin ?? 20;
   const minVolumeRatio = thresholds.breakoutVolumeMinRatio ?? 1.2;
   const strong =
@@ -1142,10 +1297,11 @@ export function buildRegimeComponent(
   ob: OrderBookMetricsInput,
   weight: number,
   thresholds: ComposerThresholds,
+  series?: IndicatorSeries,
 ): SignalComponent | null {
   if (candles.length < 30) return null;
 
-  const regime = analyzeRegime(candles, thresholds);
+  const regime = analyzeRegime(candles, thresholds, series);
   if (regime === null) return null;
   const inputs = completeRegimeInputs(regime);
   if (inputs === null) return null;
@@ -1180,7 +1336,7 @@ export function buildRegimeComponent(
     };
   }
 
-  const higherTrend = higherTimeframeTrend(candles, thresholds);
+  const higherTrend = higherTimeframeTrend(candles, thresholds, series);
   const allowLong = higherTrend === null || higherTrend === true;
   const allowShort = higherTrend === null || higherTrend === false;
   const mode = thresholds.regimeMode ?? "trend";
@@ -1196,7 +1352,14 @@ export function buildRegimeComponent(
           thresholds,
         )
       : mode === "breakout"
-        ? resolveBreakoutRegime(candles, adx, allowLong, allowShort, thresholds)
+        ? resolveBreakoutRegime(
+            candles,
+            adx,
+            allowLong,
+            allowShort,
+            thresholds,
+            series,
+          )
         : resolveTrendRegime(
             adx,
             plusDI,
@@ -1270,16 +1433,24 @@ export function buildFundingComponent(
 function higherTimeframeTrend(
   candles: readonly CandleLike[],
   thresholds: ComposerThresholds,
+  series?: IndicatorSeries,
 ): boolean | null {
   const fastPeriod = thresholds.trendFilterFastPeriod ?? 50;
   const slowPeriod = thresholds.trendFilterSlowPeriod ?? 100;
   if (candles.length < slowPeriod + 1) return null;
 
-  const closes = candles.map((c) => c.close);
-  const fastEMA = calculateEMA(closes, fastPeriod);
-  const slowEMA = calculateEMA(closes, slowPeriod);
-  const lastFast = fastEMA[fastEMA.length - 1];
-  const lastSlow = slowEMA[slowEMA.length - 1];
+  let lastFast: number;
+  let lastSlow: number;
+  if (series && fastPeriod > 0 && slowPeriod > 0) {
+    lastFast = series.emaAt(fastPeriod);
+    lastSlow = series.emaAt(slowPeriod);
+  } else {
+    const closes = candles.map((c) => c.close);
+    const fastEMA = calculateEMA(closes, fastPeriod);
+    const slowEMA = calculateEMA(closes, slowPeriod);
+    lastFast = fastEMA[fastEMA.length - 1];
+    lastSlow = slowEMA[slowEMA.length - 1];
+  }
   if (Number.isNaN(lastFast) || Number.isNaN(lastSlow) || lastSlow === 0)
     return null;
   return lastFast > lastSlow;

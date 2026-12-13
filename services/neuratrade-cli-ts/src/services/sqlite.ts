@@ -128,8 +128,9 @@ const SCHEMA_STATEMENTS: ReadonlyArray<string> = [
     FOREIGN KEY (trading_pair_id) REFERENCES trading_pairs(id) ON DELETE CASCADE,
     UNIQUE(exchange_id, trading_pair_id, timeframe, timestamp)
   )`,
-  `CREATE INDEX IF NOT EXISTS idx_ohlcv_data_exchange_pair_timeframe_timestamp
-    ON ohlcv_data(exchange_id, trading_pair_id, timeframe, timestamp DESC)`,
+  // (No secondary ohlcv index: the UNIQUE(exchange_id, trading_pair_id,
+  // timeframe, timestamp) autoindex already serves every candle lookup;
+  // a DESC duplicate cost ~77 B/row of pure storage.)
   `CREATE TABLE IF NOT EXISTS paper_trades_cli (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     symbol TEXT NOT NULL,

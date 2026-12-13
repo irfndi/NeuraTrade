@@ -3,6 +3,7 @@ import {
   calculateATR,
   calculateBollingerBands,
   calculateEMA,
+  type IndicatorSeries,
 } from "./indicators.js";
 import type { CandleLike, ComposerThresholds, Direction } from "./types.js";
 
@@ -18,14 +19,15 @@ export function passesMarketFilters(
     readonly askDepth: number;
   },
   thresholds: ComposerThresholds,
+  series?: IndicatorSeries,
 ): boolean {
   if (!passesVolumeFilter(candles, thresholds)) return false;
   if (!passesSpreadLiquidityFilter(ob, thresholds)) return false;
   if (!passesSessionFilter(candles, thresholds)) return false;
-  if (!passesAtrFilter(candles, thresholds)) return false;
-  if (!passesAdxFilter(candles, thresholds)) return false;
+  if (!passesAtrFilter(candles, thresholds, series)) return false;
+  if (!passesAdxFilter(candles, thresholds, series)) return false;
   if (!passesEfficiencyRatioFilter(candles, thresholds)) return false;
-  if (!passesBollingerMiddleFilter(candles, thresholds)) return false;
+  if (!passesBollingerMiddleFilter(candles, thresholds, series)) return false;
   return true;
 }
 
@@ -37,10 +39,11 @@ export function passesDirectionalMarketFilter(
   candles: readonly CandleLike[],
   direction: Direction,
   thresholds: ComposerThresholds,
+  series?: IndicatorSeries,
 ): boolean {
   if (direction === "hold") return true;
-  if (!passesDIFilter(candles, direction, thresholds)) return false;
-  if (!passesHigherTimeframeTrendFilter(candles, direction, thresholds))
+  if (!passesDIFilter(candles, direction, thresholds, series)) return false;
+  if (!passesHigherTimeframeTrendFilter(candles, direction, thresholds, series))
     return false;
   return true;
 }
@@ -104,23 +107,33 @@ function passesSessionFilter(
 function passesAtrFilter(
   candles: readonly CandleLike[],
   thresholds: ComposerThresholds,
+  series?: IndicatorSeries,
 ): boolean {
-  const atr = calculateATR(candles, 14);
-  if (atr === null) return true;
-  const close = candles[candles.length - 1].close;
-  if (close <= 0) return true;
-  const atrPct = atr / close;
-
   const adaptive =
     thresholds.useAdaptiveMarketFilters && thresholds.symbolStats;
   const maxPct = adaptive
     ? thresholds.symbolStats!.atrPct80
     : thresholds.atrMaxPctOfPrice;
-  if (maxPct > 0 && atrPct > maxPct) return false;
-
   const minPct = adaptive
     ? thresholds.symbolStats!.atrPct20
     : (thresholds.atrMinPctOfPrice ?? 0);
+  // No active bound: the ATR pass cannot change the outcome (both checks
+  // below are skipped), so don't pay O(window) for it on every bar.
+  if (!(maxPct > 0) && !(minPct > 0)) return true;
+
+  const seriesAtr = series?.atrAt(14);
+  const atr =
+    seriesAtr !== undefined && !Number.isNaN(seriesAtr)
+      ? seriesAtr
+      : series
+        ? null
+        : calculateATR(candles, 14);
+  if (atr === null) return true;
+  const close = candles[candles.length - 1].close;
+  if (close <= 0) return true;
+  const atrPct = atr / close;
+
+  if (maxPct > 0 && atrPct > maxPct) return false;
   if (minPct > 0 && atrPct < minPct) return false;
 
   return true;
@@ -129,12 +142,15 @@ function passesAtrFilter(
 function passesAdxFilter(
   candles: readonly CandleLike[],
   thresholds: ComposerThresholds,
+  series?: IndicatorSeries,
 ): boolean {
   const minAdx = thresholds.adxMin ?? 0;
   if (minAdx <= 0) return true;
   if (candles.length < 28) return false;
 
-  const { adx } = calculateADX(candles, 14);
+  const { adx } = series
+    ? { adx: series.adxAt(14).adx }
+    : calculateADX(candles, 14);
   if (adx === null) return false;
   return adx >= minAdx;
 }
@@ -161,6 +177,7 @@ function passesEfficiencyRatioFilter(
 function passesBollingerMiddleFilter(
   candles: readonly CandleLike[],
   thresholds: ComposerThresholds,
+  series?: IndicatorSeries,
 ): boolean {
   const minPct = thresholds.bollingerEntryMinPct;
   const maxPct = thresholds.bollingerEntryMaxPct;
@@ -168,7 +185,9 @@ function passesBollingerMiddleFilter(
     return true;
   }
   if (candles.length < 20) return true;
-  const bb = calculateBollingerBands(candles, 20);
+  const bb = series
+    ? series.bollinger(20)
+    : calculateBollingerBands(candles, 20);
   if (bb === null) return true;
 
   if (bb.percentB > minPct && bb.percentB < maxPct) {
@@ -181,13 +200,22 @@ function passesDIFilter(
   candles: readonly CandleLike[],
   direction: Direction,
   thresholds: ComposerThresholds,
+  series?: IndicatorSeries,
 ): boolean {
   const minAdx = thresholds.adxMin ?? 0;
   if (minAdx <= 0) return true;
   if (candles.length < 28) return false;
 
-  const { plusDI, minusDI } = calculateADX(candles, 14);
-  if (plusDI === null || minusDI === null) return false;
+  const { plusDI, minusDI } = series
+    ? series.adxAt(14)
+    : calculateADX(candles, 14);
+  if (
+    plusDI === null ||
+    minusDI === null ||
+    Number.isNaN(plusDI) ||
+    Number.isNaN(minusDI)
+  )
+    return false;
 
   if (direction === "buy") return plusDI > minusDI;
   if (direction === "sell") return minusDI > plusDI;
@@ -198,17 +226,25 @@ function passesHigherTimeframeTrendFilter(
   candles: readonly CandleLike[],
   direction: Direction,
   thresholds: ComposerThresholds,
+  series?: IndicatorSeries,
 ): boolean {
   const fastPeriod = thresholds.trendFilterFastPeriod ?? 0;
   const slowPeriod = thresholds.trendFilterSlowPeriod ?? 0;
   if (fastPeriod <= 0 || slowPeriod <= 0) return true;
   if (candles.length < slowPeriod + 1) return true;
 
-  const closes = candles.map((c) => c.close);
-  const fastEMA = calculateEMA(closes, fastPeriod);
-  const slowEMA = calculateEMA(closes, slowPeriod);
-  const lastFast = fastEMA[fastEMA.length - 1];
-  const lastSlow = slowEMA[slowEMA.length - 1];
+  let lastFast: number;
+  let lastSlow: number;
+  if (series) {
+    lastFast = series.emaAt(fastPeriod);
+    lastSlow = series.emaAt(slowPeriod);
+  } else {
+    const closes = candles.map((c) => c.close);
+    const fastEMA = calculateEMA(closes, fastPeriod);
+    const slowEMA = calculateEMA(closes, slowPeriod);
+    lastFast = fastEMA[fastEMA.length - 1];
+    lastSlow = slowEMA[slowEMA.length - 1];
+  }
   if (Number.isNaN(lastFast) || Number.isNaN(lastSlow) || lastSlow === 0) {
     return true;
   }

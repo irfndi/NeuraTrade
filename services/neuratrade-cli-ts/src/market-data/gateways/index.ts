@@ -127,6 +127,7 @@ interface CandleCacheEntry {
   readonly candles: readonly Candle[];
   readonly newestBarOpenMs: number;
   readonly filledAtMs: number;
+  readonly timeframe: string;
   /** The requested limit when this entry was fetched. A hit is only served
    *  when it can satisfy the caller's window (entry.limit >= limit), so a
    *  deep-history call after a shallow poll re-fetches instead of getting
@@ -135,6 +136,34 @@ interface CandleCacheEntry {
 }
 
 const CANDLE_TTL_MS = 5 * 60_000;
+
+/** Milliseconds per bar for a timeframe string ("5m", "1h", "1d", "1w"). */
+function candleTimeframeMs(timeframe: string): number {
+  const match = /^([0-9]+)([mhdw])$/.exec(timeframe.trim());
+  if (!match) return 60_000;
+  const value = Number(match[1]);
+  switch (match[2]) {
+    case "m":
+      return value * 60_000;
+    case "h":
+      return value * 3_600_000;
+    case "d":
+      return value * 86_400_000;
+    case "w":
+      return value * 604_800_000;
+    default:
+      return 60_000;
+  }
+}
+
+/** How long an entry may be served: at least the TTL, at least one full
+ *  bar (open → close) plus roll grace, whichever is longer. */
+function candleCacheRetentionMs(timeframe: string): number {
+  return Math.max(
+    CANDLE_TTL_MS,
+    candleTimeframeMs(timeframe) + BAR_ROLL_GRACE_MS,
+  );
+}
 
 const makeCandleCache = Effect.gen(function* () {
   const cacheRef = yield* Ref.make(new Map<string, CandleCacheEntry>());
@@ -226,16 +255,20 @@ export const MarketDataGatewayLive = Layer.effect(
           const key = `${exchange.toLowerCase()}|${symbol}|${timeframe}`;
           const nowMs = Date.now();
           const hit = (yield* Ref.get(cacheRef)).get(key);
+          const tfMs = candleTimeframeMs(timeframe);
           if (
             hit !== undefined &&
             // The cache only serves windows it can actually satisfy: the
             // entry must cover the requested limit (deeper history than the
             // entry was never fetched) and the newest bar must still be
-            // OPEN (its close time in the future) so a mid-bar poll costs
-            // zero requests and settled bars are never served stale.
+            // OPEN (its close time = open + timeframe in the future) so a
+            // mid-bar poll costs zero requests and settled bars are never
+            // served stale. (Previously the grace alone — 60s regardless of
+            // timeframe — expired the entry mid-bar on every timeframe
+            // above 1m, refetching ~59×/hour on 1h at a 60s poll.)
             hit.limit >= limit &&
-            nowMs - hit.filledAtMs < CANDLE_TTL_MS &&
-            hit.newestBarOpenMs + BAR_ROLL_GRACE_MS > nowMs
+            nowMs - hit.filledAtMs < candleCacheRetentionMs(timeframe) &&
+            hit.newestBarOpenMs + tfMs + BAR_ROLL_GRACE_MS > nowMs
           ) {
             return hit.candles.slice(-limit);
           }
@@ -253,12 +286,17 @@ export const MarketDataGatewayLive = Layer.effect(
             // array reference be silently replaced by a later write.
             const next = new Map(map);
             for (const [k, entry] of next) {
-              if (nowMs - entry.filledAtMs >= CANDLE_TTL_MS) next.delete(k);
+              if (
+                nowMs - entry.filledAtMs >=
+                candleCacheRetentionMs(entry.timeframe)
+              )
+                next.delete(k);
             }
             next.set(key, {
               candles,
               newestBarOpenMs,
               filledAtMs: nowMs,
+              timeframe,
               limit,
             });
             return next;

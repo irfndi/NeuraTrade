@@ -1602,9 +1602,21 @@ export interface OpenInterestHistoryRow {
 export class PaperTradingRepositorySQLite implements PaperTradingRepositoryService {
   constructor(private readonly db: Database) {}
 
+  /**
+   * Schema bootstrap + migrations run ONCE per repository instance.
+   * Engines call `ensureTables()` on every iteration; without this guard
+   * each poll re-ran ~26 DDL statements, ~85 ALTER attempts and 28 backfill
+   * UPDATEs that full-scan the trade tables (≈118 ms/poll at 40k trade
+   * rows, growing with history). Migrations are process-level facts: a
+   * new process gets a fresh instance and re-runs them at startup.
+   */
+  private tablesReady = false;
+
   ensureTables(): Effect.Effect<void, PaperTradingRepositoryError, never> {
+    if (this.tablesReady) return Effect.void;
     return Effect.try({
       try: () => {
+        if (this.tablesReady) return;
         // Allow concurrent reads while a single writer updates the DB, and
         // wait briefly instead of failing immediately when the DB is locked.
         this.db.exec("PRAGMA journal_mode = WAL;");
@@ -1839,6 +1851,7 @@ export class PaperTradingRepositorySQLite implements PaperTradingRepositoryServi
         ]) {
           this.db.exec(backfill);
         }
+        this.tablesReady = true;
       },
       catch: (err) =>
         new PaperTradingRepositoryError(
@@ -2378,6 +2391,27 @@ export class PaperTradingRepositorySQLite implements PaperTradingRepositoryServi
   ): Effect.Effect<void, PaperTradingRepositoryError, never> {
     return Effect.try({
       try: () => {
+        // Hold polls re-save identical capital/peak every iteration; the
+        // upsert's WAL commit is pure write amplification (updated_at is
+        // never read). Compare against the stored row (Decimal equality,
+        // cross-process safe) and skip the write when unchanged.
+        const current = this.db
+          .query(
+            `SELECT COALESCE(capital_decimal, CAST(capital AS TEXT)) AS capital_value,
+                    COALESCE(peak_capital_decimal, CAST(peak_capital AS TEXT)) AS peak_capital_value
+             FROM paper_portfolio WHERE id = 1`,
+          )
+          .get() as {
+          capital_value: string;
+          peak_capital_value: string;
+        } | null;
+        if (
+          current !== null &&
+          new Decimal(current.capital_value).equals(capital) &&
+          new Decimal(current.peak_capital_value).equals(peakCapital)
+        ) {
+          return;
+        }
         this.db
           .query(
             `INSERT INTO paper_portfolio

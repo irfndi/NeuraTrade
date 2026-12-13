@@ -17,6 +17,7 @@ import {
   calculateBollingerBands,
   calculateEMA,
   calculateRSI,
+  IndicatorSeries,
 } from "./indicators.js";
 import { checkRsiExit, computeExitLevels } from "./exit-engine.js";
 import { makeCausalSymbolStats } from "./symbol-stats.js";
@@ -637,6 +638,8 @@ interface BacktestBarContext {
   readonly window: readonly CandleLike[];
   readonly signal: ScalpingSignal | null;
   readonly symbolStats: SymbolStatistics;
+  /** Precomputed indicator series cursor-aligned to this bar (fast path). */
+  readonly series?: IndicatorSeries;
 }
 
 interface BacktestEntryPlan {
@@ -934,16 +937,34 @@ function handleBacktestRsiExit(
   bar: BacktestBarContext,
 ): boolean {
   const position = runtime.position;
-  if (
-    !position ||
-    !checkRsiExit({
+  if (!position) return false;
+  let rsiExit: boolean;
+  const exitRsiPeriod = runtime.options.exitRsiPeriod ?? 0;
+  if (bar.series && exitRsiPeriod > 0) {
+    const longLevel = runtime.options.exitRsiLongLevel ?? 0;
+    const shortLevel = runtime.options.exitRsiShortLevel ?? 0;
+    if (
+      longLevel <= 0 ||
+      shortLevel <= 0 ||
+      bar.window.length < exitRsiPeriod + 1
+    ) {
+      rsiExit = false;
+    } else {
+      const rsi = bar.series.rsiAt(exitRsiPeriod);
+      rsiExit =
+        !Number.isNaN(rsi) &&
+        (position.side === "long" ? rsi >= longLevel : rsi <= shortLevel);
+    }
+  } else {
+    rsiExit = checkRsiExit({
       side: position.side,
       candles: bar.window,
       exitRsiPeriod: runtime.options.exitRsiPeriod,
       exitRsiLongLevel: runtime.options.exitRsiLongLevel,
       exitRsiShortLevel: runtime.options.exitRsiShortLevel,
-    })
-  ) {
+    });
+  }
+  if (!rsiExit) {
     return false;
   }
   const exitSide = backtestExitSide(position);
@@ -1136,6 +1157,7 @@ function isBacktestEntryEligible(
       bar.window,
       bar.signal.direction === "buy" ? "long" : "short",
       runtime.autoRegimeAdxThreshold,
+      bar.series,
     )
   ) {
     return false;
@@ -1154,12 +1176,21 @@ function resolveBacktestAtrPlan(
   options: BacktestOptions,
   window: readonly CandleLike[],
   entryPrice: number,
+  series?: IndicatorSeries,
 ): BacktestAtrPlan | null {
   const needsAtr =
     options.useAtrStops ||
     options.trailingStopAtrMultiplier ||
     options.minAtrPct;
-  const atr = needsAtr ? calculateATR(window, 14) : null;
+  let atr: number | null = null;
+  if (needsAtr) {
+    if (series) {
+      const value = series.atrAt(14);
+      atr = Number.isNaN(value) ? null : value;
+    } else {
+      atr = calculateATR(window, 14);
+    }
+  }
   const useAtr = options.useAtrStops && atr !== null && atr > 0;
   const stopMultiplier = options.atrStopMultiplier ?? 1.5;
   const takeProfitMultiplier = options.atrTakeProfitMultiplier ?? 2.5;
@@ -1211,7 +1242,12 @@ function resolveBacktestEntryPlan(
   fill: EntryFillResult,
 ): BacktestEntryPlan | null {
   const options = runtime.options;
-  const atrPlan = resolveBacktestAtrPlan(options, bar.window, fill.entryPrice);
+  const atrPlan = resolveBacktestAtrPlan(
+    options,
+    bar.window,
+    fill.entryPrice,
+    bar.series,
+  );
   if (!atrPlan) return null;
   const exits = computeBacktestEntryExits(
     options,
@@ -1382,6 +1418,8 @@ interface BacktestStatsContext {
   readonly statsOffset: number;
   readonly statsForBar: (barIndex: number) => SymbolStatistics;
   readonly composerConfigFor: (barStats: SymbolStatistics) => ComposerConfig;
+  /** Precomputed indicators over `statsSeries`; cursor = statsOffset + bar. */
+  readonly indicatorSeries: IndicatorSeries;
 }
 
 function validateBacktestCandleTimestamps(
@@ -1419,7 +1457,18 @@ function makeBacktestStatsContext(
       symbolStats: barStats,
     },
   });
-  return { statsSeries, statsOffset, statsForBar, composerConfigFor };
+  // Precomputed indicator series over the whole stats series: each bar's
+  // composer read becomes an O(1) cursor lookup instead of ~8 full passes
+  // over the trailing 200-bar window. Series are built lazily per kind, so
+  // indicators a config never asks for are never computed.
+  const indicatorSeries = new IndicatorSeries(statsSeries);
+  return {
+    statsSeries,
+    statsOffset,
+    statsForBar,
+    composerConfigFor,
+    indicatorSeries,
+  };
 }
 
 interface BacktestExecutionSettings {
@@ -1574,10 +1623,13 @@ function runBacktestCore(options: BacktestOptions): BacktestResult {
     };
 
     const symbolStats = stats.statsForBar(i);
+    stats.indicatorSeries.index = augIndex;
     const signal = composeSignal(
       ohlcv,
       obMetrics,
       stats.composerConfigFor(symbolStats),
+      undefined,
+      stats.indicatorSeries,
     );
     const bar: BacktestBarContext = {
       index: i,
@@ -1586,6 +1638,7 @@ function runBacktestCore(options: BacktestOptions): BacktestResult {
       window,
       signal,
       symbolStats,
+      series: stats.indicatorSeries,
     };
     processBacktestBar(runtime, bar);
   }
@@ -1924,27 +1977,45 @@ function passesAutoRegimeFilter(
   candles: readonly CandleLike[],
   side: "long" | "short",
   adxThreshold: number,
+  series?: IndicatorSeries,
 ): boolean {
-  const adxResult = calculateADX(candles, 14);
-  const adx = adxResult.adx;
+  let adx: number | null;
+  let ema: number;
+  let priorEma: number;
+  if (series) {
+    const point = series.adxAt(14);
+    adx = Number.isNaN(point.adx) ? null : point.adx;
+    ema = series.emaAt(20);
+    priorEma = series.emaAt(20, 1);
+  } else {
+    const adxResult = calculateADX(candles, 14);
+    adx = adxResult.adx;
+    const closes = candles.map((c) => c.close);
+    const emaSeries = calculateEMA(closes, 20);
+    ema = emaSeries[emaSeries.length - 1];
+    priorEma = emaSeries[emaSeries.length - 2];
+  }
   if (adx === null) return true;
-
-  const closes = candles.map((c) => c.close);
-  const emaSeries = calculateEMA(closes, 20);
-  const ema = emaSeries[emaSeries.length - 1];
 
   if (adx >= adxThreshold) {
     // Trending regime: only enter in the direction of the EMA slope.
     if (Number.isNaN(ema) || ema <= 0) return true;
-    const priorEma = emaSeries[emaSeries.length - 2];
     const slope = priorEma && !Number.isNaN(priorEma) ? ema - priorEma : 0;
     if (side === "long") return slope > 0;
     return slope < 0;
   }
 
   // Ranging regime: only enter on mean-reversion extremes.
-  const rsi = calculateRSI(candles, 14);
-  const bb = calculateBollingerBands(candles, 20);
+  let rsi: number | null;
+  let bb: ReturnType<typeof calculateBollingerBands>;
+  if (series) {
+    const value = series.rsiAt(14);
+    rsi = Number.isNaN(value) ? null : value;
+    bb = series.bollinger(20);
+  } else {
+    rsi = calculateRSI(candles, 14);
+    bb = calculateBollingerBands(candles, 20);
+  }
   let longExtreme = false;
   let shortExtreme = false;
   if (rsi !== null) {

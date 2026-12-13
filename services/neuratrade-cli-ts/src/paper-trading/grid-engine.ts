@@ -2515,8 +2515,25 @@ function processGridBar(
       if (liveState.earlyResult) return liveState.earlyResult;
     }
 
-    // Decrement pause at the start of a new bar.
+    // Decrement pause at the start of a new bar. Live mode reprocesses the
+    // still-forming bar on every poll (intrabar fill updates are intended),
+    // but a poll is not a bar: only a strictly newer candle consumes a
+    // pause bar (replay mode always resolves a newer candle, so its
+    // behavior is unchanged). Same-bar polls hold without decrementing or
+    // rewriting state.
     if (state.paused > 0) {
+      const isNewBar =
+        state.lastTimestamp === null ||
+        current.timestamp.getTime() > state.lastTimestamp.getTime();
+      if (!isNewBar) {
+        return {
+          action: "hold" as const,
+          side: state.side,
+          capital: toNumber(state.capital),
+          peakCapital: toNumber(state.peakCapital),
+          note: `paused (${state.paused} bars remaining)`,
+        };
+      }
       state = {
         ...state,
         paused: state.paused - 1,

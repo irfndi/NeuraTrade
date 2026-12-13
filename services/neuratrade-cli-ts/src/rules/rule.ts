@@ -16,6 +16,7 @@ import type {
   OrderBookMetricsInput,
   SignalComponent,
 } from "../scalping/types.js";
+import type { IndicatorSeries } from "../scalping/indicators.js";
 
 /** Group of the composer pipeline a rule belongs to. */
 export type RuleCategory = "market" | "oscillator" | "context";
@@ -23,6 +24,13 @@ export type RuleCategory = "market" | "oscillator" | "context";
 /** Everything a rule evaluator may need for one bar. */
 export interface RuleEvaluationInput {
   readonly candles: readonly CandleLike[];
+  /**
+   * Optional precomputed indicator series over the full candle history.
+   * When set (backtests), built-in rules read O(1) cursor lookups instead
+   * of recomputing indicators over the trailing window every bar. Custom
+   * rules may ignore it and keep using `candles` directly.
+   */
+  readonly series?: IndicatorSeries;
   readonly obMetrics: OrderBookMetricsInput;
   /** Full OHLCV envelope (carries funding rates when the feed provides them). */
   readonly ohlcv: OHLCVInput;

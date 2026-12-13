@@ -1,4 +1,4 @@
-import { calculateATR, calculateRSI } from "./indicators.js";
+import { calculateRSI } from "./indicators.js";
 import type { CandleLike } from "./types.js";
 import type { SymbolStatistics } from "./symbol-stats.js";
 
@@ -152,8 +152,9 @@ export function calibrateAtrStopMultiplier(
     return options.atrStopMultiplier;
   }
 
-  const atrPctValues = calculateAtrPctSeries(options.candles).slice(
-    -options.volatilityLookback,
+  const atrPctValues = calculateAtrPctSeries(
+    options.candles,
+    options.volatilityLookback,
   );
   if (atrPctValues.length === 0) return options.atrStopMultiplier;
 
@@ -199,16 +200,60 @@ export function calculateScaleOutPrice(
   return side === "long" ? entryPrice + distance : entryPrice - distance;
 }
 
-function calculateAtrPctSeries(candles: readonly CandleLike[]): number[] {
-  const values: number[] = [];
-  for (let i = 14; i < candles.length; i++) {
-    const atr = calculateATR(candles.slice(0, i + 1), 14);
+/**
+ * Trailing ATR%-of-close values, Wilder-smoothed in a single O(n) pass.
+ *
+ * Bit-identical to recomputing `calculateATR(candles[0..i], 14)` at every
+ * bar: the seed is the mean of the first 14 true ranges and each later ATR
+ * applies the same `(atr * 13 + tr) / 14` recurrence in the same order.
+ * Only the last `tail` values are retained (ring buffer), so memory is
+ * O(tail) instead of O(n) — the previous prefix-recompute was O(n²) time
+ * and allocated a fresh candle slice per bar.
+ */
+function calculateAtrPctSeries(
+  candles: readonly CandleLike[],
+  tail: number,
+): number[] {
+  if (tail <= 0 || candles.length <= 14) return [];
+  const period = 14;
+  const ring = new Float64Array(tail);
+  let ringPos = 0;
+  let ringCount = 0;
+  const push = (value: number): void => {
+    ring[ringPos] = value;
+    ringPos = (ringPos + 1) % tail;
+    if (ringCount < tail) ringCount += 1;
+  };
+
+  let atr = 0;
+  for (let i = 1; i <= period; i++) {
+    atr += trueRange(candles[i], candles[i - 1]);
+  }
+  atr /= period;
+  const seedClose = candles[period].close;
+  if (atr && seedClose > 0) push(atr / seedClose);
+
+  for (let i = period + 1; i < candles.length; i++) {
+    atr = (atr * (period - 1) + trueRange(candles[i], candles[i - 1])) / period;
     const close = candles[i].close;
-    if (atr && close > 0) {
-      values.push(atr / close);
-    }
+    if (atr && close > 0) push(atr / close);
+  }
+
+  const values: number[] = new Array(ringCount);
+  const start = ringCount < tail ? 0 : ringPos;
+  for (let k = 0; k < ringCount; k++) {
+    values[k] = ring[(start + k) % tail];
   }
   return values;
+}
+
+function trueRange(candle: CandleLike, prevCloseCandle: CandleLike): number {
+  const prevClose = prevCloseCandle.close;
+  return Math.max(
+    candle.high - candle.low,
+    Math.abs(candle.high - prevClose),
+    Math.abs(candle.low - prevClose),
+  );
 }
 
 function percentile(sorted: readonly number[], pct: number): number {

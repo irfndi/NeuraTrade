@@ -1785,6 +1785,8 @@ function createLadderBarContext(
   entriesBlocked: boolean = false,
   pendingCloseLifetimes?: LadderBarContext["pendingCloseLifetimes"],
   verifiedTerminalCloses?: LadderBarContext["verifiedTerminalCloses"],
+  /** Shared causal-stats ADX accessor (batch callers build it once). */
+  adxAt?: (barIndex: number) => number,
 ): LadderBarContext | undefined {
   const candle = candles[i];
   const trendFilterPeriod = Math.max(0, opts.trendFilterPeriod ?? 0);
@@ -1820,7 +1822,9 @@ function createLadderBarContext(
     trend,
     chopGateActive:
       chopGateThreshold > 0 &&
-      makeCausalSymbolStats(candles, opts.timeframe)(i).adx14 >=
+      (adxAt
+        ? adxAt(i)
+        : makeCausalSymbolStats(candles, opts.timeframe)(i).adx14) >=
         chopGateThreshold,
     onlyWithTrend: opts.onlyWithTrend ?? false,
     entriesBlocked,
@@ -2027,6 +2031,11 @@ export function advanceLadderBar(
    * in candle order. Absent = normal modeling.
    */
   verifiedTerminalCloses?: LadderBarContext["verifiedTerminalCloses"],
+  /**
+   * Shared causal-stats ADX accessor for batch modeling: building the
+   * provider per bar cost O(bars × n) on replay/catch-up batches.
+   */
+  adxAt?: (barIndex: number) => number,
 ): LadderBarEvents {
   const fills: LadderFillEvent[] = [];
   const closes: LadderCloseEvent[] = [];
@@ -2059,6 +2068,7 @@ export function advanceLadderBar(
       true,
       pendingCloseLifetimes,
       verifiedTerminalCloses,
+      adxAt,
     );
     if (pauseContext) {
       if (opts.isLive === true && !entriesBlocked && !recoveredBar) {
@@ -2083,6 +2093,7 @@ export function advanceLadderBar(
     entriesBlocked,
     pendingCloseLifetimes,
     verifiedTerminalCloses,
+    adxAt,
   );
   if (!context) return { fills, closes };
   // Drawdown-peak re-anchor: a flat account blocked by realized drawdown
@@ -11046,6 +11057,16 @@ function modelLadderBars(
     )
     .sort((a, b) => a - b);
   let nextMarkerIndex = 0;
+  // One causal-stats provider for the whole batch (chop gate only):
+  // per-bar construction re-ran O(n) Wilder passes for every modeled bar.
+  const chopGateThreshold = options.chopGateAdxThreshold ?? 0;
+  const adxProvider =
+    chopGateThreshold > 0
+      ? makeCausalSymbolStats(candles, options.timeframe)
+      : null;
+  const adxAt = adxProvider
+    ? (idx: number) => adxProvider(idx).adx14
+    : undefined;
   for (let i = startIndex; i < candles.length; i++) {
     const candle = candles[i]!;
     const candleTs = candle.timestamp.getTime();
@@ -11071,6 +11092,7 @@ function modelLadderBars(
       recoveredBar,
       pendingCloseLifetimes,
       verifiedTerminalCloses,
+      adxAt,
     );
     const trendValue =
       trendSeries !== null && trendSeries.length > i ? trendSeries[i]! : NaN;

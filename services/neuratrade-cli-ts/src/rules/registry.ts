@@ -87,6 +87,7 @@ export function defaultRuleRegistry(): RuleRegistry {
           input.candles,
           input.config.weights.trend,
           input.thresholds,
+          input.series,
         ),
     },
     {
@@ -110,6 +111,7 @@ export function defaultRuleRegistry(): RuleRegistry {
           input.candles,
           input.config.weights.rsi,
           input.thresholds,
+          input.series,
         ),
     },
     {
@@ -121,6 +123,7 @@ export function defaultRuleRegistry(): RuleRegistry {
           input.candles,
           input.config.weights.connorsRsi2,
           input.thresholds,
+          input.series,
         ),
     },
     {
@@ -132,6 +135,7 @@ export function defaultRuleRegistry(): RuleRegistry {
           input.candles,
           input.config.weights.rsiPullback ?? 0,
           input.thresholds,
+          input.series,
         ),
     },
     {
@@ -143,6 +147,7 @@ export function defaultRuleRegistry(): RuleRegistry {
           input.candles,
           input.config.weights.emaPullback ?? 0,
           input.thresholds,
+          input.series,
         ),
     },
     {
@@ -155,6 +160,7 @@ export function defaultRuleRegistry(): RuleRegistry {
           input.obMetrics,
           input.config.weights.regime,
           input.thresholds,
+          input.series,
         ),
     },
     {
@@ -177,6 +183,7 @@ export function defaultRuleRegistry(): RuleRegistry {
 
 export class RuleRegistry {
   private readonly rules = new Map<string, RuleDefinition>();
+  private listCache: readonly RuleDefinition[] | null = null;
 
   /** Register a rule; throws on duplicate ids to keep dispatch deterministic. */
   register(rule: RuleDefinition): void {
@@ -184,6 +191,7 @@ export class RuleRegistry {
       throw new Error(`rule "${rule.id}" is already registered`);
     }
     this.rules.set(rule.id, rule);
+    this.listCache = null;
   }
 
   registerAll(rules: readonly RuleDefinition[]): void {
@@ -200,7 +208,11 @@ export class RuleRegistry {
 
   /** Rules in registration order (composer dispatch relies on this order). */
   list(): readonly RuleDefinition[] {
-    return [...this.rules.values()];
+    // Cached: the composer calls list() three times per evaluated bar.
+    if (this.listCache === null) {
+      this.listCache = [...this.rules.values()];
+    }
+    return this.listCache;
   }
 
   ids(): readonly string[] {
