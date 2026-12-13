@@ -26,6 +26,7 @@ import {
   type FuturesMarginMode,
   type FuturesOrderFill,
   type FuturesOrderSide,
+  type FuturesOrderStatus,
 } from "../exchange/futures-adapter.js";
 import { ExchangeError } from "../exchange/adapter.js";
 import {
@@ -330,6 +331,13 @@ export interface LadderCloseEvent {
   readonly partialExitQtyExact?: string;
   readonly partialExitComponentExact?: string;
   readonly partialExitFeeExact?: string;
+  /** Outstanding close order from the rung's partial checkpoint
+   *  (review 6319523445 #2): reconciled before any replacement close
+   *  is submitted, never silently re-sent against. */
+  readonly partialCloseOrderId?: string;
+  readonly partialCloseOrderQtyExact?: string;
+  readonly partialCloseOrderNotionalExact?: string;
+  readonly partialCloseOrderFeeExact?: string;
   /**
    * Confirmed venue evidence for a LIVE rung. `entryFee`/`entryOrderId` are
    * carried from the rung (set when its entry fill was confirmed) so the
@@ -601,6 +609,31 @@ function ladderPriorPartialEvidence(source: {
   };
 }
 
+/**
+ * Quantity-weighted exit price over a cumulative close (review
+ * 6319523445 #5): prior partial fills at their own prices plus this
+ * fill, exact Decimal. The prior notional is recovered from the
+ * stored component (Σ delta*qty − fees) instead of a second stored
+ * field, which also covers checkpoints persisted before this review:
+ * long Σexit*qty = component + fees + entry*qty; short mirrors.
+ * A single-fill close (no prior) reports its fill price verbatim.
+ */
+function ladderWeightedExitPrice(
+  side: "long" | "short",
+  entryPrice: Decimal,
+  prior: LadderPriorPartialEvidence,
+  filledNowQty: Decimal,
+  filledNowPrice: Decimal,
+): Decimal {
+  const totalQty = prior.qty.plus(filledNowQty);
+  if (totalQty.lessThanOrEqualTo(0)) return filledNowPrice;
+  const priorNotional =
+    side === "long"
+      ? prior.component.plus(prior.fee).plus(entryPrice.times(prior.qty))
+      : entryPrice.times(prior.qty).minus(prior.component).minus(prior.fee);
+  return priorNotional.plus(filledNowPrice.times(filledNowQty)).div(totalQty);
+}
+
 /** Close one rung at `exitPrice`, updating working capital (mirrors the
  *  backtest's closeRung, with Decimal money accounting) and recording the
  *  close event for the live executor. */
@@ -672,6 +705,10 @@ function closeRung(
     partialExitQtyExact: r.partialExitQtyExact,
     partialExitComponentExact: r.partialExitComponentExact,
     partialExitFeeExact: r.partialExitFeeExact,
+    partialCloseOrderId: r.partialCloseOrderId,
+    partialCloseOrderQtyExact: r.partialCloseOrderQtyExact,
+    partialCloseOrderNotionalExact: r.partialCloseOrderNotionalExact,
+    partialCloseOrderFeeExact: r.partialCloseOrderFeeExact,
     entryFee: r.entryFee,
     entryOrderId: r.entryOrderId,
     positionFraction,
@@ -2153,11 +2190,22 @@ type LadderOnConfirmedExit = (
  *  partial-exit evidence on the rung) BEFORE the partial failure
  *  rolls the bar back. `requestedQty` is the exact quantity this
  *  attempt asked the venue for (the remaining held quantity). */
+/** Quantity already filled by the PREVIOUS close order and reconciled
+ *  from the venue before this attempt (review 6319523445 #2): folds
+ *  into the cumulative partial evidence alongside `fill`. */
+interface LadderReconciledPartialDelta {
+  readonly qty: Decimal;
+  readonly notional: Decimal;
+  readonly fee: Decimal;
+  readonly timestamp?: Date;
+}
+
 type LadderOnConfirmedPartialExit = (
   close: LadderCloseEvent,
   fill: FuturesOrderFill,
   requestedQty: Decimal,
   entries: readonly LadderLiveEntry[],
+  reconciledDelta?: LadderReconciledPartialDelta,
 ) => Effect.Effect<
   void,
   ExchangeError | RiskError | PaperTradingRepositoryError | KillSwitchError,
@@ -2784,6 +2832,10 @@ function ladderRestoredArmedRung(
     partialExitQtyExact: undefined,
     partialExitComponentExact: undefined,
     partialExitFeeExact: undefined,
+    partialCloseOrderId: undefined,
+    partialCloseOrderQtyExact: undefined,
+    partialCloseOrderNotionalExact: undefined,
+    partialCloseOrderFeeExact: undefined,
     entryFillSource: undefined,
     entryOrderId: undefined,
     entryFee: undefined,
@@ -2952,6 +3004,337 @@ function bracketHasLeg(bracket: LadderLiveBracket | undefined): boolean {
   );
 }
 
+/**
+ * Reconcile the ORIGINAL partial-close order before any replacement
+ * close is submitted (review 6319523445 #2). Bybit limit closes are
+ * GTC and the adapter poll can return a positive fill while the order
+ * is still PartiallyFilled: without this step the persisted remainder
+ * could be re-submitted while the original order still rests, and the
+ * new order (sized against the whole same-side venue position) could
+ * fill against a SIBLING rung and book against this one.
+ *
+ * Returns the quantity the original order filled BEYOND the snapshot
+ * taken at partial-checkpoint time (delta qty/notional/fee from its
+ * final cumulative totals), or null when no order is outstanding, the
+ * adapter settles orders synchronously (no lookup), or the venue has
+ * no record of the order. A resting order is cancelled first and
+ * re-fetched so the delta is its FINAL cumulative fill; anything
+ * still resting after that (or a lookup failure) fails the close
+ * step, holding the bar — a replacement is never submitted while the
+ * original order may still fill. The delta is recomputable from the
+ * venue on every retry (the order is terminal by then), so a later
+ * failure in this attempt loses nothing.
+ */
+function reconcileOutstandingPartialClose(
+  close: LadderCloseEvent,
+  options: LadderPaperTradingOptions,
+  adapter: FuturesExchangeAdapterService,
+  productType: FuturesProductType,
+): Effect.Effect<LadderReconciledPartialDelta | null, ExchangeError, never> {
+  return Effect.gen(function* () {
+    if (close.partialCloseOrderId === undefined) return null;
+    if (adapter.getOrder === undefined) return null;
+    const orderId = close.partialCloseOrderId;
+    const lookup = { symbol: options.symbol, orderId, productType };
+    const snapshotQty =
+      ladderExactQtyDecimal(close.partialCloseOrderQtyExact) ?? money(0);
+    const snapshotNotional = ladderSignedDecimalOrZero(
+      close.partialCloseOrderNotionalExact,
+    );
+    const snapshotFee = ladderSignedDecimalOrZero(
+      close.partialCloseOrderFeeExact,
+    );
+    const fail = (detail: string) =>
+      Effect.fail(
+        new ExchangeError(
+          `ladder close for ${close.side} rung ${close.rungIndex}: outstanding close order ${orderId} ${detail} — replacement close not submitted`,
+        ),
+      );
+    let status: FuturesOrderStatus | null = yield* adapter
+      .getOrder(lookup)
+      .pipe(Effect.result)
+      .pipe(
+        Effect.flatMap((r) =>
+          r._tag === "Success"
+            ? Effect.succeed(r.success)
+            : fail(`lookup failed (${ladderLiveFailureReason(r.failure)})`),
+        ),
+      );
+    if (status !== null && status.resting) {
+      if (adapter.cancelOrder === undefined) {
+        return yield* fail(
+          `still working (status=${status.status}) and this adapter cannot cancel it`,
+        );
+      }
+      yield* adapter.cancelOrder(lookup).pipe(
+        Effect.result,
+        Effect.flatMap((r) =>
+          r._tag === "Success"
+            ? Effect.void
+            : Effect.logWarning(
+                `[ladder] cancel of outstanding close order ${orderId} failed (${ladderLiveFailureReason(r.failure)}); re-fetching its final state before any replacement close`,
+              ),
+        ),
+      );
+      status = yield* adapter
+        .getOrder(lookup)
+        .pipe(Effect.result)
+        .pipe(
+          Effect.flatMap((r) =>
+            r._tag === "Success"
+              ? Effect.succeed(r.success)
+              : fail(
+                  `post-cancel lookup failed (${ladderLiveFailureReason(r.failure)})`,
+                ),
+          ),
+        );
+      if (status !== null && status.resting) {
+        return yield* fail(
+          `still working after cancel attempt (status=${status.status})`,
+        );
+      }
+    }
+    if (status === null) {
+      // Venue has no record (realtime + history on Bybit): the order
+      // cannot fill us any more; zero delta, proceed with the
+      // persisted remainder.
+      yield* Effect.logWarning(
+        `[ladder] outstanding close order ${orderId} not found at venue; treating its remainder as unfilled and retrying the persisted remainder for ${close.side} rung ${close.rungIndex}`,
+      );
+      return null;
+    }
+    const cumNotional = status.filledPrice.times(status.filledQty);
+    const deltaQty = status.filledQty.minus(snapshotQty);
+    const deltaNotional = cumNotional.minus(snapshotNotional);
+    const deltaFee = status.fee.minus(snapshotFee);
+    if (
+      deltaQty.lessThan(0) ||
+      deltaNotional.lessThan(0) ||
+      deltaFee.lessThan(0)
+    ) {
+      return yield* fail(
+        `reconciled cumulative fill (qty=${status.filledQty.toString()} notional=${cumNotional.toString()} fee=${status.fee.toString()}) is behind its checkpoint snapshot (qty=${snapshotQty.toString()} notional=${snapshotNotional.toString()} fee=${snapshotFee.toString()})`,
+      );
+    }
+    if (deltaQty.isZero()) return null;
+    return {
+      qty: deltaQty,
+      notional: deltaNotional,
+      fee: deltaFee,
+      timestamp: status.timestamp,
+    };
+  });
+}
+
+/**
+ * Combine a reconciled delta from the original close order with this
+ * attempt's own fill into the single fill the booking paths consume
+ * (prior partial evidence + this fill = cumulative). Prices combine
+ * through total notional so component/PnL stay exact-Decimal.
+ */
+function combineReconciledFill(
+  delta: LadderReconciledPartialDelta,
+  deltaTimestamp: Date | undefined,
+  fill: FuturesOrderFill,
+  side: FuturesOrderSide,
+  productType: FuturesProductType,
+  marginMode: FuturesMarginMode,
+  symbol: string,
+  leverage: number,
+): FuturesOrderFill {
+  const totalQty = delta.qty.plus(fill.filledQty);
+  const totalNotional = delta.notional.plus(
+    fill.filledPrice.times(fill.filledQty),
+  );
+  return {
+    orderId: fill.orderId,
+    clientOid: fill.clientOid,
+    symbol,
+    side,
+    productType,
+    marginMode,
+    filledQty: totalQty,
+    filledPrice: totalQty.greaterThan(0)
+      ? totalNotional.div(totalQty)
+      : fill.filledPrice,
+    fee: delta.fee.plus(fill.fee),
+    timestamp: fill.timestamp ?? deltaTimestamp ?? new Date(),
+    leverage,
+  };
+}
+
+/** Cumulative partial-exit fields to persist for one confirmed
+ *  partial fill (review 6319523445 #2): prior evidence plus any
+ *  reconciled original-order delta plus this fill, with THIS fill's
+ *  order snapshot as the new outstanding order. `requestedQty` is
+ *  this attempt's exact requested quantity (already delta-adjusted
+ *  by the close step), so the remainder stays exact. */
+function ladderPartialFieldsAfterFill(
+  close: LadderCloseEvent,
+  rung: LadderPaperRungState,
+  entryPrice: Decimal,
+  fill: FuturesOrderFill,
+  requestedQty: Decimal,
+  reconciledDelta: LadderReconciledPartialDelta | undefined,
+) {
+  const prior = ladderPriorPartialEvidence(rung);
+  const deltaQty = reconciledDelta?.qty ?? money(0);
+  const deltaComponent =
+    reconciledDelta === undefined
+      ? money(0)
+      : (close.side === "long"
+          ? reconciledDelta.notional.minus(
+              entryPrice.times(reconciledDelta.qty),
+            )
+          : entryPrice
+              .times(reconciledDelta.qty)
+              .minus(reconciledDelta.notional)
+        ).minus(reconciledDelta.fee);
+  const priceDelta =
+    close.side === "long"
+      ? fill.filledPrice.minus(entryPrice)
+      : entryPrice.minus(fill.filledPrice);
+  const componentNow = priceDelta.times(fill.filledQty).minus(fill.fee);
+  return {
+    remainingQtyExact: requestedQty.minus(fill.filledQty).toString(),
+    partialExitQtyExact: prior.qty
+      .plus(deltaQty)
+      .plus(fill.filledQty)
+      .toString(),
+    partialExitComponentExact: prior.component
+      .plus(deltaComponent)
+      .plus(componentNow)
+      .toString(),
+    partialExitFeeExact: prior.fee
+      .plus(reconciledDelta?.fee ?? money(0))
+      .plus(fill.fee)
+      .toString(),
+    partialCloseOrderId: fill.orderId,
+    partialCloseOrderQtyExact: fill.filledQty.toString(),
+    partialCloseOrderNotionalExact: fill.filledPrice
+      .times(fill.filledQty)
+      .toString(),
+    partialCloseOrderFeeExact: fill.fee.toString(),
+  };
+}
+
+/** Synthetic fill for the reconciled delta of the original close
+ *  order (review 6319523445 #2): quantity/fee are the delta past the
+ *  checkpoint snapshot, price its average. */
+function ladderDeltaFill(
+  close: LadderCloseEvent,
+  delta: LadderReconciledPartialDelta,
+  options: LadderPaperTradingOptions,
+  productType: FuturesProductType,
+  marginMode: FuturesMarginMode,
+  leverage: number,
+): FuturesOrderFill {
+  return {
+    orderId: close.partialCloseOrderId ?? "",
+    symbol: options.symbol,
+    side: close.side === "long" ? "sell" : "buy",
+    productType,
+    marginMode,
+    filledQty: delta.qty,
+    filledPrice: delta.qty.greaterThan(0)
+      ? delta.notional.div(delta.qty)
+      : money(close.exitPrice),
+    fee: delta.fee,
+    timestamp: delta.timestamp ?? new Date(),
+    leverage,
+  };
+}
+
+/** How a close step proceeds after reconciliation (review
+ *  6319523445 #2): submit the (possibly adjusted) remainder, book
+ *  the delta alone when it covers the remainder, or fail closed. */
+type LadderReconciledClosePlan =
+  | {
+      readonly kind: "proceed";
+      readonly requestQty: Decimal | undefined;
+      readonly delta: LadderReconciledPartialDelta | null;
+      readonly deltaFill: FuturesOrderFill | null;
+    }
+  | { readonly kind: "complete"; readonly fill: FuturesOrderFill }
+  | { readonly kind: "fail"; readonly reason: string };
+
+function ladderReconciledClosePlan(
+  close: LadderCloseEvent,
+  confirmedQty: Decimal | undefined,
+  delta: LadderReconciledPartialDelta | null,
+  options: LadderPaperTradingOptions,
+  productType: FuturesProductType,
+  marginMode: FuturesMarginMode,
+  leverage: number,
+): LadderReconciledClosePlan {
+  if (delta === null) {
+    return {
+      kind: "proceed",
+      requestQty: confirmedQty,
+      delta,
+      deltaFill: null,
+    };
+  }
+  const deltaFill = ladderDeltaFill(
+    close,
+    delta,
+    options,
+    productType,
+    marginMode,
+    leverage,
+  );
+  const heldRemaining =
+    confirmedQty !== undefined && confirmedQty.greaterThan(0)
+      ? confirmedQty
+      : close.qty !== undefined && close.qty > 0
+        ? money(close.qty)
+        : undefined;
+  if (heldRemaining === undefined) {
+    return {
+      kind: "fail",
+      reason: `ladder close for ${close.side} rung ${close.rungIndex}: reconciled original-order delta ${delta.qty.toString()} but the held remainder is unknown — replacement close not submitted`,
+    };
+  }
+  const adjustedRemaining = heldRemaining.minus(delta.qty);
+  if (adjustedRemaining.lessThan(0)) {
+    return {
+      kind: "fail",
+      reason: `ladder close for ${close.side} rung ${close.rungIndex}: original close order ${close.partialCloseOrderId} reconciled ${delta.qty.toString()} beyond the persisted remainder ${heldRemaining.toString()} — replacement close not submitted, manual reconciliation required`,
+    };
+  }
+  if (adjustedRemaining.isZero()) return { kind: "complete", fill: deltaFill };
+  return { kind: "proceed", requestQty: adjustedRemaining, delta, deltaFill };
+}
+
+/** This attempt's fill with any reconciled delta folded in (review
+ *  6319523445 #2), or the delta fill alone when the venue returned
+ *  no new fill. */
+function ladderFillWithDelta(
+  close: LadderCloseEvent,
+  delta: LadderReconciledPartialDelta | null,
+  deltaFill: FuturesOrderFill | null,
+  fill: FuturesOrderFill | null,
+  options: LadderPaperTradingOptions,
+  productType: FuturesProductType,
+  marginMode: FuturesMarginMode,
+  leverage: number,
+): FuturesOrderFill | null {
+  if (delta === null) return fill;
+  if (fill !== null) {
+    return combineReconciledFill(
+      delta,
+      delta.timestamp,
+      fill,
+      close.side === "long" ? "sell" : "buy",
+      productType,
+      marginMode,
+      options.symbol,
+      leverage,
+    );
+  }
+  return deltaFill;
+}
+
 /** One close step of the chronological live executor: dependency
  *  guards first, then the venue close + incremental checkpoint.
  *
@@ -3032,6 +3415,45 @@ function executeLadderCloseStep(
       matchedEntry !== undefined && matchedEntry.fill.filledQty.greaterThan(0)
         ? matchedEntry.fill.filledQty
         : ladderExactQtyDecimal(close.qtyExact);
+    // Reconcile the ORIGINAL close order before submitting any
+    // replacement (review 6319523445 #2): fetch its final cumulative
+    // fill (cancelling it while it still rests), fold the delta past
+    // the checkpoint snapshot into this attempt, and size the new
+    // order to the exact unfilled remainder only. A delta covering
+    // the whole remainder books cumulatively with NO new order.
+    const reconciledDelta =
+      matchedEntry === undefined
+        ? yield* reconcileOutstandingPartialClose(
+            close,
+            options,
+            adapter,
+            productType,
+          )
+        : null;
+    const plan = ladderReconciledClosePlan(
+      close,
+      confirmedQty,
+      reconciledDelta,
+      options,
+      productType,
+      marginMode,
+      leverage,
+    );
+    if (plan.kind === "fail") {
+      return yield* Effect.fail(new ExchangeError(plan.reason));
+    }
+    if (plan.kind === "complete") {
+      if (onConfirmedExit !== undefined) {
+        yield* onConfirmedExit(
+          close,
+          plan.fill,
+          closeIndex,
+          entries,
+          excludedSoFar(),
+        );
+      }
+      return { kind: "executed", fill: plan.fill } as const;
+    }
     const closeOutcomeLive = yield* executeLadderCloseLive(
       close,
       w,
@@ -3040,7 +3462,7 @@ function executeLadderCloseStep(
       productType,
       marginMode,
       leverage,
-      confirmedQty,
+      plan.requestQty,
     );
     if (closeOutcomeLive.kind === "partial") {
       // Retain the confirmed partial fill DURABLY before the failure
@@ -3060,6 +3482,7 @@ function executeLadderCloseStep(
           closeOutcomeLive.fill,
           closeOutcomeLive.requestedQty,
           entries,
+          plan.delta ?? undefined,
         );
       }
       return yield* Effect.fail(
@@ -3068,7 +3491,18 @@ function executeLadderCloseStep(
         ),
       );
     }
-    const confirmed = closeOutcomeLive.fill;
+    // Fold any reconciled original-order delta into this attempt's
+    // fill so every booking path sees prior + (delta + new) once.
+    const confirmed = ladderFillWithDelta(
+      close,
+      plan.delta,
+      plan.deltaFill,
+      closeOutcomeLive.fill,
+      options,
+      productType,
+      marginMode,
+      leverage,
+    );
     // Persist EACH confirmed rung exit incrementally, BEFORE the next
     // event is attempted (finding 4): a later failure must never
     // discard an earlier confirmed fill — the callback
@@ -4507,6 +4941,36 @@ function killSwitchEngagementNote(
 }
 
 /**
+ * Engagement note for an unretained confirmed exit (review
+ * 6319523445 #6): a failed partial checkpoint already attempted
+ * engagement inside saveLadderStateWithRetry and threaded its exact
+ * outcome — report it verbatim and never engage twice. Only when no
+ * attempt was made (recovery-insert path) does this engage, once,
+ * capturing engage-failed distinctly from engaged.
+ */
+function unretainedExitEngagementNote(
+  services: LadderOptionalServices,
+  exit: UnretainedConfirmedExit,
+): Effect.Effect<string, KillSwitchError, never> {
+  const reason = `confirmed ladder rung exit ${exit.orderId} could not be recovery-persisted (${exit.recoveryId}); manual reconciliation required`;
+  return Effect.gen(function* () {
+    if (exit.killSwitchEngagement !== undefined) {
+      return killSwitchEngagementNote(exit.killSwitchEngagement, reason);
+    }
+    if (Option.isNone(services.killSwitch)) {
+      return killSwitchEngagementNote("unavailable", reason);
+    }
+    const engaged = yield* services.killSwitch.value
+      .engage(reason)
+      .pipe(Effect.result);
+    return killSwitchEngagementNote(
+      engaged._tag === "Success" ? "engaged" : "engage-failed",
+      reason,
+    );
+  });
+}
+
+/**
  * Replay committed closes whose breaker notification never landed (crash or
  * write failure after recordLadderClose's transaction). Runs before the
  * guard reads isOpen, so a replayed loss is visible to this iteration's
@@ -4750,6 +5214,11 @@ const ladderRecoveryRungSchema = S.Struct({
   partialExitQtyExact: S.optional(ladderDecimalText),
   partialExitComponentExact: S.optional(ladderDecimalText),
   partialExitFeeExact: S.optional(ladderDecimalText),
+  // Outstanding partial-close order snapshot (review 6319523445 #2).
+  partialCloseOrderId: S.optional(ladderNonEmpty),
+  partialCloseOrderQtyExact: S.optional(ladderDecimalText),
+  partialCloseOrderNotionalExact: S.optional(ladderDecimalText),
+  partialCloseOrderFeeExact: S.optional(ladderDecimalText),
   entryFillSource: S.optional(S.Literal("live")),
   entryOrderId: S.optional(S.String),
   entryFee: S.optional(ladderDecimalText),
@@ -4866,33 +5335,72 @@ function validLadderRecoveryNumbers(decoded: LadderRecoveryDecoded): boolean {
   );
 }
 
-/** Partial-exit quantity evidence for one recovery rung (review
- *  6317119584 #1): the remainder and cumulative partial quantity are
- *  positive held quantities; component/fees are finite signed
- *  decimals the schema already enforced. A remainder may not exceed
- *  the original held quantity when both are exact. */
+/** Partial-exit quantity evidence for one recovery rung (reviews
+ *  6317119584 #1, 6319523445 #4): when ANY partial-exit field is
+ *  present the evidence must be complete and add up EXACTLY —
+ *  `filledQtyExact == remainingQtyExact + partialExitQtyExact` in
+ *  Decimal identity (10 != 6 + 7), component/fee present, fee
+ *  non-negative, and the outstanding-order snapshot, when present,
+ *  complete with its cumulative quantity inside the exited total.
+ *  Untouched rungs (no partial fields) validate as before. Anything
+ *  else is malformed: the payload is rejected fail-closed (row
+ *  retained for manual reconciliation), never replay-preserved. */
+/** Outstanding-order snapshot validation (review 6319523445 #2):
+ *  all-or-nothing, positive quantities inside the cumulative exited
+ *  total. Absent snapshot is valid (pre-#2 checkpoints). */
+function validLadderRecoveryOrderSnapshot(
+  rung: LadderRecoveryDecoded["state"]["longRungs"][number],
+  partialQty: Decimal,
+): boolean {
+  const fields = [
+    rung.partialCloseOrderId,
+    rung.partialCloseOrderQtyExact,
+    rung.partialCloseOrderNotionalExact,
+    rung.partialCloseOrderFeeExact,
+  ];
+  if (fields.every((f) => f === undefined)) return true;
+  if (fields.some((f) => f === undefined)) return false;
+  const orderQty = money(rung.partialCloseOrderQtyExact!);
+  const orderNotional = money(rung.partialCloseOrderNotionalExact!);
+  const orderFee = money(rung.partialCloseOrderFeeExact!);
+  if (!orderQty.greaterThan(0) || orderQty.greaterThan(partialQty)) {
+    return false;
+  }
+  return !orderNotional.lessThan(0) && !orderFee.lessThan(0);
+}
+
 function validLadderRecoveryPartialQty(
   rung: LadderRecoveryDecoded["state"]["longRungs"][number],
   exactQty: Decimal | undefined,
 ): boolean {
-  const remainingQty =
-    rung.remainingQtyExact === undefined
-      ? undefined
-      : money(rung.remainingQtyExact);
-  if (remainingQty !== undefined && !remainingQty.greaterThan(0)) return false;
-  const partialQty =
-    rung.partialExitQtyExact === undefined
-      ? undefined
-      : money(rung.partialExitQtyExact);
-  if (partialQty !== undefined && !partialQty.greaterThan(0)) return false;
-  if (
-    exactQty !== undefined &&
-    remainingQty !== undefined &&
-    remainingQty.greaterThan(exactQty)
-  ) {
-    return false;
-  }
-  return true;
+  const partialFields = [
+    rung.remainingQtyExact,
+    rung.partialExitQtyExact,
+    rung.partialExitComponentExact,
+    rung.partialExitFeeExact,
+    rung.partialCloseOrderId,
+    rung.partialCloseOrderQtyExact,
+    rung.partialCloseOrderNotionalExact,
+    rung.partialCloseOrderFeeExact,
+  ];
+  if (partialFields.every((f) => f === undefined)) return true;
+  // Complete evidence: the original held quantity plus all four
+  // cumulative fields must be present to prove the identity.
+  const cumulativeFields = [
+    exactQty,
+    rung.remainingQtyExact,
+    rung.partialExitQtyExact,
+    rung.partialExitComponentExact,
+    rung.partialExitFeeExact,
+  ];
+  if (cumulativeFields.some((f) => f === undefined)) return false;
+  const remainingQty = money(rung.remainingQtyExact!);
+  const partialQty = money(rung.partialExitQtyExact!);
+  const partialFee = money(rung.partialExitFeeExact!);
+  if (!remainingQty.greaterThan(0) || !partialQty.greaterThan(0)) return false;
+  if (partialFee.lessThan(0)) return false;
+  if (!remainingQty.plus(partialQty).equals(exactQty!)) return false;
+  return validLadderRecoveryOrderSnapshot(rung, partialQty);
 }
 
 /** Quantity evidence for one recovery rung (review 6316236166):
@@ -4920,7 +5428,11 @@ function validLadderRecoveryRungQty(
     rung.remainingQtyExact === undefined &&
     rung.partialExitQtyExact === undefined &&
     rung.partialExitComponentExact === undefined &&
-    rung.partialExitFeeExact === undefined
+    rung.partialExitFeeExact === undefined &&
+    rung.partialCloseOrderId === undefined &&
+    rung.partialCloseOrderQtyExact === undefined &&
+    rung.partialCloseOrderNotionalExact === undefined &&
+    rung.partialCloseOrderFeeExact === undefined
   );
 }
 
@@ -4996,6 +5508,10 @@ function parseLadderRecovery(payload: string): LadderRecoveryPayload | null {
       partialExitQtyExact: r.partialExitQtyExact,
       partialExitComponentExact: r.partialExitComponentExact,
       partialExitFeeExact: r.partialExitFeeExact,
+      partialCloseOrderId: r.partialCloseOrderId,
+      partialCloseOrderQtyExact: r.partialCloseOrderQtyExact,
+      partialCloseOrderNotionalExact: r.partialCloseOrderNotionalExact,
+      partialCloseOrderFeeExact: r.partialCloseOrderFeeExact,
       entryFillSource: r.entryFillSource,
       entryOrderId: r.entryOrderId,
       entryFee: r.entryFee === undefined ? undefined : money(r.entryFee),
@@ -6302,7 +6818,18 @@ function reconcileLiveLadderAccounting(
     closes[index] = {
       ...close,
       entryPrice: toNumber(entryPrice),
-      exitPrice: toNumber(exit.filledPrice),
+      // Quantity-weighted over the full cumulative exit (review
+      // 6319523445 #5): prior partials at their prices plus this fill,
+      // never the last fill's price alone. Single-fill = fill price.
+      exitPrice: toNumber(
+        ladderWeightedExitPrice(
+          close.side,
+          entryPrice,
+          prior,
+          filledNow,
+          exit.filledPrice,
+        ),
+      ),
       capitalBefore: capitalBeforeConfirmed.toString(),
       capitalAfter: capitalAfterConfirmed.toString(),
       pnl: pnl.toString(),
@@ -6520,8 +7047,12 @@ function ladderPartialExitHoldOutcome(
       peakCapital: toNumber(snapshot.peak),
       openRungs: openRungCount(entryW),
       closedThisIteration: 0,
-      bookingStatus: "booked" as const,
-      note: `live ladder execution failed (bar rolled back; ${persistedPartialExitCount} partial close fill(s) retained in persisted state with the remaining quantity tracked and the candle cursor unchanged, so the retry requests only the remainder and books cumulatively when it completes): ${failureReason}`,
+      // Unbooked (review 6319523445 #1): the checkpoint landed but the
+      // confirmed partial PnL is NOT booked — no equity/unrealized on
+      // this hold. The typed flag makes the watchlist caller skip
+      // portfolio writes until the cumulative close commits.
+      bookingStatus: "unbooked" as const,
+      note: `live ladder execution failed (bar rolled back; ${persistedPartialExitCount} partial close fill(s) retained in persisted state with the remaining quantity tracked and the candle cursor unchanged, so the retry requests only the remainder and books cumulatively when it completes; close unbooked until the cumulative close commits): ${failureReason}`,
     },
   };
 }
@@ -6559,7 +7090,10 @@ function ladderDeferredRevivedOutcome(
       peakCapital: toNumber(snapshot.peak),
       openRungs: openRungCount(entryW),
       closedThisIteration: 0,
-      bookingStatus: partialAppliedThrough >= 0 ? "unbooked" : "booked",
+      bookingStatus:
+        partialAppliedThrough >= 0 || persistedPartialExitCount > 0
+          ? "unbooked"
+          : "booked",
       note:
         `live ladder execution deferred at a revived entry (entry retained in checkpoint with its fill candle exit-only pending; ` +
         `later-candle orders deferred until that candle's exits settle` +
@@ -6594,6 +7128,11 @@ interface LadderLiveOutcome {
 interface UnretainedConfirmedExit {
   readonly orderId: string;
   readonly recoveryId: string;
+  /** Kill-switch engagement outcome already attempted by the failed
+   *  checkpoint save (review 6319523445 #6): undefined while no
+   *  attempt has been made, so the outer handler engages exactly
+   *  once and never re-engages (or misreports ENGAGED) after one. */
+  readonly killSwitchEngagement?: LadderStateSaveOutcome["killSwitchEngagement"];
 }
 
 /** Mutable cell for the unretained exit (assigned inside the onConfirmedExit closure). */
@@ -6652,6 +7191,10 @@ function overlayEntryGeometry(
             partialExitQtyExact: undefined,
             partialExitComponentExact: undefined,
             partialExitFeeExact: undefined,
+            partialCloseOrderId: undefined,
+            partialCloseOrderQtyExact: undefined,
+            partialCloseOrderNotionalExact: undefined,
+            partialCloseOrderFeeExact: undefined,
             entryFillSource: undefined,
             entryOrderId: undefined,
             entryFee: undefined,
@@ -6903,6 +7446,10 @@ function partialConfirmedEntryRung(
     partialExitQtyExact: undefined,
     partialExitComponentExact: undefined,
     partialExitFeeExact: undefined,
+    partialCloseOrderId: undefined,
+    partialCloseOrderQtyExact: undefined,
+    partialCloseOrderNotionalExact: undefined,
+    partialCloseOrderFeeExact: undefined,
     entryFillSource: "live",
     entryOrderId: entry.fill.orderId,
     entryFee: entry.fill.fee,
@@ -6954,6 +7501,10 @@ function confirmedEntryRung(
     partialExitQtyExact: undefined,
     partialExitComponentExact: undefined,
     partialExitFeeExact: undefined,
+    partialCloseOrderId: undefined,
+    partialCloseOrderQtyExact: undefined,
+    partialCloseOrderNotionalExact: undefined,
+    partialCloseOrderFeeExact: undefined,
     entryFillSource: "live",
     entryOrderId: confirmed.orderId,
     entryFee: confirmed.fee,
@@ -7346,7 +7897,17 @@ function executeLadderLiveEvents(
       return ladderTradeFromClose(options, {
         ...close,
         entryPrice: toNumber(entryPrice),
-        exitPrice: toNumber(fill.filledPrice),
+        // Quantity-weighted cumulative exit price (review 6319523445
+        // #5), mirroring final booking exactly.
+        exitPrice: toNumber(
+          ladderWeightedExitPrice(
+            close.side,
+            entryPrice,
+            prior,
+            filledNow,
+            fill.filledPrice,
+          ),
+        ),
         capitalBefore: capitalBeforeConfirmed.toString(),
         capitalAfter: capitalAfterConfirmed.toString(),
         pnl: pnl.toString(),
@@ -7753,7 +8314,10 @@ function executeLadderLiveEvents(
     // (`filledQtyExact`) plus the separate remaining quantity and
     // cumulative partial-exit evidence. The retry then requests only
     // the remainder, compares the fill against it, and books one
-    // cumulative trade when the remainder reaches zero. A failed
+    // cumulative trade when the remainder reaches zero. The same
+    // save persists this fill's venue order id + cumulative snapshot
+    // (review 6319523445 #2, reconciled before any replacement) and
+    // the triggering candle as pending exit-only work (#3). A failed
     // save leaves the fill unretained (kill-switch path), never a
     // silent rollback over a real venue fill.
     let persistedPartialExitCount = 0;
@@ -7762,6 +8326,7 @@ function executeLadderLiveEvents(
       fill,
       requestedQty,
       entries,
+      reconciledDelta,
     ) =>
       Effect.gen(function* () {
         const recoveryId = `ladder-partial-close:${close.side}:${close.rungIndex}:${fill.orderId}`;
@@ -7790,20 +8355,14 @@ function executeLadderLiveEvents(
           entry !== undefined
             ? entry.fill.filledPrice
             : money(rung.entryPrice > 0 ? rung.entryPrice : close.entryPrice);
-        const prior = ladderPriorPartialEvidence(rung);
-        const priceDelta =
-          close.side === "long"
-            ? fill.filledPrice.minus(entryPrice)
-            : entryPrice.minus(fill.filledPrice);
-        const componentNow = priceDelta.times(fill.filledQty).minus(fill.fee);
-        const partialFields = {
-          remainingQtyExact: requestedQty.minus(fill.filledQty).toString(),
-          partialExitQtyExact: prior.qty.plus(fill.filledQty).toString(),
-          partialExitComponentExact: prior.component
-            .plus(componentNow)
-            .toString(),
-          partialExitFeeExact: prior.fee.plus(fill.fee).toString(),
-        };
+        const partialFields = ladderPartialFieldsAfterFill(
+          close,
+          rung,
+          entryPrice,
+          fill,
+          requestedQty,
+          reconciledDelta,
+        );
         list[at] = { ...rung, ...partialFields };
         // Mirror onto partialW: earlier confirmed closes this batch
         // are recovery-retained, and replay merges this newer
@@ -7824,11 +8383,18 @@ function executeLadderLiveEvents(
           state.lastTimestamp,
           state,
         );
+        // The triggering candle stays PENDING exit work in this same
+        // save (review 6319523445 #3): without the marker a fresh
+        // forward-only restart selects the newest candle and commits
+        // past this close's candle without re-evaluating the
+        // remainder. It clears only when a later commit processes
+        // the candle (remainingExitOnlyAfterCommit).
+        accumulatedCheckpointMarkers.add(close.closedTimestamp);
         const checkpointState = {
           ...baseState,
           exitOnlyCandles: mergeLadderExitOnlyCandles(
             baseState.exitOnlyCandles,
-            accumulatedCheckpointMarkers,
+            [...accumulatedCheckpointMarkers, close.closedTimestamp],
           ),
         };
         unretainedConfirmedExitRef.current = {
@@ -7842,6 +8408,14 @@ function executeLadderLiveEvents(
           `state save failed after a confirmed partial ladder close ${fill.orderId}`,
         );
         if (!saveOutcome.saved) {
+          // Thread the checkpoint's OWN engagement outcome (review
+          // 6319523445 #6): the outer handler reports it verbatim and
+          // engages only when no attempt was made here.
+          unretainedConfirmedExitRef.current = {
+            orderId: fill.orderId,
+            recoveryId,
+            killSwitchEngagement: saveOutcome.killSwitchEngagement,
+          };
           return yield* Effect.fail(
             new PaperTradingRepositoryError(
               `failed to persist ladder partial close ${recoveryId} for confirmed exit ${fill.orderId} (kill-switch engagement: ${saveOutcome.killSwitchEngagement})`,
@@ -7947,10 +8521,13 @@ function executeLadderLiveEvents(
       // booking nor recovery retained the fill, so latch the switch
       // with its order id and write NO canonical state (the old rung
       // must not silently stay open with the candle advanced).
-      const reason = `confirmed ladder rung exit ${unretainedConfirmedExit.orderId} could not be recovery-persisted (${unretainedConfirmedExit.recoveryId}); manual reconciliation required`;
-      if (Option.isSome(services.killSwitch)) {
-        yield* services.killSwitch.value.engage(reason);
-      }
+      // Review 6319523445 #6: engagement exactly once, outcome
+      // threaded verbatim (see unretainedExitEngagementNote). Order
+      // id + unbooked survive every outcome.
+      const engagementNote = yield* unretainedExitEngagementNote(
+        services,
+        unretainedConfirmedExit,
+      );
       return {
         recoveryIds: [...partialRecoveryIds],
         holdResult: {
@@ -7960,7 +8537,7 @@ function executeLadderLiveEvents(
           openRungs: openRungCount(snapshot),
           closedThisIteration: 0,
           bookingStatus: "unbooked",
-          note: `KILL SWITCH ENGAGED: ${reason}; close unbooked until recovery commits`,
+          note: `${engagementNote}; exit order ${unretainedConfirmedExit.orderId} unbooked until recovery commits`,
         },
       };
     }

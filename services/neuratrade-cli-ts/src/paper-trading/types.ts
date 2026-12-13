@@ -329,6 +329,22 @@ export interface LadderPaperRungState {
    */
   readonly partialExitFeeExact?: string;
   /**
+   * Outstanding venue close order that produced the latest partial
+   * exit (review 6319523445 #2), exact Decimal text for its cumulative
+   * snapshot. Bybit limit closes are GTC: the original order can fill
+   * its remainder after the partial checkpoint, so the next attempt
+   * must fetch/reconcile THIS order's final cumulative fill (and
+   * cancel it while resting) before submitting a replacement close
+   * for the remainder. Absent = no close order is outstanding.
+   */
+  readonly partialCloseOrderId?: string;
+  /** Cumulative filled quantity of `partialCloseOrderId` at snapshot. */
+  readonly partialCloseOrderQtyExact?: string;
+  /** Cumulative notional (`avgPrice * cumQty`) of that order at snapshot. */
+  readonly partialCloseOrderNotionalExact?: string;
+  /** Cumulative fee of that order at snapshot. */
+  readonly partialCloseOrderFeeExact?: string;
+  /**
    * Venue evidence for a LIVE fill: `entryPrice`/`filledQty` above carry the
    * CONFIRMED values from this order, and the absolute quote-currency fee it
    * charged. Absent for simulated fills (no venue order exists).

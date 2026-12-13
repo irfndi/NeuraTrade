@@ -27,6 +27,7 @@ import {
   type FuturesBalance,
   type FuturesOrderFill,
   type FuturesOrderRequest,
+  type FuturesOrderStatus,
   type FuturesPosition,
 } from "../futures-adapter.js";
 import { MarketDataGateway } from "../../market-data/gateway.js";
@@ -1641,6 +1642,54 @@ export function makeBybitFuturesAdapter(
       });
     });
 
+  // Cumulative order lookup for partial-close reconciliation (review
+  // 6319523445 #2): Bybit limit closes are GTC, so a polling return with
+  // a positive fill can leave the remainder resting. Realtime first;
+  // history holds filled/cancelled orders realtime drops, and a null
+  // from both means the venue has no record of the order.
+  const getOrder: FuturesExchangeAdapterService["getOrder"] = (request) =>
+    Effect.gen(function* () {
+      const symbol = toBybitSymbol(request.symbol);
+      let order = yield* withError(
+        client.getOrder({ symbol, orderId: request.orderId }),
+      );
+      if (order.orderId === "" || order.orderStatus === "") {
+        const past = yield* withError(
+          client.getOrderHistory({ symbol, orderId: request.orderId }),
+        ).pipe(Effect.orElseSucceed(() => null));
+        if (past !== null) order = past;
+      }
+      if (order.orderId === "" || order.orderStatus === "") return null;
+      const updatedMs = Number(order.updatedTime);
+      const venueDate =
+        Number.isFinite(updatedMs) && updatedMs > 0
+          ? new Date(updatedMs)
+          : undefined;
+      const status: FuturesOrderStatus = {
+        orderId: order.orderId,
+        symbol: request.symbol,
+        side: order.side === "Buy" ? "buy" : "sell",
+        status: order.orderStatus,
+        resting: bybitOrderStatusCanStillFill(order.orderStatus),
+        filledQty: money(order.cumExecQty),
+        filledPrice: money(order.avgPrice),
+        fee: money(order.cumExecFee).abs(),
+        timestamp:
+          venueDate !== undefined && Number.isFinite(venueDate.getTime())
+            ? venueDate
+            : undefined,
+      };
+      return status;
+    });
+
+  const cancelOrder: FuturesExchangeAdapterService["cancelOrder"] = (request) =>
+    withError(
+      client.cancelOrder({
+        symbol: toBybitSymbol(request.symbol),
+        orderId: request.orderId,
+      }),
+    );
+
   const cancelOpenOrders: FuturesExchangeAdapterService["cancelOpenOrders"] = (
     symbol,
     _productType,
@@ -1659,6 +1708,8 @@ export function makeBybitFuturesAdapter(
     placeOrder,
     closePosition,
     cancelOpenOrders,
+    getOrder,
+    cancelOrder,
 
     getPosition: (symbol, productType) =>
       Effect.gen(function* () {

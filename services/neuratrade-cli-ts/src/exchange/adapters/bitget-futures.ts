@@ -6,6 +6,7 @@ import {
   type FuturesBalance,
   type FuturesOrderFill,
   type FuturesOrderRequest,
+  type FuturesOrderStatus,
   type FuturesPosition,
 } from "../futures-adapter.js";
 import {
@@ -362,6 +363,54 @@ export function makeBitgetFuturesAdapter(
   return {
     placeOrder,
     closePosition,
+
+    // Cumulative order lookup for partial-close reconciliation (review
+    // 6319523445 #2): a poll return with a positive fill can leave a
+    // resting remainder, exactly as on Bybit. A record with no orderId
+    // and no status is "not indexed / no record", reported as null.
+    getOrder: (request) =>
+      Effect.gen(function* () {
+        const { symbol: bsymbol } = toBitgetFuturesSymbol(
+          request.symbol,
+          toBitgetProductType(request.productType),
+        );
+        const data = yield* withError(
+          client.getFuturesOrder({
+            symbol: bsymbol,
+            productType: toBitgetProductType(request.productType),
+            orderId: request.orderId,
+          }),
+        );
+        if (data.orderId === "" && String(data.status ?? "") === "") {
+          return null;
+        }
+        const status: FuturesOrderStatus = {
+          orderId: data.orderId || request.orderId,
+          symbol: request.symbol,
+          side: data.side,
+          status: String(data.status ?? ""),
+          resting: bitgetOrderStatusCanStillFill(String(data.status ?? "")),
+          filledQty: money(data.filledSize),
+          filledPrice: money(data.priceAvg),
+          fee: money(data.fee).abs(),
+        };
+        return status;
+      }),
+
+    cancelOrder: (request) =>
+      Effect.gen(function* () {
+        const { symbol: bsymbol } = toBitgetFuturesSymbol(
+          request.symbol,
+          toBitgetProductType(request.productType),
+        );
+        yield* withError(
+          client.cancelFuturesOrder({
+            symbol: bsymbol,
+            productType: toBitgetProductType(request.productType),
+            orderId: request.orderId,
+          }),
+        );
+      }),
 
     getPosition: (symbol, productType) =>
       Effect.gen(function* () {
