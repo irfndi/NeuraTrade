@@ -251,8 +251,8 @@ pub type GateDecision = Result<GateOk, GateErr>;
 pub struct TradeIntent {
     pub is_live: bool,
     pub trades_today: u32,
-    pub symbol: String,
-    pub product_type: Option<String>,
+    pub symbol: &'static str,
+    pub product_type: Option<&'static str>,
     pub leverage: Option<i64>,
 }
 impl Default for TradeIntent {
@@ -260,8 +260,8 @@ impl Default for TradeIntent {
         TradeIntent {
             is_live: false,
             trades_today: 0,
-            symbol: "PAPER".to_string(),
-            product_type: Some("USDT-FUTURES".to_string()),
+            symbol: "PAPER",
+            product_type: Some("USDT-FUTURES"),
             leverage: None,
         }
     }
@@ -278,13 +278,21 @@ impl ThroughputTracker {
         format!("{exchange}:{symbol}:{timeframe}")
     }
     pub fn record(&mut self, key: &str, ts_ms: i64, gross_micros: i64, fee_micros: i64) {
+        // Fast path: the hot key already exists (single constant key per
+        // engine) — avoid the String alloc + hash of entry(key.to_string()).
+        if let Some(v) = self.fills.get_mut(key) {
+            v.push((ts_ms, gross_micros, fee_micros));
+            return;
+        }
         self.fills
             .entry(key.to_string())
             .or_default()
             .push((ts_ms, gross_micros, fee_micros));
     }
     pub fn window(&mut self, key: &str, now_ms: i64, window_ms: i64) -> ThroughputWindow {
-        let v = self.fills.entry(key.to_string()).or_default();
+        let Some(v) = self.fills.get_mut(key) else {
+            return ThroughputWindow::default();
+        };
         v.retain(|(ts, _, _)| now_ms - *ts < window_ms);
         let mut w = ThroughputWindow::default();
         for (_, g, f) in v.iter() {
@@ -349,8 +357,8 @@ pub fn approve_full(
     v.extend(live_trading_violations(intent.is_live, limits));
     v.extend(trade_count_violations(intent.trades_today, limits));
     v.extend(allowlist_violations(
-        &intent.symbol,
-        intent.product_type.as_deref(),
+        intent.symbol,
+        intent.product_type,
         intent.leverage.or(Some(leverage)),
         limits,
     ));
