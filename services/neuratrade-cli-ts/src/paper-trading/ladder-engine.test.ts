@@ -8959,6 +8959,8 @@ describe("live 2-candle rolling window — target exits", () => {
             partialCloseOrderNotionalExact: "90",
             partialCloseOrderFeeExact: "0",
             partialCloseTriggerTimestamp: series[2]!.timestamp.getTime(),
+            partialCloseReason: "stop" as const,
+            partialClosePauseEligible: true,
             entryFillSource: "live" as const,
             entryOrderId: "seed-entry-long-2",
             positionFraction: 0.5,
@@ -9155,6 +9157,8 @@ describe("live 2-candle rolling window — target exits", () => {
             partialCloseOrderNotionalExact: "90",
             partialCloseOrderFeeExact: "0",
             partialCloseTriggerTimestamp: t1,
+            partialCloseReason: "stop" as const,
+            partialClosePauseEligible: true,
             entryFillSource: "live" as const,
             entryOrderId: "seed-entry-long-2",
             positionFraction: 0.5,
@@ -9399,6 +9403,8 @@ describe("live 2-candle rolling window — target exits", () => {
             partialCloseOrderNotionalExact: "90",
             partialCloseOrderFeeExact: "0",
             partialCloseTriggerTimestamp: series[1]!.timestamp.getTime(),
+            partialCloseReason: "stop" as const,
+            partialClosePauseEligible: true,
             entryFillSource: "live" as const,
             entryOrderId: "seed-entry-A",
             positionFraction: 0.5,
@@ -9423,6 +9429,8 @@ describe("live 2-candle rolling window — target exits", () => {
             partialCloseOrderNotionalExact: "90",
             partialCloseOrderFeeExact: "0",
             partialCloseTriggerTimestamp: series[2]!.timestamp.getTime(),
+            partialCloseReason: "stop" as const,
+            partialClosePauseEligible: true,
             entryFillSource: "live" as const,
             entryOrderId: "seed-entry-B",
             positionFraction: 0.5,
@@ -9619,6 +9627,8 @@ describe("live 2-candle rolling window — target exits", () => {
             partialCloseOrderNotionalExact: "90",
             partialCloseOrderFeeExact: "0",
             partialCloseTriggerTimestamp: series[1]!.timestamp.getTime(),
+            partialCloseReason: "stop" as const,
+            partialClosePauseEligible: true,
             entryFillSource: "live" as const,
             entryOrderId: "seed-entry-A",
             positionFraction: 0.5,
@@ -9643,6 +9653,8 @@ describe("live 2-candle rolling window — target exits", () => {
             partialCloseOrderNotionalExact: "90",
             partialCloseOrderFeeExact: "0",
             partialCloseTriggerTimestamp: series[2]!.timestamp.getTime(),
+            partialCloseReason: "stop" as const,
+            partialClosePauseEligible: true,
             entryFillSource: "live" as const,
             entryOrderId: "seed-entry-B",
             positionFraction: 0.5,
@@ -9862,6 +9874,8 @@ describe("live 2-candle rolling window — target exits", () => {
       partialCloseOrderNotionalExact: "90",
       partialCloseOrderFeeExact: "0",
       partialCloseTriggerTimestamp: triggerTs,
+      partialCloseReason: "stop" as const,
+      partialClosePauseEligible: true,
       entryFillSource: "live" as const,
       entryOrderId,
       positionFraction: 0.5,
@@ -10108,6 +10122,8 @@ describe("live 2-candle rolling window — target exits", () => {
             partialCloseOrderNotionalExact: "90",
             partialCloseOrderFeeExact: "0",
             partialCloseTriggerTimestamp: series[2]!.timestamp.getTime(),
+            partialCloseReason: "stop" as const,
+            partialClosePauseEligible: true,
             entryFillSource: "live" as const,
             entryOrderId: "seed-entry-B",
             positionFraction: 0.5,
@@ -10319,6 +10335,8 @@ describe("live 2-candle rolling window — target exits", () => {
       partialCloseOrderNotionalExact: "90",
       partialCloseOrderFeeExact: "0",
       partialCloseTriggerTimestamp: triggerTs,
+      partialCloseReason: "stop" as const,
+      partialClosePauseEligible: true,
       entryFillSource: "live" as const,
       entryOrderId,
       positionFraction: 0.5,
@@ -10591,6 +10609,8 @@ describe("live 2-candle rolling window — target exits", () => {
       partialCloseOrderNotionalExact: "90",
       partialCloseOrderFeeExact: "0",
       partialCloseTriggerTimestamp: triggerTs,
+      partialCloseReason: "stop" as const,
+      partialClosePauseEligible: true,
       entryFillSource: "live" as const,
       entryOrderId,
       positionFraction: 0.5,
@@ -10885,6 +10905,8 @@ describe("live 2-candle rolling window — target exits", () => {
             partialCloseOrderNotionalExact: "100",
             partialCloseOrderFeeExact: "0",
             partialCloseTriggerTimestamp: series[1]!.timestamp.getTime(),
+            partialCloseReason: "stop" as const,
+            partialClosePauseEligible: true,
             entryFillSource: "live" as const,
             entryOrderId: "seed-entry-long-1",
             positionFraction: 0.5,
@@ -11121,6 +11143,8 @@ describe("live 2-candle rolling window — target exits", () => {
               partialCloseOrderNotionalExact: "100",
               partialCloseOrderFeeExact: "0",
               partialCloseTriggerTimestamp: series[1]!.timestamp.getTime(),
+              partialCloseReason: "stop" as const,
+              partialClosePauseEligible: true,
               entryFillSource: "live" as const,
               entryOrderId: "seed-entry-A",
               positionFraction: 0.5,
@@ -11147,6 +11171,8 @@ describe("live 2-candle rolling window — target exits", () => {
               partialCloseOrderNotionalExact: "100",
               partialCloseOrderFeeExact: "0",
               partialCloseTriggerTimestamp: series[1]!.timestamp.getTime(),
+              partialCloseReason: "stop" as const,
+              partialClosePauseEligible: true,
               entryFillSource: "live" as const,
               entryOrderId: "seed-entry-B",
               positionFraction: 0.5,
@@ -11409,6 +11435,8 @@ describe("live 2-candle rolling window — target exits", () => {
       partialCloseOrderNotionalExact: "100",
       partialCloseOrderFeeExact: "0",
       partialCloseTriggerTimestamp: triggerTs,
+      partialCloseReason: "stop" as const,
+      partialClosePauseEligible: true,
       entryFillSource: "live" as const,
       entryOrderId,
       positionFraction: 0.5,
@@ -11549,12 +11577,17 @@ describe("live 2-candle rolling window — target exits", () => {
     // short drawdown close at T1 would fire one candle early. The
     // due-trigger control (trigger at T1) must still close it.
     const runScenario = async (triggerAfterT1: boolean) => {
+      // Same fetch includes the idle T2 (review 6322993542 #1):
+      // B must stay modeled-open through T1 so its verified T2
+      // completion still evaluates the dependent short exit then.
       const series = [
         candle(100, 100, 100, 100, 0),
         candle(100, 101.5, 98, 100, 1),
+        candle(100, 100, 100, 100, 2),
       ];
-      const triggerTs =
-        series[1]!.timestamp.getTime() + (triggerAfterT1 ? 15 * 60 * 1000 : 0);
+      const triggerTs = triggerAfterT1
+        ? series[2]!.timestamp.getTime()
+        : series[1]!.timestamp.getTime();
       const rig = await ladderLiveRig(series);
       const opts: LadderPaperTradingOptions = {
         ...baseOptions({
@@ -11597,6 +11630,8 @@ describe("live 2-candle rolling window — target exits", () => {
         partialCloseOrderNotionalExact: "100",
         partialCloseOrderFeeExact: "0",
         partialCloseTriggerTimestamp: rungTriggerTs,
+        partialCloseReason: "stop" as const,
+        partialClosePauseEligible: true,
         entryFillSource: "live" as const,
         entryOrderId,
         positionFraction: 0.5,
@@ -11705,19 +11740,22 @@ describe("live 2-candle rolling window — target exits", () => {
       return outcome;
     };
 
-    // Trigger at T2: T1 must evaluate modeled economics only — B's
-    // modeled loss (0.25%) is under the 0.5% limit, so the short
-    // drawdown exit must NOT dispatch on this candle.
+    // Trigger at T2, same fetch: B stays modeled-open through T1
+    // (no modeled stop close, no capital effect — the short
+    // drawdown exit must NOT dispatch on T1), and on T2 the
+    // proactive verified completion (-2, capital 98) books before
+    // the still-held short evaluates its drawdown exit, which
+    // dispatches exactly once with no B replacement sell.
     const future = await runScenario(true);
     expect(future.result.action).toBe("hold");
     expect(future.result.note).toContain("orig-A");
     expect(future.sellSizes).toEqual([]);
-    expect(future.buySizes).toEqual([]);
+    expect(future.buySizes).toEqual(["2"]);
     expect(
       future.recoveryTrades.some(
         (t) => t.side === "short" && t.rungIndex === 1,
       ),
-    ).toBe(false);
+    ).toBe(true);
     expect(
       future.recoveryTrades.some((t) => t.side === "long" && t.rungIndex === 2),
     ).toBe(true);
@@ -11733,14 +11771,14 @@ describe("live 2-candle rolling window — target exits", () => {
   });
 
   it("books a losing max_hold completion without a pause, while a boundary stop still pauses (6322651496 #2)", async () => {
-    // B's outstanding partial order completes at a verified loss
-    // through the proactive path (no modeled close: the candle low
-    // 99.5 never touches the 99 stop). The completion must book
-    // B's ORIGINAL reason + pause eligibility persisted with the
-    // order: max_hold books max_hold with no pause restored on
-    // replay; the boundary-stop control books stop and restores
-    // the configured pause. A also carries the persisted fields so
-    // its checkpoint + recovery-payload round-trips are asserted.
+    // Completions must book the ORIGINAL order's reason + pause
+    // eligibility persisted with the order: the writer-stamped
+    // max_hold scenario (below) books max_hold with no pause; the
+    // seeded boundary-stop control books stop through the
+    // proactive path (no modeled close: the candle low 99.5 never
+    // touches the 99 stop) and restores the configured pause. A
+    // also carries the persisted fields so its checkpoint +
+    // recovery-payload round-trips are asserted.
     const runScenario = async (
       reason: "max_hold" | "stop",
       pauseEligible: boolean,
@@ -11919,19 +11957,131 @@ describe("live 2-candle rolling window — target exits", () => {
       return outcome;
     };
 
-    const maxHold = await runScenario("max_hold", false);
-    expect(maxHold.checkpoint).toEqual({
-      reason: "max_hold",
-      pauseEligible: false,
-    });
-    expect(maxHold.bTrade.exitReason).toBe("max_hold");
-    expect(maxHold.bTrade.pauseEligible).not.toBe(true);
-    // Recovery payload round-trip keeps A's persisted fields.
-    expect(maxHold.aReason).toBe("stop");
-    expect(maxHold.aPauseEligible).toBe(true);
+    // Writer scenario (review 6322993542 #4): a REAL modeled
+    // max_hold exit receives a partial fill — the checkpoint
+    // writer (ladderPartialFieldsAfterFill) must stamp max_hold +
+    // pause-ineligible BEFORE the original order completes. Only
+    // then does completing orig-close book max_hold with no pause.
+    // (The seeded boundary-stop control below keeps runScenario.)
+    const writerSeries = [
+      candle(100, 100, 100, 100, 1),
+      candle(100, 101, 98, 99, 2),
+    ];
+    const writerRig = await ladderLiveRig(writerSeries);
+    const writerOpts: LadderPaperTradingOptions = {
+      ...baseOptions({
+        rungs: 2,
+        stopRatio: 0,
+        targetRatio: 10,
+        gridPauseAfterLossBars: 3,
+        feePct: 0,
+        maxHoldBars: 1,
+      }),
+      isLive: true,
+      maxPositionPct: 50,
+      maxDrawdownPct: 0,
+      productType: "USDT-FUTURES",
+      marginMode: "isolated",
+      forwardOnly: true,
+    };
+    await Effect.runPromise(writerRig.repo.ensureTables());
+    await Effect.runPromise(
+      writerRig.repo.saveLadderState({
+        ...freshLadderState(writerOpts),
+        capital: money(100),
+        peakCapital: money(100),
+        longBase: 100,
+        longRungs: [
+          {
+            rungIndex: 1,
+            side: "long" as const,
+            level: 99,
+            step: 1,
+            filled: true,
+            entryPrice: 100,
+            entryBar: 0,
+            entryTimestamp: writerSeries[0]!.timestamp.getTime(),
+            filledQty: 2,
+            filledQtyExact: "2",
+            entryFillSource: "live" as const,
+            entryOrderId: "seed-entry-B",
+            positionFraction: 0.5,
+          },
+        ],
+        lastTimestamp: writerSeries[0]!.timestamp,
+        updatedAt: writerSeries[0]!.timestamp,
+      }),
+    );
+    const writerSellSizes: string[] = [];
+    const writerAdapter: FuturesExchangeAdapterService = {
+      ...writerRig.adapter,
+      closePosition: (req) => {
+        if (req.side === "sell") writerSellSizes.push(req.size.toString());
+        return Effect.succeed({
+          orderId: "writer-close-1",
+          symbol: req.symbol,
+          side: req.side,
+          productType: req.productType,
+          marginMode: req.marginMode,
+          // First (only) sell: partial 1 of 2 @ 99.
+          filledQty: money(1),
+          filledPrice: money(99),
+          fee: money(0),
+          timestamp: new Date(),
+        });
+      },
+      getOrder: (req) =>
+        req.orderId === "writer-close-1"
+          ? Effect.succeed({
+              orderId: req.orderId,
+              symbol: writerOpts.symbol,
+              side: "sell" as const,
+              status: "Filled",
+              resting: false,
+              filledQty: money(2),
+              filledPrice: money(99),
+              fee: money(0),
+              timestamp: new Date(),
+            })
+          : Effect.succeed(null),
+    };
+    const runWriterIteration = () =>
+      Effect.runPromise(
+        runLadderPaperTradingIteration(writerOpts).pipe(
+          Effect.provideService(PaperTradingRepository, writerRig.repo),
+          Effect.provideService(MarketDataGateway, writerRig.gateway),
+          Effect.provideService(RiskGuard, writerRig.riskGuard),
+          Effect.provideService(FuturesExchangeAdapter, writerAdapter),
+        ),
+      );
+    const writerFirst = await runWriterIteration();
+    expect(writerFirst.action).toBe("hold");
+    expect(writerFirst.bookingStatus).toBe("unbooked");
+    expect(writerSellSizes).toEqual(["2"]);
+    // Reload the SQLite checkpoint the WRITER persisted.
+    const writerLoaded = await Effect.runPromise(
+      writerRig.repo.getLadderState("bybit", "TEST", "15m"),
+    );
+    const writerRung = writerLoaded!.longRungs.find((r) => r.rungIndex === 1)!;
+    expect(writerRung.partialCloseOrderId).toBe("writer-close-1");
+    expect(writerRung.partialCloseReason).toBe("max_hold");
+    expect(writerRung.partialClosePauseEligible).toBe(false);
+    // Completing the original order books it with NO replacement.
+    await runWriterIteration();
+    expect(writerSellSizes).toEqual(["2"]);
+    const writerTrade = writerRig.db
+      .query(
+        "SELECT exit_reason AS r, pnl AS p FROM ladder_paper_trades WHERE rung_index = 1",
+      )
+      .get() as { r: string; p: number } | null;
+    expect(writerTrade?.r).toBe("max_hold");
+    expect(writerTrade?.p).toBeCloseTo(-2, 10);
+    const writerState = await Effect.runPromise(
+      writerRig.repo.getLadderState("bybit", "TEST", "15m"),
+    );
     // Losing max-hold completion starts NO pause.
-    expect(maxHold.paused).toBe(0);
-    maxHold.db.close();
+    expect(writerState!.paused).toBe(0);
+    writerRig.db.close();
 
     const boundaryStop = await runScenario("stop", true);
     expect(boundaryStop.checkpoint).toEqual({
@@ -12083,6 +12233,305 @@ describe("live 2-candle rolling window — target exits", () => {
     syntheticStop.db.close();
   });
 
+  it("books a no-replacement completion with the ORIGINAL stop reason and pause, not the retry candle's target (6322993542 #3)", async () => {
+    // Phase 1: the combined boundary stop partially fills rung 2
+    // (writer stamps stop + pause-eligible). Phase 2: rung 1 is
+    // booked, the recalculated stop misses T1, and T2 touches
+    // rung 2's TARGET — a modeled target close. The original
+    // order completing the remainder must book as the original
+    // stop with its loss pause, never as a pauseless target.
+    const series = [candle(100, 100, 100, 100, 0), candle(98, 98, 96.5, 97, 1)];
+    const rig = await ladderLiveRig(series);
+    const opts: LadderPaperTradingOptions = {
+      ...baseOptions({
+        rungs: 2,
+        stopRatio: 2,
+        targetRatio: 1,
+        gridPauseAfterLossBars: 3,
+        feePct: 0,
+      }),
+      isLive: true,
+      maxPositionPct: 50,
+      productType: "USDT-FUTURES",
+      marginMode: "isolated",
+      forwardOnly: true,
+    };
+    await Effect.runPromise(rig.repo.ensureTables());
+    await Effect.runPromise(
+      rig.repo.saveLadderState({
+        ...freshLadderState(opts),
+        capital: money(100),
+        peakCapital: money(100),
+        longBase: 100,
+        longRungs: [
+          {
+            rungIndex: 1,
+            side: "long" as const,
+            level: 99,
+            step: 1,
+            filled: true,
+            entryPrice: 99,
+            entryBar: 0,
+            entryTimestamp: 0,
+            filledQty: 2,
+            filledQtyExact: "2",
+            entryFillSource: "live" as const,
+            entryOrderId: "seed-entry-long-1",
+            positionFraction: 0.5,
+          },
+          {
+            rungIndex: 2,
+            side: "long" as const,
+            level: 98,
+            step: 1,
+            filled: true,
+            entryPrice: 98,
+            entryBar: 0,
+            entryTimestamp: 0,
+            filledQty: 2,
+            filledQtyExact: "2",
+            entryFillSource: "live" as const,
+            entryOrderId: "seed-entry-long-2",
+            positionFraction: 0.5,
+          },
+        ],
+        lastTimestamp: null,
+        updatedAt: series[0]!.timestamp,
+      }),
+    );
+    const sellSizes: string[] = [];
+    let sellCalls = 0;
+    const adapter: FuturesExchangeAdapterService = {
+      ...rig.adapter,
+      closePosition: (req) => {
+        if (req.side !== "sell") {
+          return rig.adapter.closePosition(req);
+        }
+        sellCalls += 1;
+        sellSizes.push(req.size.toString());
+        return Effect.succeed({
+          orderId: sellCalls === 1 ? "sibling-close-1" : "orig-close-2",
+          symbol: req.symbol,
+          side: req.side,
+          productType: req.productType,
+          marginMode: req.marginMode,
+          filledQty: sellCalls === 1 ? req.size : money(1),
+          filledPrice: money(sellCalls === 1 ? 97 : 90),
+          fee: money(0),
+          timestamp: new Date(),
+        });
+      },
+      // Rung 2's original order filled its remainder after the
+      // checkpoint: cumulative 2 @ 95 (delta 1 @ 100), terminal.
+      getOrder: (req) =>
+        req.orderId === "orig-close-2"
+          ? Effect.succeed({
+              orderId: req.orderId,
+              symbol: opts.symbol,
+              side: "sell" as const,
+              status: "Filled",
+              resting: false,
+              filledQty: money(2),
+              filledPrice: money(95),
+              fee: money(0),
+              timestamp: new Date(),
+            })
+          : Effect.succeed(null),
+    };
+    const runIteration = () =>
+      Effect.runPromise(
+        runLadderPaperTradingIteration(opts).pipe(
+          Effect.provideService(PaperTradingRepository, rig.repo),
+          Effect.provideService(MarketDataGateway, rig.gateway),
+          Effect.provideService(RiskGuard, rig.riskGuard),
+          Effect.provideService(FuturesExchangeAdapter, adapter),
+        ),
+      );
+    const first = await runIteration();
+    expect(first.action).toBe("hold");
+    expect(first.bookingStatus).toBe("unbooked");
+    expect(sellSizes).toEqual(["2", "2"]);
+    const savedAfterPartial = await Effect.runPromise(
+      rig.repo.getLadderState(opts.exchange, opts.symbol, opts.timeframe),
+    );
+    const partialRung2 = savedAfterPartial?.longRungs.find(
+      (r) => r.rungIndex === 2,
+    );
+    // The writer stamped the boundary-stop metadata on phase 1.
+    expect(partialRung2?.partialCloseOrderId).toBe("orig-close-2");
+    expect(partialRung2?.partialCloseReason).toBe("stop");
+    expect(partialRung2?.partialClosePauseEligible).toBe(true);
+    // Retry candle touches rung 2's target (98 + 1*1 = 99).
+    series.push(candle(99, 100, 98.5, 99.5, 2));
+    await runIteration();
+    // No replacement sell for the completed original order.
+    expect(sellSizes).toEqual(["2", "2"]);
+    const trade = rig.db
+      .query(
+        "SELECT exit_reason AS r, pnl AS p FROM ladder_paper_trades WHERE side = 'long' AND rung_index = 2",
+      )
+      .get() as { r: string; p: number } | null;
+    // ORIGINAL stop reason, not the retry's target.
+    expect(trade?.r).toBe("stop");
+    expect(trade?.p).toBeCloseTo(-6, 10);
+    const saved = await Effect.runPromise(
+      rig.repo.getLadderState(opts.exchange, opts.symbol, opts.timeframe),
+    );
+    // The original stop's loss pause is restored.
+    expect(saved!.paused).toBeGreaterThan(0);
+    rig.db.close();
+  });
+
+  it("keeps an incomplete outstanding-order snapshot pending instead of inventing a stop (6322993542 #2)", async () => {
+    // The long rung's outstanding order has a trigger stamp but
+    // NO partialCloseReason/partialClosePauseEligible (incomplete
+    // snapshot — the writer always stamps both). It must stay
+    // pending with NO lookup, NO synthetic stop booking and NO
+    // replacement, while the independent short stop (a rung with
+    // no outstanding order, valid without any stamp) dispatches.
+    const series = [
+      candle(100, 100, 100, 100, 0),
+      candle(100, 103, 99.5, 100, 1),
+    ];
+    const rig = await ladderLiveRig(series);
+    const opts: LadderPaperTradingOptions = {
+      ...baseOptions({
+        rungs: 1,
+        stopRatio: 1,
+        targetRatio: 10,
+        gridPauseAfterLossBars: 3,
+        feePct: 0,
+      }),
+      isLive: true,
+      maxPositionPct: 50,
+      maxDrawdownPct: 0,
+      productType: "USDT-FUTURES",
+      marginMode: "isolated",
+      forwardOnly: true,
+    };
+    await Effect.runPromise(rig.repo.ensureTables());
+    await Effect.runPromise(
+      rig.repo.saveLadderState({
+        ...freshLadderState(opts),
+        capital: money(100),
+        peakCapital: money(100),
+        longBase: 100,
+        longRungs: [
+          {
+            rungIndex: 1,
+            side: "long" as const,
+            level: 99,
+            step: 1,
+            filled: true,
+            entryPrice: 100,
+            entryBar: 0,
+            entryTimestamp: 0,
+            filledQty: 2,
+            filledQtyExact: "2",
+            remainingQtyExact: "1",
+            partialExitQtyExact: "1",
+            partialExitComponentExact: "0",
+            partialExitFeeExact: "0",
+            partialCloseOrderId: "orig-B",
+            partialCloseOrderQtyExact: "1",
+            partialCloseOrderNotionalExact: "100",
+            partialCloseOrderFeeExact: "0",
+            partialCloseTriggerTimestamp: series[1]!.timestamp.getTime(),
+            entryFillSource: "live" as const,
+            entryOrderId: "seed-entry-long-1",
+            positionFraction: 0.5,
+          },
+        ],
+        shortBase: 100,
+        shortRungs: [
+          {
+            rungIndex: 1,
+            side: "short" as const,
+            level: 101,
+            step: 1,
+            filled: true,
+            entryPrice: 101,
+            entryBar: 0,
+            entryTimestamp: 0,
+            filledQty: 2,
+            filledQtyExact: "2",
+            entryFillSource: "live" as const,
+            entryOrderId: "seed-entry-short-1",
+            positionFraction: 0.5,
+          },
+        ],
+        lastTimestamp: series[0]!.timestamp,
+        updatedAt: series[0]!.timestamp,
+      }),
+    );
+    const sellSizes: string[] = [];
+    const buySizes: string[] = [];
+    const lookups: string[] = [];
+    const adapter: FuturesExchangeAdapterService = {
+      ...rig.adapter,
+      closePosition: (req) => {
+        if (req.side === "buy") buySizes.push(req.size.toString());
+        else sellSizes.push(req.size.toString());
+        return Effect.succeed({
+          orderId: req.side === "buy" ? "short-close-1" : "unexpected-sell",
+          symbol: req.symbol,
+          side: req.side,
+          productType: req.productType,
+          marginMode: req.marginMode,
+          filledQty: req.size,
+          filledPrice: money(100),
+          fee: money(0),
+          timestamp: new Date(),
+        });
+      },
+      getOrder: (req) => {
+        lookups.push(req.orderId);
+        return Effect.succeed({
+          orderId: req.orderId,
+          symbol: opts.symbol,
+          side: "sell" as const,
+          status: "Filled",
+          resting: false,
+          filledQty: money(2),
+          filledPrice: money(99),
+          fee: money(0),
+          timestamp: new Date(),
+        });
+      },
+    };
+    const result = await Effect.runPromise(
+      runLadderPaperTradingIteration(opts).pipe(
+        Effect.provideService(PaperTradingRepository, rig.repo),
+        Effect.provideService(MarketDataGateway, rig.gateway),
+        Effect.provideService(RiskGuard, rig.riskGuard),
+        Effect.provideService(FuturesExchangeAdapter, adapter),
+      ),
+    );
+    expect(result.action).toBe("hold");
+    expect(result.bookingStatus).toBe("unbooked");
+    expect(result.note).toContain("orig-B");
+    expect(result.note).toContain("incomplete partial-close metadata");
+    // Gated before any venue lookup; no invented-stop synthetic
+    // booking and no replacement sell for the long rung.
+    expect(lookups).toEqual([]);
+    expect(sellSizes).toEqual([]);
+    const longTrades = rig.db
+      .query(
+        "SELECT COUNT(*) AS n FROM ladder_paper_trades WHERE side = 'long' AND rung_index = 1",
+      )
+      .get() as { n: number };
+    expect(longTrades.n).toBe(0);
+    // Independent short stop still dispatched exactly once.
+    expect(buySizes).toEqual(["2"]);
+    const saved = await Effect.runPromise(
+      rig.repo.getLadderState(opts.exchange, opts.symbol, opts.timeframe),
+    );
+    const rung = saved?.longRungs.find((r) => r.rungIndex === 1);
+    expect(rung?.filled).toBe(true);
+    expect(rung?.partialCloseOrderId).toBe("orig-B");
+    rig.db.close();
+  });
+
   it("preserves a persisted kill-switch engagement in the mixed unretained case (6322651496 #3)", async () => {
     // Rung 1's modeled close partially fills and its checkpoint
     // save fails while the FIRST engage succeeds (engaged=1
@@ -12092,9 +12541,12 @@ describe("live 2-candle rolling window — target exits", () => {
     // through onConfirmedExit — its recovery insert fails with no
     // engagement attempted for it. The unretained map therefore
     // holds {part-close-1: engaged, orig-2: undefined}: the outer
-    // handler must report ENGAGED with BOTH order ids and must not
-    // attempt a second engage — a failed second (reason-update)
-    // write cannot undo the first.
+    // handler must report ENGAGED with BOTH order ids. Review
+    // 6322993542 #5: it now attempts ONE idempotent re-engage with
+    // the combined reason (naming both orders) so the durable
+    // restart reason is complete; the mock's second engage FAILS
+    // here, which must still report ENGAGED (halt persisted) —
+    // never a false ENGAGE FAILED (6322651496 #3).
     const series = [candle(100, 100, 100, 100, 0), candle(98, 98, 96.5, 97, 1)];
     const { rig, opts } = await seedTwoLongPartialRig(series, "2");
     // Rung 2 becomes a standalone partial rung whose original order
@@ -12118,6 +12570,8 @@ describe("live 2-candle rolling window — target exits", () => {
                 partialCloseOrderNotionalExact: "94",
                 partialCloseOrderFeeExact: "0",
                 partialCloseTriggerTimestamp: series[1]!.timestamp.getTime(),
+                partialCloseReason: "stop" as const,
+                partialClosePauseEligible: true,
               }
             : r,
         ),
@@ -12212,8 +12666,10 @@ describe("live 2-candle rolling window — target exits", () => {
     );
     expect(result.action).toBe("hold");
     expect(result.bookingStatus).toBe("unbooked");
-    // Both orders identified, engagement reported as persisted,
-    // and exactly ONE engage attempt (the checkpoint's) was made.
+    // Both orders identified, engagement reported as persisted:
+    // the checkpoint's engage plus ONE combined-reason re-engage
+    // (which fails in this mock) — still ENGAGED, never the false
+    // "restart may read disengaged" warning.
     expect(result.note).toContain("part-close-1");
     expect(result.note).toContain("orig-2");
     expect(result.note).toContain("KILL SWITCH ENGAGED:");
@@ -12221,8 +12677,10 @@ describe("live 2-candle rolling window — target exits", () => {
     expect(result.note).not.toContain(
       "a restart may read the switch as disengaged",
     );
-    expect(engageAttempts).toHaveLength(1);
+    expect(engageAttempts).toHaveLength(2);
     expect(engageAttempts[0]).toContain("part-close-1");
+    expect(engageAttempts[1]).toContain("part-close-1");
+    expect(engageAttempts[1]).toContain("orig-2");
     rig.db.close();
   });
 
@@ -12282,6 +12740,8 @@ describe("live 2-candle rolling window — target exits", () => {
             partialCloseOrderNotionalExact: "90",
             partialCloseOrderFeeExact: "0",
             partialCloseTriggerTimestamp: series[1]!.timestamp.getTime(),
+            partialCloseReason: "stop" as const,
+            partialClosePauseEligible: true,
             entryFillSource: "live" as const,
             entryOrderId: "seed-entry-B",
             positionFraction: 0.5,
@@ -12319,6 +12779,8 @@ describe("live 2-candle rolling window — target exits", () => {
             partialCloseOrderNotionalExact: "90",
             partialCloseOrderFeeExact: "0",
             partialCloseTriggerTimestamp: series[1]!.timestamp.getTime(),
+            partialCloseReason: "stop" as const,
+            partialClosePauseEligible: true,
             entryFillSource: "live" as const,
             entryOrderId: "seed-entry-A",
             positionFraction: 0.5,
@@ -12502,6 +12964,8 @@ describe("live 2-candle rolling window — target exits", () => {
             partialCloseOrderNotionalExact: "100",
             partialCloseOrderFeeExact: "0",
             partialCloseTriggerTimestamp: series[1]!.timestamp.getTime(),
+            partialCloseReason: "stop" as const,
+            partialClosePauseEligible: true,
             entryFillSource: "live" as const,
             entryOrderId: "seed-entry-long-1",
             positionFraction: 0.5,
@@ -12684,6 +13148,8 @@ describe("live 2-candle rolling window — target exits", () => {
               partialCloseOrderNotionalExact: "90",
               partialCloseOrderFeeExact: "0",
               partialCloseTriggerTimestamp: series[1]!.timestamp.getTime(),
+              partialCloseReason: "stop" as const,
+              partialClosePauseEligible: true,
               entryFillSource: "live" as const,
               entryOrderId: "seed-entry-A",
               positionFraction: 0.5,
@@ -12865,6 +13331,10 @@ describe("live 2-candle rolling window — target exits", () => {
             partialCloseOrderQtyExact: "1",
             partialCloseOrderNotionalExact: "90",
             partialCloseOrderFeeExact: "0",
+            // Writer-stamped metadata present: only the trigger
+            // stamp is missing, isolating that gate (6320924732 #5).
+            partialCloseReason: "stop" as const,
+            partialClosePauseEligible: true,
             entryFillSource: "live" as const,
             entryOrderId: "seed-entry-long-2",
             positionFraction: 0.5,
@@ -13026,6 +13496,8 @@ describe("live 2-candle rolling window — target exits", () => {
             partialCloseOrderNotionalExact: "90",
             partialCloseOrderFeeExact: "0",
             partialCloseTriggerTimestamp: 8640000000000001,
+            partialCloseReason: "stop" as const,
+            partialClosePauseEligible: true,
           },
         ],
         shortRungs: [],

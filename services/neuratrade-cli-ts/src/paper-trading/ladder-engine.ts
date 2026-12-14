@@ -305,7 +305,10 @@ export interface LadderCloseEvent {
   readonly side: "long" | "short";
   readonly entryPrice: number;
   readonly exitPrice: number;
-  readonly reason: "target" | "stop" | "liquidation" | "max_hold";
+  // Mutable (like closedTimestamp below): the live executor
+  // restamps a no-replacement completion to the ORIGINAL order's
+  // reason before booking (review 6322993542 #3).
+  reason: "target" | "stop" | "liquidation" | "max_hold";
   readonly capitalBefore: string;
   readonly capitalAfter: string;
   readonly pnl: string;
@@ -1121,28 +1124,29 @@ interface LadderVerifiedTerminalClose {
   readonly exitPrice?: number;
   /** Original exit reason of the outstanding order (review
    *  6322651496 #2): the proactive completion books THIS reason, not
-   *  a hardcoded `stop`. Undefined on legacy evidence (stop). */
+   *  a hardcoded `stop`. Undefined only on an incomplete snapshot,
+   *  which applyDueVerifiedTerminalCloses never books (review
+   *  6322993542 #2). */
   readonly exitReason?: LadderCloseEvent["reason"];
   /** Pause eligibility of the original exit (review 6322651496 #2):
    *  only a pausing risk exit restores a pause on completion.
-   *  Undefined on legacy evidence (eligible, as before). */
+   *  Undefined only on an incomplete snapshot (see exitReason). */
   readonly pauseEligible?: boolean;
 }
 
 /** Original-order reason + pause eligibility for a modeled close's
  *  verified completion (review 6322651496 #2): the outstanding
- *  order's snapshot wins over this modeled close's own stamp; the
- *  modeled reason/stamp are the fallback for evidence without the
- *  snapshot. Extracted to keep the verified-close computation's
- *  branch count flat. */
+ *  order's snapshot stamped onto the modeled close (closeRung
+ *  copies both fields from the rung). Review 6322993542 #2 removes
+ *  the modeled-reason fallback: an incomplete snapshot yields
+ *  undefined here and is never proactively booked. Extracted to
+ *  keep the verified-close computation's branch count flat. */
 function verifiedCloseEligibilityFromClose(
   close: LadderCloseEvent,
 ): Pick<LadderVerifiedTerminalClose, "exitReason" | "pauseEligible"> {
   return {
-    exitReason: close.partialCloseReason ?? close.reason,
-    pauseEligible:
-      close.partialClosePauseEligible ??
-      (close.pauseAfterLoss === true ? true : undefined),
+    exitReason: close.partialCloseReason,
+    pauseEligible: close.partialClosePauseEligible,
   };
 }
 
@@ -1156,6 +1160,27 @@ function rungCloseIsPending(
     ctx.pendingCloseLifetimes?.some((pending) =>
       rungMatchesCloseLifetime(rung, pending),
     ) ?? false
+  );
+}
+
+/** True when this rung's provenance includes a venue-proven terminal
+ *  completion whose trigger candle is still in the future of this
+ *  modeled candle (reviews 6322651496 #1, 6322993542 #1): the rung
+ *  must stay modeled-open until the trigger candle — neither its
+ *  verified economics nor an ordinary modeled exit may close it
+ *  earlier, or a dependent exit on a later candle in the same batch
+ *  can miss the capital effect entirely. */
+function rungHasFutureVerifiedTerminalClose(
+  ctx: LadderBarContext,
+  rung: LadderPaperRungState,
+): boolean {
+  const verified = ctx.verifiedTerminalCloses?.find((candidate) =>
+    rungMatchesCloseLifetime(rung, candidate),
+  );
+  return (
+    verified !== undefined &&
+    isRepresentableEpochMs(verified.triggerTimestamp) &&
+    verified.triggerTimestamp > ctx.candle.timestamp.getTime()
   );
 }
 
@@ -1179,11 +1204,11 @@ function rungVerifiedTerminalClose(
   // ladder's drawdown check closes one candle early. A missing/
   // unrepresentable trigger keeps the legacy behavior (component
   // applies at the modeled close, funding to the modeled candle).
-  if (
-    verified !== undefined &&
-    isRepresentableEpochMs(verified.triggerTimestamp) &&
-    verified.triggerTimestamp > ctx.candle.timestamp.getTime()
-  ) {
+  // Review 6322993542 #1 extends the gate to the modeled exit
+  // itself (see rungHasFutureVerifiedTerminalClose callers): the
+  // ordinary stop/target/max-hold paths must also leave the rung
+  // modeled-open until T2.
+  if (rungHasFutureVerifiedTerminalClose(ctx, rung)) {
     return undefined;
   }
   return verified;
@@ -1232,13 +1257,24 @@ function applyDueVerifiedTerminalCloses(ctx: LadderBarContext): void {
     );
     if (rung === undefined) continue;
     if (rungCloseIsPending(ctx, rung)) continue;
+    // Incomplete original-order snapshot (review 6322993542 #2):
+    // a proven completion whose persisted reason/pause eligibility
+    // is missing must never book as an invented pausing stop — the
+    // rung stays held for reconciliation (the writer stamps both
+    // fields for every outstanding order it persists).
+    if (
+      verified.exitReason === undefined ||
+      verified.pauseEligible === undefined
+    ) {
+      continue;
+    }
     closeRung(
       ctx.w,
       rung,
       verified.exitPrice ?? rung.entryPrice,
       // The ORIGINAL exit reason (review 6322651496 #2): a losing
       // max-hold completion books as max_hold, never a hardcoded stop.
-      verified.exitReason ?? "stop",
+      verified.exitReason,
       ctx.opts,
       ctx.events,
       new Date(triggerTimestamp),
@@ -1250,10 +1286,9 @@ function applyDueVerifiedTerminalCloses(ctx: LadderBarContext): void {
     // replay would have inserted for this completion): pause stamp
     // only when the original exit was pause-eligible (review
     // 6322651496 #2) — a boundary stop restores its pause, a losing
-    // max-hold/target completion does not. Legacy evidence without
-    // the flag keeps the previous eligible default.
+    // max-hold/target completion does not.
     const emitted = ctx.events.closes[ctx.events.closes.length - 1];
-    if (emitted !== undefined && (verified.pauseEligible ?? true)) {
+    if (emitted !== undefined && verified.pauseEligible) {
       emitted.pauseAfterLoss = true;
     }
     setSideRungs(
@@ -1557,7 +1592,17 @@ function applyLadderRiskExit(
 ): void {
   const { w, opts, events } = ctx;
   const closesBefore = events.closes.length;
+  // Future-trigger completions stay modeled-open (review
+  // 6322993542 #1): emitting no close for them here keeps their
+  // (withheld) capital effects out of this candle and leaves the
+  // rung for applyDueVerifiedTerminalCloses on its trigger candle,
+  // where a dependent exit on the other side still evaluates
+  // against the verified loss in the same batch.
+  const deferred = exit.closeRungs.filter((rung) =>
+    rungHasFutureVerifiedTerminalClose(ctx, rung),
+  );
   for (const rung of exit.closeRungs) {
+    if (deferred.includes(rung)) continue;
     const verified = rungVerifiedTerminalClose(ctx, rung);
     closeRung(
       w,
@@ -1628,22 +1673,30 @@ function applyLadderRiskExit(
     (rung) =>
       rung.filled && rung.entryTimestamp > ctx.candle.timestamp.getTime(),
   );
+  // Deferred future-trigger rungs survive a full-side reset too
+  // (review 6322993542 #1) — only non-deferred closes leave state.
+  const preserved = [
+    ...preservedFuture,
+    ...deferred.filter((rung) => !preservedFuture.includes(rung)),
+  ].sort((a, b) => a.rungIndex - b.rungIndex);
   const resetSidePreservingFuture = (): void => {
-    setSideRungs(w, side, [...preservedFuture]);
-    if (preservedFuture.length === 0) setSideBase(w, side, 0);
+    setSideRungs(w, side, [...preserved]);
+    if (preserved.length === 0) setSideBase(w, side, 0);
   };
   if (exit.resetAll) {
     resetSidePreservingFuture();
     applyLossPause();
     return;
   }
-  const survivors = filled.filter((rung) => !exit.closeRungs.includes(rung));
+  const survivors = filled.filter(
+    (rung) => !exit.closeRungs.includes(rung) || deferred.includes(rung),
+  );
   if (survivors.length === 0) {
     resetSidePreservingFuture();
     applyLossPause();
   } else {
     const merged = [...survivors];
-    for (const rung of preservedFuture) {
+    for (const rung of preserved) {
       if (!merged.includes(rung)) merged.push(rung);
     }
     merged.sort((a, b) => a.rungIndex - b.rungIndex);
@@ -1675,6 +1728,19 @@ function enteredOnCurrentBar(
     : rung.entryBar >= currentBarIndex;
 }
 
+/** Rungs that must not exit-evaluate on this candle: future-lifetime
+ *  replacements (review 6314609318 #5) and rungs whose verified
+ *  completion triggers on a later candle (review 6322993542 #1). */
+function ladderRungExitDeferredOnCandle(
+  ctx: LadderBarContext,
+  rung: LadderPaperRungState,
+): boolean {
+  return (
+    rung.entryTimestamp > ctx.candle.timestamp.getTime() ||
+    rungHasFutureVerifiedTerminalClose(ctx, rung)
+  );
+}
+
 function closeLadderTargets(ctx: LadderBarContext, side: LadderSide): void {
   const { w, candle, opts, events } = ctx;
   const rungs = sideRungs(w, side);
@@ -1685,12 +1751,11 @@ function closeLadderTargets(ctx: LadderBarContext, side: LadderSide): void {
       stillOpen.push(rung);
       continue;
     }
-    // Future-lifetime rung (review 6314609318 #5): filled AFTER this
-    // candle (a replacement restored by recovery replay while the
-    // cursor re-evaluates the earlier candle). It did not exist on
-    // this bar, so neither its target nor its max-hold may evaluate
-    // here; preserve it untouched in state.
-    if (rung.entryTimestamp > candle.timestamp.getTime()) {
+    // Deferred rung (ladderRungExitDeferredOnCandle): a
+    // future-lifetime replacement did not exist on this bar, and a
+    // future-trigger verified completion stays modeled-open until
+    // its trigger candle — neither target nor max-hold evaluates.
+    if (ladderRungExitDeferredOnCandle(ctx, rung)) {
       stillOpen.push(rung);
       continue;
     }
@@ -3739,6 +3804,27 @@ function ladderFillWithDelta(
   return deltaFill;
 }
 
+/** Completeness of a persisted partial-close order snapshot
+ *  (review 6322993542 #2): the writer
+ *  (ladderPartialFieldsAfterFill) always stamps BOTH the reason and
+ *  pause eligibility with any outstanding order it persists, and
+ *  the merge base persisted no partial orders — so an outstanding
+ *  order ID with either field missing is an incomplete snapshot
+ *  that must stay pending for reconciliation, never book as an
+ *  invented stop. Rungs with no outstanding order are valid
+ *  without the stamp. */
+function ladderPartialOrderMetaComplete(owner: {
+  readonly partialCloseOrderId?: string;
+  readonly partialCloseReason?: LadderPaperRungState["partialCloseReason"];
+  readonly partialClosePauseEligible?: boolean;
+}): boolean {
+  return (
+    owner.partialCloseOrderId === undefined ||
+    (owner.partialCloseReason !== undefined &&
+      owner.partialClosePauseEligible !== undefined)
+  );
+}
+
 /** Synthetic close event for a persisted partial rung (review
  *  6320349617 #5): carries the rung's partial-exit evidence and
  *  outstanding-order snapshot exactly as a modeled close would, sized
@@ -3746,7 +3832,10 @@ function ladderFillWithDelta(
  *  chain value at the insertion point and the modeled PnL is zero
  *  (capitalAfter == capitalBefore): the rung was NOT modeled closed,
  *  so final live reconciliation must add the confirmed delta PnL on
- *  top of the modeled capital, never restate a modeled amount. */
+ *  top of the modeled capital, never restate a modeled amount.
+ *  Returns undefined for an incomplete outstanding-order snapshot
+ *  (review 6322993542 #2) — callers hold the rung pending instead
+ *  of booking an invented stop. */
 function ladderCloseFromPartialRung(
   rung: LadderPaperRungState,
   options: LadderPaperTradingOptions,
@@ -3754,15 +3843,17 @@ function ladderCloseFromPartialRung(
   capitalBeforeModel: Decimal,
   exitPrice: number,
   remainingQty: Decimal,
-): LadderCloseEvent {
+): LadderCloseEvent | undefined {
+  if (!ladderPartialOrderMetaComplete(rung)) return undefined;
   return {
     rungIndex: rung.rungIndex,
     side: rung.side,
     entryPrice: rung.entryPrice,
     exitPrice,
     // Original exit reason (review 6322651496 #2): the outstanding
-    // order's own trigger reason from the rung snapshot; legacy
-    // rungs without it keep the previous stop restatement.
+    // order's own trigger reason from the rung snapshot. The stop
+    // default below is reachable only for a rung with NO
+    // outstanding order (meta-incomplete snapshots returned above).
     reason: rung.partialCloseReason ?? "stop",
     capitalBefore: capitalBeforeModel.toString(),
     capitalAfter: capitalBeforeModel.toString(),
@@ -3786,7 +3877,8 @@ function ladderCloseFromPartialRung(
     entryOrderId: rung.entryOrderId,
     positionFraction: rungPositionFraction(rung, options),
     // Pause stamp only when the original exit was pause-eligible
-    // (review 6322651496 #2); legacy rungs keep the eligible default.
+    // (review 6322651496 #2); the eligible default is reachable
+    // only for a rung with NO outstanding order (see the guard).
     pauseAfterLoss: rung.partialClosePauseEligible ?? true,
   };
 }
@@ -3882,6 +3974,35 @@ function reconcileModeledStandaloneRung(
   });
 }
 
+/** Pending outcome for an incomplete outstanding-order snapshot
+ *  (review 6322993542 #2, extracted for complexity): the writer
+ *  stamps reason + pause eligibility with every outstanding order,
+ *  so a missing field means this snapshot can never book as the
+ *  original exit — hold pending for reconciliation, in both the
+ *  modeled-close and standalone branches, rather than defaulting
+ *  to stop/pause-eligible. Undefined when the snapshot is complete. */
+function incompletePartialMetaOutcome(
+  rung: LadderPaperRungState,
+  modeledClose: LadderCloseEvent | undefined,
+):
+  | {
+      readonly holdNote: string;
+      readonly terminalKind: "pending";
+      readonly terminalReason: string;
+    }
+  | undefined {
+  if (ladderPartialOrderMetaComplete(rung)) return undefined;
+  const holdNote = `outstanding partial close order ${rung.partialCloseOrderId} for ${rung.side} rung ${rung.rungIndex} has incomplete partial-close metadata (partialCloseReason/partialClosePauseEligible) in persisted state — rung held pending for reconciliation with pending marker and cursor unchanged, no replacement submitted`;
+  if (modeledClose !== undefined) {
+    modeledClose.carriedReconcileFailure = holdNote;
+  }
+  return {
+    holdNote,
+    terminalKind: "pending" as const,
+    terminalReason: holdNote,
+  };
+}
+
 /** One rung of reconcileStandaloneOutstandingPartials (extracted for
  *  complexity): reconciles/folds/books this rung's outstanding order
  *  as documented there, or returns the hold note that blocks commit. */
@@ -3913,6 +4034,8 @@ function reconcileStandalonePartialRung(
     // the modeled close disappears there. Skipping on modeled-close
     // presence alone lost exactly that disappearing-close case.
     const modeledClose = closes.find((c) => rungMatchesCloseLifetime(rung, c));
+    const incompleteMeta = incompletePartialMetaOutcome(rung, modeledClose);
+    if (incompleteMeta !== undefined) return incompleteMeta;
     if (modeledClose !== undefined) {
       return yield* reconcileModeledStandaloneRung(
         rung,
@@ -3948,6 +4071,9 @@ function reconcileStandalonePartialRung(
     // This order's OWN triggering candle (review 6319523445 #2),
     // validated representable above (review 6320924732 #5/#6).
     const syntheticClosedTimestamp = rung.partialCloseTriggerTimestamp;
+    // Non-null: the incomplete-meta gate above already returned
+    // pending for every snapshot ladderCloseFromPartialRung
+    // refuses (review 6322993542 #2).
     const probe = ladderCloseFromPartialRung(
       rung,
       options,
@@ -3955,7 +4081,7 @@ function reconcileStandalonePartialRung(
       snapshot.capital,
       rung.entryPrice,
       remaining,
-    );
+    )!;
     const reconciled = yield* reconcileOutstandingPartialClose(
       probe,
       options,
@@ -4048,15 +4174,17 @@ function reconcileStandalonePartialRung(
         ? delta.notional.div(delta.qty)
         : money(rung.entryPrice),
     );
+    // Non-null: same incomplete-meta gate as the probe above.
+    const syntheticBase = ladderCloseFromPartialRung(
+      rung,
+      options,
+      closedTimestamp,
+      chainBefore,
+      toNumber(weightedExit),
+      remaining,
+    )!;
     const synthetic = {
-      ...ladderCloseFromPartialRung(
-        rung,
-        options,
-        closedTimestamp,
-        chainBefore,
-        toNumber(weightedExit),
-        remaining,
-      ),
+      ...syntheticBase,
       carriedReconciledDelta: delta,
     };
     wList.splice(wAt, 1);
@@ -4341,15 +4469,20 @@ function applyOneStandaloneOutcome(
       ? delta.notional.div(delta.qty)
       : money(rung.entryPrice),
   );
+  const syntheticBase = ladderCloseFromPartialRung(
+    rung,
+    options,
+    closedTimestamp,
+    chainBefore,
+    toNumber(weightedExit),
+    remaining,
+  );
+  // Incomplete snapshot (review 6322993542 #2): no synthetic close
+  // is inserted — the rung stays in working state for the next
+  // reconciliation sweep instead of booking an invented stop.
+  if (syntheticBase === undefined) return;
   const synthetic = {
-    ...ladderCloseFromPartialRung(
-      rung,
-      options,
-      closedTimestamp,
-      chainBefore,
-      toNumber(weightedExit),
-      remaining,
-    ),
+    ...syntheticBase,
     carriedReconciledDelta: delta,
   };
   wList.splice(wAt, 1);
@@ -4744,6 +4877,26 @@ function executeLadderCloseStep(
       const triggerFailure = ladderCompletionTimestampFailure(close);
       if (triggerFailure !== undefined) {
         return { kind: "pending", reason: triggerFailure } as const;
+      }
+      // No-replacement completions book the ORIGINAL order's reason
+      // + pause eligibility (review 6322993542 #3), like the
+      // synthetic path — never the retry candle's modeled reason
+      // (a boundary stop whose retry touches target must not book
+      // as a pauseless target). An incomplete snapshot (review
+      // 6322993542 #2) stays pending instead of inventing either.
+      // Replacement submissions below keep the retry close's own
+      // reason/pause stamp.
+      if (!ladderPartialOrderMetaComplete(close)) {
+        return {
+          kind: "pending",
+          reason: `ladder close for ${close.side} rung ${close.rungIndex}: original close order ${close.partialCloseOrderId} completed the exit but its persisted partial-close metadata (reason/pause eligibility) is incomplete — close held pending for reconciliation, no replacement submitted`,
+        } as const;
+      }
+      if (close.partialCloseReason !== undefined) {
+        close.reason = close.partialCloseReason;
+      }
+      if (close.partialClosePauseEligible !== undefined) {
+        close.pauseAfterLoss = close.partialClosePauseEligible;
       }
       if (onConfirmedExit !== undefined) {
         yield* onConfirmedExit(
@@ -6478,12 +6631,14 @@ function killSwitchEngagementNote(
  * Engagement note for an unretained confirmed exit (review
  * 6319523445 #6): a failed partial checkpoint already attempted
  * engagement inside saveLadderStateWithRetry and threaded its exact
- * outcome — report it verbatim and never engage twice. Only when no
- * attempt was made (recovery-insert path) does this engage, once,
- * capturing engage-failed distinctly from engaged. A persisted
- * engagement in ANY entry wins over the mixed case (review
- * 6322651496 #3): `engaged = 1` is already stored, so a later
- * reason-update failure must never be reported as disengaged.
+ * outcome — report it verbatim. Only when no attempt was made
+ * (recovery-insert path) does this engage, once, capturing
+ * engage-failed distinctly from engaged. A persisted engagement
+ * in ANY entry wins over the mixed case (review 6322651496 #3):
+ * `engaged = 1` is already stored, so a later reason-update
+ * failure must never be reported as disengaged — but one
+ * idempotent re-engage persists the combined reason naming every
+ * held order (review 6322993542 #5).
  */
 function unretainedExitEngagementNote(
   services: LadderOptionalServices,
@@ -6504,12 +6659,38 @@ function unretainedExitEngagementNote(
     // later failed reason update (or a sibling exit that never
     // attempted engagement) cannot undo that write. Reporting
     // "engage failed" here would falsely warn that a restart may
-    // read the switch disengaged — so never re-engage in the mixed
-    // case; the reason-update shortfall is logged only.
+    // read the switch disengaged.
+    //
+    // Combined reason (review 6322993542 #5): attempt one more
+    // engage() with the combined reason naming EVERY held order —
+    // KillSwitchSQLite.engage is a single idempotent UPDATE
+    // (engaged=1, reason=?), so a second call when already engaged
+    // only rewrites reason/updated_at. Its outcome never
+    // downgrades the report: success persists the combined
+    // reason; failure leaves the first persisted engagement (and
+    // its earlier reason) in force, reported as ENGAGED with the
+    // reason-update shortfall logged.
     if (exits.some((exit) => exit.killSwitchEngagement === "engaged")) {
-      yield* Effect.logWarning(
-        `[ladder] kill-switch engagement already persisted (engaged=1) for ${exits.map((exit) => exit.orderId).join(", ")}; reporting ENGAGED without a second engage attempt — a failed combined-reason update does not undo the stored engagement, manual reconciliation required`,
-      );
+      // Single-exit threaded engagements already stored a reason
+      // naming that order — no reason update is owed.
+      if (exits.length > 1 && Option.isSome(services.killSwitch)) {
+        const reasonEngaged = yield* services.killSwitch.value
+          .engage(reason)
+          .pipe(Effect.result);
+        if (reasonEngaged._tag === "Success") {
+          yield* Effect.logWarning(
+            `[ladder] kill-switch already engaged; combined reason persisted for ${exits.map((exit) => exit.orderId).join(", ")}`,
+          );
+        } else {
+          yield* Effect.logWarning(
+            `[ladder] kill-switch combined-reason update did NOT persist (${ladderLiveFailureReason(reasonEngaged.failure)}): the halt remains persisted (engaged=1 from the first engage) but the stored reason may name only the earlier order(s) — after restart getReason() can be incomplete; reporting ENGAGED, manual reconciliation required`,
+          );
+        }
+      } else if (exits.length > 1) {
+        yield* Effect.logWarning(
+          `[ladder] kill-switch engagement already persisted (engaged=1) for ${exits.map((exit) => exit.orderId).join(", ")}; no kill switch installed to persist the combined reason — the stored restart reason may name only the earlier order(s); reporting ENGAGED, manual reconciliation required`,
+        );
+      }
       return killSwitchEngagementNote("engaged", reason);
     }
     // Threaded outcomes verbatim when EVERY exit already attempted

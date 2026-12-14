@@ -65,9 +65,13 @@ describe("KillSwitchService", () => {
     const db = freshDb();
     const ks = makeKillSwitchService(db);
     await Effect.runPromise(ks.engage("first reason"));
+    // A second engage while already engaged is a safe idempotent
+    // reason update (review 6322993542 #5): still engaged, and the
+    // durable reason now names every held order.
     await Effect.runPromise(ks.engage("second reason"));
     const engaged = await Effect.runPromise(ks.isEngaged());
     expect(engaged).toBe(true);
+    expect(await Effect.runPromise(ks.getReason())).toBe("second reason");
   });
 
   it("treats a missing row as engaged-unknown (fails closed)", async () => {
