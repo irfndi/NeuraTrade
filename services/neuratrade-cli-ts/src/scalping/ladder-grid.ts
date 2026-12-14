@@ -22,7 +22,8 @@
  *    so gridMaxGrids is the stop margin BEYOND the deepest rung (matches the
  *    single-position semantics: stop is gridMaxGrids steps from the entry).
  *  - The ladder goes flat when all filled rungs have closed; it then re-seeds
- *    on a later bar. pauseAfterLossBars applies after a ladder stop-out.
+ *    on a later bar. pauseAfterLossBars applies after a ladder stop-out
+ *    that reduces capital net of funding/fees (review 6313965046 #4).
  *  - Optional SMA/EMA trend filter (onlyWithTrend).
  *
  * PnL accounting: each rung is sized positionFraction/N of capital, capital
@@ -63,7 +64,8 @@ export interface LadderOptions {
   readonly gridStepPct: number;
   /** Stop margin (in steps) BEYOND the deepest rung. */
   readonly gridMaxGrids: number;
-  /** Bars to pause after a losing stop-out (0 = no pause). */
+  /** Bars to pause after a stop-out that reduces capital net of
+   *  funding/fees (0 = no pause; review 6313965046 #4). */
   readonly gridPauseAfterLossBars: number;
   /** Round-trip fee percent (maker each side, symmetric baseline). */
   readonly feePct: number;
@@ -721,11 +723,14 @@ export function runLadderGridBacktest(
     slippage: number,
     bar: number,
     previousPaused: number,
+    allowFills: boolean = true,
   ): LadderSideResult => {
     if (state.rungs.length === 0) {
       return { ...state, paused: previousPaused };
     }
-    fillSideRungs(side, state, candle, bar, slippage);
+    // Entries-blocked bars (pause) evaluate held exits only, mirroring
+    // manageLadderSide's entriesBlocked branch in ladder-engine.ts.
+    if (allowFills) fillSideRungs(side, state, candle, bar, slippage);
     const filled = state.rungs.filter((r) => r.filled);
     if (filled.length === 0) return { ...state, paused: previousPaused };
     const boundaryExit = settleBoundaryExit(
@@ -784,14 +789,49 @@ export function runLadderGridBacktest(
     };
     const ddBlocked = drawdownSeedBlock();
 
-    if (paused > 0) {
-      paused--;
-      continue;
-    }
-
     const mid = c.open;
     const step = mid * (opts.gridStepPct / 100);
     const slippage = 1 + opts.slippageBps / 10000;
+
+    const settlePausedHeldExits = (
+      barStep: number,
+      barSlippage: number,
+    ): number => {
+      paused--;
+      const heldLong = manageSide(
+        "long",
+        { rungs: longRungs, base: longBase },
+        c,
+        barStep,
+        barSlippage,
+        i,
+        paused,
+        false,
+      );
+      longRungs = heldLong.rungs;
+      longBase = heldLong.base;
+      const heldShort = manageSide(
+        "short",
+        { rungs: shortRungs, base: shortBase },
+        c,
+        barStep,
+        barSlippage,
+        i,
+        heldLong.paused,
+        false,
+      );
+      shortRungs = heldShort.rungs;
+      shortBase = heldShort.base;
+      return heldShort.paused;
+    };
+
+    if (paused > 0) {
+      // Paused bars block ENTRIES only (review 6313499252 #3, mirroring
+      // advanceLadderBar): held-rung exits still evaluate so a pause
+      // cannot skip a later candle's stop for the opposite side.
+      paused = settlePausedHeldExits(step, slippage);
+      continue;
+    }
 
     const chopGateActive =
       statsProvider !== null && statsProvider(i).adx14 >= chopGateAdxThreshold;

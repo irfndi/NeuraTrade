@@ -70,11 +70,15 @@ import {
 import {
   runLadderPaperTradingIteration,
   setLadderTradeProvenance,
+  type LadderCombinedBaseline,
   type LadderPaperIterationResult,
   type LadderPaperTradingOptions,
 } from "../../paper-trading/ladder-engine.js";
 import {
   allocateLadderPortfolioCapital,
+  effectiveLadderRebalanceCap,
+  ladderRebalanceEntriesBlocked,
+  missingLadderBookedMembers,
   planLadderPortfolioRebalance,
   type LadderRebalancePlan,
   summarizeLadderPortfolio,
@@ -1950,11 +1954,13 @@ function paperTradeProgram(args: PaperTradeArgs) {
     // symbol. Give every current survivor a stable cash partition and include
     // the manifest in the portfolio id so a watchlist change starts a new,
     // auditable cohort instead of silently summing old and new symbols.
-    const ladderPortfolio = prepareLadderPortfolio(
-      entries,
-      args,
-      resolvedExchange,
-    );
+    // Duplicate partition keys throw at allocation (review 6310298142
+    // #4) — surface as a clean startup failure before any row dispatches.
+    const ladderPortfolio = yield* Effect.try({
+      try: () => prepareLadderPortfolio(entries, args, resolvedExchange),
+      catch: (err) =>
+        new Error(err instanceof Error ? err.message : String(err)),
+    });
     const ladderPortfolioRows = ladderPortfolio.rows;
     const ladderPortfolioId = ladderPortfolio.id;
     const ladderAllocationFor = (
@@ -1984,9 +1990,22 @@ function paperTradeProgram(args: PaperTradeArgs) {
     // maxPositionPct). 0 disables; default every 24h.
     const ladderRebalanceMs = ladderRebalanceIntervalMs();
     const ladderLiveCapital = new Map<string, number>();
+    // No booked-capital cache (review 6311517190 nitpick): the combined
+    // baseline resolver re-reads member state fresh in ONE repository
+    // snapshot at close-commit time (see resolveWatchlistCombinedBaseline
+    // below), so a startup/post-skip cache would only ever be stale.
+    // ladderLiveCapital above stays for rebalancing only.
+    // Members with a booked result in the CURRENT sweep (#2/H): the
+    // account summary is deferred until every expected member books.
+    const ladderBookedThisSweep = new Set<string>();
     let ladderRebalancePlan: ReadonlyMap<string, LadderRebalancePlan> =
       new Map();
     let ladderRebalanceAt = 0;
+    // Plan usability (review 6311806578 #12): set when a DUE refresh is
+    // deferred by incomplete balance coverage while a plan exists —
+    // its caps are stale and must not size entries (see
+    // effectiveLadderRebalanceCap). Cleared when a refresh rebuilds.
+    let ladderRebalanceStale = false;
     const ladderRefreshRebalancePlan = (): string[] => {
       if (
         ladderRebalanceMs <= 0 ||
@@ -2002,8 +2021,15 @@ function paperTradeProgram(args: PaperTradeArgs) {
         .map((row) => row.key)
         .filter((key) => !ladderLiveCapital.has(key));
       if (missing.length > 0) {
+        // An existing plan is now EXPIRED (review 6311806578 #12): mark
+        // it stale so NEW ENTRIES block via the separate entriesBlocked
+        // flag (review 6312080197 #1) instead of reusing caps derived
+        // from balances that no longer hold. The stored cap still
+        // sizes held-rung PnL (it is the REAL position pct); exits
+        // stay open.
+        if (ladderRebalancePlan.size > 0) ladderRebalanceStale = true;
         return [
-          `[${new Date().toISOString()}] REBALANCE SKIPPED: ${missing.length}/${ladderPortfolioRows.length} member(s) missing live capital (${missing.join(", ")})`,
+          `[${new Date().toISOString()}] REBALANCE SKIPPED: ${missing.length}/${ladderPortfolioRows.length} member(s) missing live capital (${missing.join(", ")}); ${ladderRebalanceStale ? "stale plan — entries blocked until full coverage returns, exits available" : "no prior plan to expire"}`,
         ];
       }
       const plan = planLadderPortfolioRebalance(
@@ -2015,6 +2041,7 @@ function paperTradeProgram(args: PaperTradeArgs) {
       );
       if (plan.size === 0) return [];
       ladderRebalancePlan = plan;
+      ladderRebalanceStale = false;
       ladderRebalanceAt = Date.now();
       return [...plan].map(
         ([key, entry]) =>
@@ -2022,7 +2049,20 @@ function paperTradeProgram(args: PaperTradeArgs) {
       );
     };
     const ladderRebalanceCapFor = (key: string): number | undefined =>
-      ladderRebalancePlan.get(key)?.positionPct;
+      effectiveLadderRebalanceCap(
+        ladderRebalancePlan,
+        ladderRebalanceStale,
+        key,
+      );
+    // Stale-plan entry block (review 6312080197 #1), separate from the
+    // cap above: while stale, the engine admits no new entries but
+    // held rungs keep exiting at real sizing.
+    const ladderRebalanceBlockedFor = (key: string): boolean =>
+      ladderRebalanceEntriesBlocked(
+        ladderRebalancePlan,
+        ladderRebalanceStale,
+        key,
+      );
 
     const makeSpotOptions = (
       symbol: string,
@@ -2197,12 +2237,63 @@ function paperTradeProgram(args: PaperTradeArgs) {
       return options as GridPaperTradingOptions;
     };
 
+    // Combined-baseline resolver (review 6310696230, corrected by
+    // 6311103299, made atomic by review 6311517190 #1): member BOOKED
+    // capitals and today's booked pool PnL come from ONE repository
+    // snapshot transaction (getLadderPoolSnapshot) at close-commit
+    // time, so a concurrent sibling close can never split cash and PnL
+    // across two committed states (which mis-anchored the day's
+    // opening by exactly the sibling's PnL). A member with no booked
+    // state falls back to its allocation; an unverifiable member (or
+    // a failed snapshot read) fails the WHOLE baseline closed
+    // (undefined — never a substituted allocation).
+    //
+    // The returned pair: `capital` is current booked cash across
+    // members, and the dated entry is that cash MINUS today's
+    // already-booked pool PnL — i.e. today's opening, both from the
+    // same snapshot. Values stay Decimal end-to-end.
+    const resolveWatchlistCombinedBaseline = (): Effect.Effect<
+      LadderCombinedBaseline | undefined,
+      never,
+      never
+    > =>
+      Effect.gen(function* () {
+        const todayKey = new Date().toISOString().slice(0, 10);
+        if (paperRepo.getLadderPoolSnapshot === undefined) return undefined;
+        const snapshot = yield* paperRepo
+          .getLadderPoolSnapshot(
+            ladderPortfolioId !== undefined
+              ? `ladder-wl:${ladderPortfolioId}`
+              : "ladder",
+            ladderPortfolioRows.map((row) => ({
+              exchange: resolveFuturesMarketExchange(
+                row.entry.exchange ?? args.exchange,
+                true,
+              ),
+              symbol: row.entry.symbol,
+              timeframe: args.timeframe,
+              fallbackCapital:
+                ladderPortfolio.allocations.get(row.key) ?? money(0),
+            })),
+            todayKey,
+          )
+          .pipe(Effect.result);
+        if (snapshot._tag === "Failure" || snapshot.success === undefined) {
+          return undefined;
+        }
+        return {
+          capital: snapshot.success.capital,
+          byDate: new Map([[todayKey, snapshot.success.openingCapital]]),
+        };
+      });
+
     const makeLadderOptions = (
       symbol: string,
       exchange: string,
       gridParams?: WatchlistEntry["gridParams"],
       allocatedCapital?: Decimal,
       positionPctCap?: number,
+      rebalanceEntriesBlocked?: boolean,
     ): LadderPaperTradingOptions => {
       const resolvedLadderExchange = resolveFuturesMarketExchange(
         exchange,
@@ -2254,6 +2345,27 @@ function paperTradeProgram(args: PaperTradeArgs) {
         fundingRatePct8h: args.fundingRatePct8h,
         maintenanceMarginRate: args.maintenanceMarginRatePct / 100,
         replayBars: args.replayBars > 0 ? args.replayBars : undefined,
+        // Review 6309269704 #2 + 6309770193 #1/#8: a watchlist
+        // partition's daily-loss denominator is the COMBINED opening
+        // cash across partitions (sum of last-booked member balances,
+        // NOT configured args.capital), because the per-watchlist
+        // scoped PnL/breaker reads sum every partition. The pool is
+        // per-watchlist ("ladder-wl:<portfolioId>") so two watchlists
+        // in one DB never share an anchor/PnL. Single-symbol runs omit
+        // both (the partition is the whole account).
+        // Resolved LIVE at close-commit time (review 6310696230): a
+        // snapshot captured here goes stale while members run
+        // concurrently (a sibling's recovery replay mid-sweep must be
+        // reflected), and Number conversion rounded the exact Decimal
+        // baseline before it reached the anchor column.
+        combinedDailyBaselineProvider:
+          allocatedCapital !== undefined
+            ? resolveWatchlistCombinedBaseline
+            : undefined,
+        dailyLossPool:
+          allocatedCapital !== undefined && ladderPortfolioId !== undefined
+            ? `ladder-wl:${ladderPortfolioId}`
+            : undefined,
         forwardOnly: args.live || args.shadow === true,
         isLive: args.live,
         productType,
@@ -2263,6 +2375,10 @@ function paperTradeProgram(args: PaperTradeArgs) {
           basePositionPct,
           positionPctCap,
         ),
+        // Stale rebalance plan (review 6312080197 #1): block new
+        // entries via this flag only — maxPositionPct above keeps the
+        // REAL cap so held-rung PnL never zeroes.
+        entriesBlocked: rebalanceEntriesBlocked === true ? true : undefined,
         // Keep gross market exposure bounded separately from the collateral
         // cap enforced by RiskGuard. The latter is leverage-aware; this cap is
         // not, so a future leverage change cannot silently expand notional.
@@ -2382,6 +2498,7 @@ function paperTradeProgram(args: PaperTradeArgs) {
                   state.shortRungs.filter((r) => r.filled).length
                 : 0,
               closedThisIteration: 0,
+              bookingStatus: "unbooked" as const,
               note: `skip: ${err.reason}`,
             };
           }),
@@ -2406,6 +2523,7 @@ function paperTradeProgram(args: PaperTradeArgs) {
               input.entry.gridParams,
               input.allocatedCapital,
               ladderRebalanceCapFor(input.entryKey),
+              ladderRebalanceBlockedFor(input.entryKey),
             ),
           );
         }
@@ -2456,7 +2574,24 @@ function paperTradeProgram(args: PaperTradeArgs) {
         }
         if (paperRepo.saveLadderPortfolioMember === undefined) return;
         const ladderResult = input.result as LadderPaperIterationResult;
+        // Unbooked confirmed closes must never persist capital/equity to
+        // the portfolio (reviews 6299861620/6309269704): typed
+        // bookingStatus from the engine — not a note substring — so
+        // partial-exit and malformed-recovery holds are excluded too.
+        // Review 6309770193 #3/H: also evict the member from the
+        // rebalance live-capital map — its previous entry is stale, and
+        // a due refresh must defer (coverage missing) instead of
+        // sizing siblings off the old balance.
+        if (ladderResult.bookingStatus === "unbooked") {
+          ladderLiveCapital.delete(input.entryKey);
+          // No booked-capital reload here (review 6311517190 nitpick):
+          // the combined baseline is resolved fresh from the repository
+          // snapshot at the next close commit, so a recovery that
+          // committed before this failure is reflected automatically.
+          return;
+        }
         ladderLiveCapital.set(input.entryKey, ladderResult.capital);
+        ladderBookedThisSweep.add(input.entryKey);
         // Call through the repo object — extracting the method unbound loses `this.db`.
         yield* paperRepo.saveLadderPortfolioMember({
           portfolioId: ladderPortfolioId,
@@ -2514,6 +2649,20 @@ function paperTradeProgram(args: PaperTradeArgs) {
         ) {
           return;
         }
+        // Review 6309770193 #2/H: never publish a partial member total
+        // as the account summary. A member skipped/unbooked/fetch-failed
+        // this sweep has no booked row for this sweep, so the summary
+        // (and its printed total) defers until a complete sweep.
+        const missing = missingLadderBookedMembers(
+          ladderPortfolio.keys,
+          ladderBookedThisSweep,
+        );
+        if (missing.length > 0) {
+          yield* Console.warn(
+            `[${new Date().toISOString()}] PORTFOLIO ${ladderPortfolioId} SUMMARY DEFERRED: ${missing.length}/${ladderPortfolio.keys.length} member(s) unbooked this sweep (${missing.join(", ")})`,
+          );
+          return;
+        }
         const members =
           yield* paperRepo.listLadderPortfolioMembers(ladderPortfolioId);
         const previous =
@@ -2549,6 +2698,7 @@ function paperTradeProgram(args: PaperTradeArgs) {
           : new Set<string>(
               READINESS_COHORT_CANDIDATES.map((candidate) => candidate.symbol),
             );
+        ladderBookedThisSweep.clear();
         for (const line of ladderRefreshRebalancePlan()) {
           yield* Console.log(line);
         }

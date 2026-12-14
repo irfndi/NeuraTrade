@@ -5,7 +5,7 @@ import type {
   ScalpingSignal,
 } from "./types.js";
 import { composeSignal } from "./composer.js";
-import { calculateATR } from "./indicators.js";
+import { IndicatorSeries } from "./indicators.js";
 import { computeExitLevels } from "./exit-engine.js";
 import type { BacktestMetrics } from "./performance-metrics.js";
 import { resolveEntryFill, normalizeOptionalFeePct } from "./backtest.js";
@@ -119,6 +119,8 @@ interface GlobalPosition extends PortfolioPosition {
 interface SymbolSeries {
   readonly symbol: string;
   readonly candles: readonly CandleLike[];
+  /** Precomputed indicators over `candles`; cursor set per signal bar. */
+  readonly indicators: IndicatorSeries;
   readonly returns: readonly number[];
   readonly timestampToIndex: ReadonlyMap<string, number>;
   readonly stats: SymbolStatistics;
@@ -246,6 +248,8 @@ interface SinglePortfolioRuntime {
   readonly volatilityLowFactor: number;
   readonly volatilityHighFactor: number;
   readonly symbolStats: SymbolStatistics;
+  /** Precomputed indicators over options.candles; cursor set per bar. */
+  readonly indicators: IndicatorSeries;
   capital: number;
   peakCapital: number;
   maxDrawdown: number;
@@ -293,6 +297,7 @@ function createSinglePortfolioRuntime(
     volatilityLowFactor: options.volatilityLowFactor ?? 0.8,
     volatilityHighFactor: options.volatilityHighFactor ?? 1.2,
     symbolStats: computeSymbolStats(options.candles, options.timeframe),
+    indicators: new IndicatorSeries(options.candles),
     capital: options.initialCapital,
     peakCapital: options.initialCapital,
     maxDrawdown: 0,
@@ -372,6 +377,8 @@ function composeSinglePortfolioSignal(
       timestamp: current.timestamp,
     },
     options.composerConfig,
+    undefined,
+    runtime.indicators,
   );
 }
 
@@ -543,10 +550,11 @@ function openSinglePortfolioPosition(
   if (!fillResult.filled) return false;
 
   const entryPrice = fillResult.entryPrice;
+  const atrValue = runtime.indicators.atrAt(14);
   const { stopLoss, takeProfit } = computeExitLevels({
     side,
     entryPrice,
-    atr: calculateATR(window, 14),
+    atr: Number.isNaN(atrValue) ? null : atrValue,
     useAtr: runtime.useAtr,
     atrStopMultiplier: runtime.atrStopMultiplier,
     atrRiskReward: runtime.atrRiskReward,
@@ -612,6 +620,7 @@ function processSinglePortfolioBar(
   const window = candles.slice(Math.max(0, barIndex + 1 - 200), barIndex + 1);
   const current = candles[barIndex];
   const next = candles[barIndex + 1];
+  runtime.indicators.index = barIndex;
   const signal = composeSinglePortfolioSignal(runtime, window, current);
 
   manageSinglePortfolioPositions(runtime, current, next, signal, barIndex);
@@ -782,6 +791,7 @@ function buildSymbolSeries(
   return {
     symbol: input.symbol,
     candles: sorted,
+    indicators: new IndicatorSeries(sorted),
     returns,
     timestampToIndex,
     stats: computeSymbolStats(sorted, timeframe),
@@ -797,6 +807,7 @@ function computeSignal(
   composerConfig: ComposerConfig,
   timeframe: string,
 ): ReturnType<typeof composeSignal> {
+  series.indicators.index = barIndex;
   const window = series.candles.slice(
     Math.max(0, barIndex + 1 - 200),
     barIndex + 1,
@@ -833,6 +844,8 @@ function computeSignal(
       timestamp: current.timestamp,
     },
     configWithStats,
+    undefined,
+    series.indicators,
   );
 }
 
@@ -940,7 +953,9 @@ function computeCandidateExitLevels(
     Math.max(0, signalBarIndex + 1 - 200),
     signalBarIndex + 1,
   );
-  const atr = calculateATR(window, 14);
+  series.indicators.index = signalBarIndex;
+  const atrValue = series.indicators.atrAt(14);
+  const atr = Number.isNaN(atrValue) ? null : atrValue;
   const useAtr = options.useAtrStops ?? false;
   const atrStopMultiplier = options.atrStopMultiplier ?? 1.5;
   const atrTakeProfitMultiplier = options.atrTakeProfitMultiplier ?? 2.5;

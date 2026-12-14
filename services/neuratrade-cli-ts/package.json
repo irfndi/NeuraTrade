@@ -27,21 +27,22 @@
     "typecheck:tsc": "tsc --noEmit"
   },
   "dependencies": {
-    "@alchemy.run/cloudflare": "2.0.0-beta.84",
-    "@effect/platform-bun": "4.1.0",
-    "alchemy": "2.0.0-beta.84",
+    "@alchemy.run/cloudflare": "2.0.0-beta.88",
+    "@effect/platform-bun": "4.2.1",
+    "alchemy": "2.0.0-beta.88",
     "decimal.js": "^10.6.0",
-    "effect": "4.1.0"
+    "effect": "4.2.1"
   },
   "devDependencies": {
-    "@effect/tsgo": "0.63.0",
-    "@oxlint/plugins": "1.90.0",
+    "@effect/tsgo": "0.77.1",
+    "@oxlint/plugins": "1.97.0",
     "@types/bun": "1.4.5",
     "fast-check": "^4.10.2",
-    "hyparquet": "1.32.0",
+    "hyparquet": "1.35.1",
     "hyparquet-writer": "0.18.9",
-    "oxlint": "1.90.0",
-    "oxlint-tsgolint": "7.0.2005",
+    "oxfmt": "0.62.0",
+    "oxlint": "1.97.0",
+    "oxlint-tsgolint": "7.0.2009",
     "tsrs": "^0.20.1-ts7.1.0-beta",
     "typescript": "7.0.2"
   },
@@ -56,6 +57,6 @@
   "license": "MIT",
   "overrides": {
     "sharp": ">=0.35.5",
-    "ws": ">=8.23.0"
+    "tinypool": "^2.2.0"
   }
 }

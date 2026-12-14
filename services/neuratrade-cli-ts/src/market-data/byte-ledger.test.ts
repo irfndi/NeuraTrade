@@ -86,7 +86,9 @@ describe("byte ledger", () => {
     const expectedRequestBytes =
       byteLength(requestedUrl) +
       byteLength("Accept") +
-      byteLength("application/json");
+      byteLength("application/json") +
+      byteLength("Accept-Encoding") +
+      byteLength("gzip, deflate, br");
     expect(aggregate?.requestBytes).toBe(expectedRequestBytes * 2);
     expect(aggregate?.responseBytes).toBe(byteLength(body) * 2);
     expect(aggregate?.contentLengthBytes).toBe(1998);

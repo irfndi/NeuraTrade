@@ -46,6 +46,33 @@ export interface FuturesOrderFill {
   readonly leverage?: number;
 }
 
+/**
+ * Cumulative status of one venue order (review 6319523445 #2).
+ * `filledQty`/`filledPrice`/`fee` are the order's cumulative totals
+ * (cumExec* on Bybit): `filledPrice` is the cumulative average price,
+ * 0 when nothing filled yet. `resting` is true while the venue may
+ * still fill the unfilled remainder (working / partially filled /
+ * not-yet-indexed); engines must reconcile or cancel such an order
+ * before submitting a replacement for the same quantity.
+ */
+export interface FuturesOrderStatus {
+  readonly orderId: string;
+  readonly symbol: string;
+  readonly side: FuturesOrderSide;
+  readonly status: string;
+  readonly resting: boolean;
+  readonly filledQty: Money;
+  readonly filledPrice: Money;
+  readonly fee: Money;
+  readonly timestamp?: Date;
+}
+
+export interface FuturesOrderLookupRequest {
+  readonly symbol: string;
+  readonly orderId: string;
+  readonly productType: FuturesProductType;
+}
+
 export interface FuturesPosition {
   readonly symbol: string;
   readonly side: "long" | "short";
@@ -148,6 +175,26 @@ export interface FuturesExchangeAdapterService {
   readonly cancelOpenOrders?: (
     symbol: string,
     productType: FuturesProductType,
+  ) => Effect.Effect<void, ExchangeError>;
+
+  /**
+   * Cumulative status of one previously submitted order, or null when
+   * the venue has no record of it. A FAILED lookup must fail with
+   * `ExchangeError`, never resolve null (review 6320349617 #2/#3): null
+   * is a confirmed-empty result, and engines must not read it as
+   * terminal fill evidence for an order they know exists. Optional:
+   * adapters whose fills settle synchronously (no resting remainder can
+   * outlive the `closePosition` return) omit it, and engines then treat
+   * a partial fill as terminal for that order.
+   */
+  readonly getOrder?: (
+    request: FuturesOrderLookupRequest,
+  ) => Effect.Effect<FuturesOrderStatus | null, ExchangeError>;
+
+  /** Cancel one resting order by id. Optional, same contract as
+   *  `getOrder`: present exactly on adapters that can look an order up. */
+  readonly cancelOrder?: (
+    request: FuturesOrderLookupRequest,
   ) => Effect.Effect<void, ExchangeError>;
 
   /**

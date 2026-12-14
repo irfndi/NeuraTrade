@@ -422,20 +422,25 @@ fn ladder_shadow(args: &[String]) -> ! {
 
     // Causal ADX(14) for the whole panel: one pass equals TS calling
     // `makeCausalSymbolStats(candles, tf)(i)` per bar (Wilder is a recursion
-    // over bars 0..=i). Computed even when the gate is off so the cost is in
-    // one place; the engine only reads it when `chop_gate_adx > 0`.
-    let adx14 = nt_ladder::adx14_series(
-        &candles
-            .iter()
-            .map(|c| nt_ladder::Candle {
-                open: c.open,
-                high: c.high,
-                low: c.low,
-                close: c.close,
-                ts_ms: c.open_ts_ms,
-            })
-            .collect::<Vec<_>>(),
-    );
+    // over bars 0..=i). The engine reads it ONLY when the chop gate is armed
+    // (`chop_gate_adx > 0`, nt-ladder lib.rs) — the soak default is 0, so
+    // skip the O(n) pass (and the cloned candle Vec) entirely then.
+    let adx14 = if chop_gate_adx > 0 {
+        nt_ladder::adx14_series(
+            &candles
+                .iter()
+                .map(|c| nt_ladder::Candle {
+                    open: c.open,
+                    high: c.high,
+                    low: c.low,
+                    close: c.close,
+                    ts_ms: c.open_ts_ms,
+                })
+                .collect::<Vec<_>>(),
+        )
+    } else {
+        Vec::new()
+    };
 
     let cfg = nt_ladder::LadderConfig {
         grid_step_bp: step_bp,
@@ -504,6 +509,12 @@ fn ladder_shadow(args: &[String]) -> ! {
     let mut stop = 0usize;
     let mut maxhold = 0usize;
     let mut liquidation = 0usize;
+    // Ledger: open ONCE before the bar loop (was: exists-stat + open/write/
+    // close per bar — ≥2 syscalls/bar even on close-free bars). Header is
+    // written at open when the file is fresh, matching the old first-call
+    // behavior; row writes stream to the same handle.
+    let mut ledger = ledger_path.as_deref().and_then(open_ladder_ledger);
+    let mut ledger_broken = false;
     for (k, c) in candles[start..].iter().enumerate() {
         let bar_index = (start + k) as u64; // window coordinate (entry_bar)
         // BarContext::step = open * gridStepPct / 100 (TS
@@ -540,8 +551,32 @@ fn ladder_shadow(args: &[String]) -> ! {
                 nt_ladder::CloseReason::Liquidation => liquidation += 1,
             }
         }
-        if let Some(lp) = &ledger_path {
-            append_ladder_ledger(lp, &ev.closes);
+        if !ledger_broken && let Some(f) = ledger.as_mut() {
+            use std::io::Write as _;
+            for c in &ev.closes {
+                if writeln!(
+                    f,
+                    "{},{},{:?},{:?},{},{},{},{},{}",
+                    c.closed_ts_ms,
+                    c.rung_index,
+                    c.side,
+                    c.reason,
+                    c.entry_price.0,
+                    c.exit_price.0,
+                    c.pnl.0,
+                    c.qty,
+                    c.capital_after.0
+                )
+                .is_err()
+                {
+                    eprintln!(
+                        "ledger append {}: write failed",
+                        ledger_path.as_deref().unwrap_or_default()
+                    );
+                    ledger_broken = true;
+                    break;
+                }
+            }
         }
     }
     let open = state
@@ -587,41 +622,33 @@ fn ladder_shadow(args: &[String]) -> ! {
     std::process::exit(0);
 }
 
-/// Append this tick's ladder closes to a CSV ledger (created with a header
-/// on first use): one row per closed rung, reasons itemised.
-fn append_ladder_ledger(path: &str, closes: &[nt_ladder::CloseEvent]) {
-    use std::fmt::Write as _;
+/// Open this tick's ladder CSV ledger for append (created with a header on
+/// first use): one row per closed rung, reasons itemised. Opened once per
+/// tick by the caller and streamed to — the previous per-bar open/stat/write
+/// per call cost ≥2 syscalls on every bar, closes or not.
+fn open_ladder_ledger(path: &str) -> Option<std::fs::File> {
     use std::io::Write as _;
     let fresh = !std::path::Path::new(path).exists();
-    let mut out = String::new();
-    if fresh {
-        out.push_str(
-            "closed_ts_ms,rung_index,side,reason,entry_micros,exit_micros,pnl_micros,\
-             qty_base_micros,capital_after_micros\n",
-        );
-    }
-    for c in closes {
-        let _ = writeln!(
-            out,
-            "{},{},{:?},{:?},{},{},{},{},{}",
-            c.closed_ts_ms,
-            c.rung_index,
-            c.side,
-            c.reason,
-            c.entry_price.0,
-            c.exit_price.0,
-            c.pnl.0,
-            c.qty,
-            c.capital_after.0
-        );
-    }
-    if let Err(e) = std::fs::OpenOptions::new()
+    match std::fs::OpenOptions::new()
         .create(true)
         .append(true)
         .open(path)
-        .and_then(|mut f| f.write_all(out.as_bytes()))
     {
-        eprintln!("ledger append {path}: {e}");
+        Ok(mut f) => {
+            if fresh
+                && let Err(e) = f.write_all(
+                    b"closed_ts_ms,rung_index,side,reason,entry_micros,exit_micros,pnl_micros,qty_base_micros,capital_after_micros\n",
+                )
+            {
+                eprintln!("ledger append {path}: {e}");
+                return None;
+            }
+            Some(f)
+        }
+        Err(e) => {
+            eprintln!("ledger append {path}: {e}");
+            None
+        }
     }
 }
 

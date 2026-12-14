@@ -3,11 +3,17 @@ export interface RateLimiterOptions {
   maxTokens?: number;
 }
 
+/** Hard cap on queued waiters: beyond this, fail fast instead of buffering
+ *  unbounded pending promises under a stalled backend. */
+const MAX_WAITERS = 1000;
+
 export class RateLimiter {
   private tokens: number;
   private readonly maxTokens: number;
   private readonly refillIntervalMs: number;
   private lastRefill: number;
+  private readonly waiters: Array<() => void> = [];
+  private drainTimer: ReturnType<typeof setTimeout> | null = null;
 
   constructor(options: RateLimiterOptions) {
     this.maxTokens = options.maxTokens ?? options.tokensPerSecond;
@@ -16,17 +22,45 @@ export class RateLimiter {
     this.lastRefill = Date.now();
   }
 
+  /**
+   * FIFO acquisition: waiters queue in arrival order and a single drain
+   * timer grants tokens — the previous sleep-and-recurse design woke every
+   * waiter per refill interval (thundering herd, starvable, unbounded).
+   */
   async acquireToken(): Promise<void> {
     this.refillTokens();
 
-    if (this.tokens >= 1) {
+    if (this.waiters.length === 0 && this.tokens >= 1) {
       this.tokens -= 1;
       return;
     }
 
-    const waitTime = this.refillIntervalMs;
-    await new Promise((resolve) => setTimeout(resolve, waitTime));
-    return this.acquireToken();
+    if (this.waiters.length >= MAX_WAITERS) {
+      throw new Error("Rate limiter queue full");
+    }
+
+    return new Promise<void>((resolve) => {
+      this.waiters.push(resolve);
+      this.scheduleDrain();
+    });
+  }
+
+  private scheduleDrain(): void {
+    if (this.drainTimer !== null) return;
+    this.drainTimer = setTimeout(() => this.drain(), this.refillIntervalMs);
+  }
+
+  private drain(): void {
+    this.drainTimer = null;
+    this.refillTokens();
+    while (this.tokens >= 1 && this.waiters.length > 0) {
+      this.tokens -= 1;
+      const grant = this.waiters.shift();
+      grant?.();
+    }
+    if (this.waiters.length > 0) {
+      this.scheduleDrain();
+    }
   }
 
   tryAcquireToken(): boolean {

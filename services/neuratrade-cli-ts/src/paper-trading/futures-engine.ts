@@ -431,6 +431,8 @@ function handleFuturesScaleOut(
       exitPrice,
       options.scaleOutPct,
       currentCandle.timestamp,
+      state.capital,
+      "paper",
     );
     const closeFee = exitPrice
       .times(scaleOut.trade.size)
@@ -521,6 +523,8 @@ function handleFuturesClose(
       exitPrice,
       exitReason,
       currentCandle.timestamp,
+      state.capital,
+      "paper",
     );
     const capital = state.capital.plus(trade.pnl).minus(closeFee);
     const peakCapital = Decimal.max(state.peakCapital, capital);
@@ -607,6 +611,7 @@ function checkFuturesEntrySafety(
 
     const tradesTodayCount = yield* services.repo.countTradesForDate(
       new Date(),
+      "paper",
     );
     const riskCheck = yield* services.riskGuard
       .check({
@@ -725,7 +730,8 @@ function executeFuturesEntry(
       fill,
       exitLevels,
     );
-    yield* services.repo.saveOpenPosition(newPosition);
+    // OD3: anchor today at the pre-fee capital (see engine.ts entry path).
+    yield* services.repo.saveOpenPosition(newPosition, state.capital, "paper");
     yield* services.repo.setPortfolio(capital, state.peakCapital);
     return {
       action: "opened" as const,
@@ -807,10 +813,18 @@ function processFuturesMarket(
       obMetrics,
       options.composerConfig,
     );
-    const todayPnl = yield* services.repo.getTodayRealizedPnl();
+    // Shared signal pool: futures and spot paper transform the same
+    // portfolio id=1, so baseline, PnL and count all read "paper"
+    // (findings 1/8) under ONE captured date (midnight consistency).
+    const iterationDate = new Date();
+    const todayPnl = yield* services.repo.getTodayRealizedPnl(
+      iterationDate,
+      "paper",
+    );
     const startOfDayCapital = yield* services.repo.getStartOfDayCapital(
-      new Date(),
+      iterationDate,
       state.capital,
+      "paper",
     );
     const iterationState = { ...state, todayPnl, startOfDayCapital };
 

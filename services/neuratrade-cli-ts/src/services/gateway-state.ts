@@ -176,9 +176,35 @@ export const GatewayStateLive: Layer.Layer<
         yield* fs
           .makeDirectory(dir, { recursive: true })
           .pipe(Effect.catch(() => Effect.void));
-        yield* fs
-          .writeFileString(filePath, serialized)
+        // Write-then-rename: a direct write to the final path is observable
+        // mid-flight, and a truncated document parses as "no state" (the
+        // reader falls back to the zero value), so a torn read looked like a
+        // stopped gateway. rename(2) is atomic within a filesystem, so a
+        // reader sees either the old file or the new one
+        // (state-machines.md RISK-06).
+        //
+        // The temp name is UNIQUE per write (PR #490 finding 8): a shared
+        // `${filePath}.tmp` let a concurrent start/stop truncate writer A's
+        // temp file before A renamed it, publishing an empty document (and
+        // leaving A's rename to fail ENOENT after B took the path). Each
+        // invocation now renames only its own file and cleans it up on
+        // failure. (Read-modify-write serialisation between writers stays
+        // the deferred locking decision — see clever-cabin-09hw.)
+        const tmpPath = `${filePath}.tmp-${crypto.randomUUID()}`;
+        const cleanupTmp = fs
+          .remove(tmpPath, { force: true })
           .pipe(Effect.catch(() => Effect.void));
+        const written = yield* fs
+          .writeFileString(tmpPath, serialized)
+          .pipe(Effect.result);
+        if (written._tag === "Failure") {
+          yield* cleanupTmp;
+          return;
+        }
+        const renamed = yield* fs.rename(tmpPath, filePath).pipe(Effect.result);
+        if (renamed._tag === "Failure") {
+          yield* cleanupTmp;
+        }
       });
 
     const writeMode = (

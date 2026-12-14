@@ -20,13 +20,14 @@
 import { Context, Data, Effect, Layer, Option } from "effect";
 import { createHmac } from "node:crypto";
 import * as S from "effect/Schema";
-import { ExchangeError } from "../adapter.js";
+import { ExchangeError, definitePreSubmissionRejection } from "../adapter.js";
 import {
   FuturesExchangeAdapter,
   type FuturesExchangeAdapterService,
   type FuturesBalance,
   type FuturesOrderFill,
   type FuturesOrderRequest,
+  type FuturesOrderStatus,
   type FuturesPosition,
 } from "../futures-adapter.js";
 import { MarketDataGateway } from "../../market-data/gateway.js";
@@ -195,6 +196,8 @@ export interface BybitOrder extends BybitOrderAck {
   readonly avgPrice: string;
   readonly cumExecQty: string;
   readonly cumExecFee: string;
+  /** Venue last-update time (ms epoch string) when reported. */
+  readonly updatedTime?: string;
 }
 
 /** Normalized order passed to the local BigInt pre-trade guard. */
@@ -323,6 +326,7 @@ const BybitOrderWireSchema = S.Struct({
   avgPrice: tolerantString("0"),
   cumExecQty: tolerantString("0"),
   cumExecFee: tolerantString("0"),
+  updatedTime: tolerantString("0"),
 });
 
 type BybitOrderWire = typeof BybitOrderWireSchema.Type;
@@ -445,6 +449,7 @@ function toBybitOrder(wire: BybitOrderWire): BybitOrder {
     avgPrice: wire.avgPrice ?? "0",
     cumExecQty: wire.cumExecQty ?? "0",
     cumExecFee: wire.cumExecFee ?? "0",
+    updatedTime: wire.updatedTime ?? "0",
   };
 }
 
@@ -1126,7 +1131,7 @@ function validateBybitRawQuantity(
 ): Effect.Effect<void, ExchangeError> {
   if (rawQty.lessThanOrEqualTo(0)) {
     return Effect.fail(
-      new ExchangeError(
+      definitePreSubmissionRejection(
         `futures guard rejected: order size ${rawQty.toString()} must be positive for ${symbol}`,
       ),
     );
@@ -1195,7 +1200,7 @@ function checkBybitAvailableMargin(
   const margin = qty.times(price).div(money(leverage));
   return margin.greaterThan(available)
     ? Effect.fail(
-        new ExchangeError(
+        definitePreSubmissionRejection(
           `futures guard rejected: insufficient USDT margin: available ${available.toString()}, required ~${margin.toString()} for ${symbol}`,
         ),
       )
@@ -1269,8 +1274,11 @@ function validateBybitGuardOrder(
     },
     price.toString(),
   ).pipe(
-    Effect.mapError(
-      (err) => new ExchangeError(`bybit guard rejected: ${err.reason}`, err),
+    Effect.mapError((err) =>
+      definitePreSubmissionRejection(
+        `bybit guard rejected: ${err.reason}`,
+        err,
+      ),
     ),
   );
 }
@@ -1470,7 +1478,18 @@ function pollBybitOrderFill(
       filledQty,
       filledPrice,
       fee: money(data.cumExecFee).abs(),
-      timestamp: new Date(),
+      // Venue execution/update time when the venue reports it (ms epoch
+      // string): booking paths attribute the fill to ITS UTC day, which
+      // a local confirmation clock can place on the wrong side of
+      // midnight (PR #490 review 6299861620 finding 13).
+      timestamp: (() => {
+        const updatedMs = Number(data.updatedTime);
+        if (!Number.isFinite(updatedMs) || updatedMs <= 0) return new Date();
+        const venueDate = new Date(updatedMs);
+        // Out-of-range epochs (e.g. 8640000000000001) pass the finite
+        // check but produce an Invalid Date — fall back to local clock.
+        return Number.isFinite(venueDate.getTime()) ? venueDate : new Date();
+      })(),
       leverage: input.leverage,
     };
   });
@@ -1518,10 +1537,36 @@ export function makeBybitFuturesAdapter(
       };
       if (request.type === "limit") order.price = price.toString();
       if (request.reduceOnly === true) order.reduceOnly = true;
-      const ack = yield* withError(client.placeOrder(order));
+      // A proven negative acknowledgement proves no order executed
+      // (reviews 6313160180 #1, 6313499252 #1): only a BybitApiError
+      // carrying a business retCode — set solely where a decoded
+      // envelope reported retCode != 0 — is definite. Response-body
+      // read failures (empty body), envelope/result decode failures
+      // and HTTP errors carry no code and stay AMBIGUOUS, as do
+      // transport failures and the post-ack status lookups in
+      // pollBybitOrderFill — their error text is never classified.
+      const ack = yield* withError(client.placeOrder(order)).pipe(
+        Effect.mapError((err) => {
+          const cause = err.cause as
+            | { readonly _tag?: string; readonly code?: string }
+            | undefined;
+          return cause?._tag === "BybitApiError" &&
+            cause.code !== undefined &&
+            cause.code !== "" &&
+            cause.code !== "0"
+            ? definitePreSubmissionRejection(err.reason, err.cause)
+            : err;
+        }),
+      );
       if (!ack.orderId) {
+        // RetCode 0 with a missing orderId does not prove rejection
+        // (review 6313499252 #2): the tolerant ack decoder defaults a
+        // missing field to "", and the venue may have accepted the
+        // order. Stay ambiguous so the caller takes its recovery path.
         return yield* Effect.fail(
-          new ExchangeError(`futures order rejected for ${symbol}`),
+          new ExchangeError(
+            `futures order acknowledgement without order id for ${symbol}`,
+          ),
         );
       }
 
@@ -1597,6 +1642,63 @@ export function makeBybitFuturesAdapter(
       });
     });
 
+  // Cumulative order lookup for partial-close reconciliation (review
+  // 6319523445 #2): Bybit limit closes are GTC, so a polling return with
+  // a positive fill can leave the remainder resting. Realtime first;
+  // history holds filled/cancelled orders realtime drops, and a
+  // successful empty result from both means the venue has no record of
+  // the order (null). A FAILED history lookup propagates as an error
+  // instead (review 6320349617 #2) — only a confirmed-empty result is
+  // "no record"; callers must not treat a lookup failure as one.
+  const getOrder: FuturesExchangeAdapterService["getOrder"] = (request) =>
+    Effect.gen(function* () {
+      const symbol = toBybitSymbol(request.symbol);
+      let order = yield* withError(
+        client.getOrder({ symbol, orderId: request.orderId }),
+      );
+      if (order.orderId === "" || order.orderStatus === "") {
+        // Propagate a failed history lookup (review 6320349617 #2):
+        // converting it to null made a timeout indistinguishable from
+        // "venue has no record", and the ladder read that as zero
+        // additional fill and submitted the checkpointed remainder
+        // without any new fill evidence. A successful empty history
+        // result still falls through to the null return below.
+        const past = yield* withError(
+          client.getOrderHistory({ symbol, orderId: request.orderId }),
+        );
+        if (past !== null) order = past;
+      }
+      if (order.orderId === "" || order.orderStatus === "") return null;
+      const updatedMs = Number(order.updatedTime);
+      const venueDate =
+        Number.isFinite(updatedMs) && updatedMs > 0
+          ? new Date(updatedMs)
+          : undefined;
+      const status: FuturesOrderStatus = {
+        orderId: order.orderId,
+        symbol: request.symbol,
+        side: order.side === "Buy" ? "buy" : "sell",
+        status: order.orderStatus,
+        resting: bybitOrderStatusCanStillFill(order.orderStatus),
+        filledQty: money(order.cumExecQty),
+        filledPrice: money(order.avgPrice),
+        fee: money(order.cumExecFee).abs(),
+        timestamp:
+          venueDate !== undefined && Number.isFinite(venueDate.getTime())
+            ? venueDate
+            : undefined,
+      };
+      return status;
+    });
+
+  const cancelOrder: FuturesExchangeAdapterService["cancelOrder"] = (request) =>
+    withError(
+      client.cancelOrder({
+        symbol: toBybitSymbol(request.symbol),
+        orderId: request.orderId,
+      }),
+    );
+
   const cancelOpenOrders: FuturesExchangeAdapterService["cancelOpenOrders"] = (
     symbol,
     _productType,
@@ -1615,6 +1717,8 @@ export function makeBybitFuturesAdapter(
     placeOrder,
     closePosition,
     cancelOpenOrders,
+    getOrder,
+    cancelOrder,
 
     getPosition: (symbol, productType) =>
       Effect.gen(function* () {

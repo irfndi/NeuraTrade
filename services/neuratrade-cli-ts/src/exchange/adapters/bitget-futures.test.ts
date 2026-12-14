@@ -223,6 +223,47 @@ describe("BitgetFuturesExchangeAdapter", () => {
     expect(calls).toContain("placeFuturesOrder:BTCUSDT:buy:no");
   });
 
+  // Review 6313499252 #10 (outside-diff): a margin-mode safety denial
+  // runs BEFORE placeFuturesOrder, so it is a definite pre-submission
+  // rejection — the ladder suppresses the entry and continues to
+  // held-rung exits instead of rolling the bar back.
+  it("tags margin-mode safety denials as definite pre-submission", async () => {
+    const outcome = await run(
+      Effect.gen(function* () {
+        const adapter = yield* FuturesExchangeAdapter;
+        return yield* adapter
+          .placeOrder({
+            symbol: "BTC/USDT:USDT",
+            side: "buy",
+            type: "market",
+            size: money(0.1),
+            productType: "USDT-FUTURES",
+            // Stub holds a CROSSED long position: isolated conflicts.
+            marginMode: "isolated",
+            leverage: 10,
+          })
+          .pipe(
+            Effect.map((fill) => ({ ok: true as const, fill })),
+            Effect.catch((err) =>
+              Effect.succeed({
+                ok: false as const,
+                reason: err.reason,
+                rejectionKind: err.rejectionKind,
+              }),
+            ),
+          );
+      }),
+    );
+
+    expect(outcome.ok).toBe(false);
+    if (!outcome.ok) {
+      expect(outcome.reason).toContain("futures safety rejected");
+      expect(outcome.reason).toContain("marginMode isolated conflicts");
+      expect(outcome.rejectionKind).toBe("definite-pre-submission");
+    }
+    expect(calls.join("\n")).not.toContain("placeFuturesOrder");
+  });
+
   it("reads a position", async () => {
     const position = await run(
       Effect.gen(function* () {
@@ -738,6 +779,151 @@ describe("BitgetFuturesExchangeAdapter", () => {
       const message = exit.cause.toString();
       expect(message).toContain("Bitget API 400");
       expect(message).toContain("45015");
+    }
+  });
+
+  it("forwards the symbol-resolved product type to placement, lookup and cancel (6320349617 #1)", async () => {
+    // `BTC/USDC:USDC` with a `USDT-FUTURES` request resolves to
+    // `BTCUSDC` + `USDC-FUTURES` at placement; lookup/cancel must
+    // forward that same resolved product type, not the requested
+    // one — the stripped symbol cannot recover it downstream.
+    const cases = [
+      {
+        symbol: "BTC/USDC:USDC",
+        requestProductType: "USDT-FUTURES" as const,
+        quote: "USDC",
+        expected: "BTCUSDC:USDC-FUTURES",
+      },
+      {
+        symbol: "BTC/USDC:USDC",
+        requestProductType: "USDC-FUTURES" as const,
+        quote: "USDC",
+        expected: "BTCUSDC:USDC-FUTURES",
+      },
+      {
+        symbol: "BTC/USDT:USDT",
+        requestProductType: "USDT-FUTURES" as const,
+        quote: "USDT",
+        expected: "BTCUSDT:USDT-FUTURES",
+      },
+    ];
+    for (const testCase of cases) {
+      const seen = {
+        place: [] as string[],
+        lookup: [] as string[],
+        cancel: [] as string[],
+      };
+      const productType =
+        testCase.quote === "USDC" ? "USDC-FUTURES" : "USDT-FUTURES";
+      const client: BitgetClientImpl = {
+        ...makeStubClient(),
+        getContracts: () =>
+          Effect.succeed([
+            {
+              symbol: `BTC${testCase.quote}`,
+              baseCoin: "BTC",
+              quoteCoin: testCase.quote,
+              productType,
+              status: "online",
+              symbolStatus: "online",
+              pricePrecision: "2",
+              quantityPrecision: "4",
+              minTradeAmount: "5",
+              minTradeNum: "0.0001",
+              minTradeUSDT: "5",
+              maxLeverage: "125",
+              minLeverage: "1",
+              takerFeeRate: "0.0006",
+              makerFeeRate: "0.0002",
+            },
+          ]),
+        getFuturesBalances: () =>
+          Effect.succeed([
+            {
+              marginCoin: testCase.quote,
+              available: "100000",
+              locked: "0",
+              equity: "100000",
+              usdtEquity: "100000",
+            },
+          ]),
+        getFuturesPositions: () => Effect.succeed([]),
+        placeFuturesOrder: (order) =>
+          Effect.sync(() => {
+            seen.place.push(`${order.symbol}:${order.productType}`);
+            return {
+              orderId: "fut-1",
+              clientOid: order.clientOid ?? "",
+              symbol: order.symbol,
+              productType: order.productType,
+              side: order.side,
+              orderType: order.orderType,
+              status: "filled",
+              size: order.size,
+              price: order.price ?? "70000",
+              priceAvg: order.price ?? "70000",
+              filledSize: order.size,
+              filledAmount: "7000",
+              fee: "1",
+              marginMode: order.marginMode ?? "crossed",
+            };
+          }),
+        getFuturesOrder: (args) =>
+          Effect.sync(() => {
+            seen.lookup.push(`${args.symbol}:${args.productType}`);
+            return {
+              orderId: "fut-1",
+              clientOid: "",
+              symbol: args.symbol,
+              productType: args.productType,
+              side: "buy",
+              orderType: "market",
+              status: "filled",
+              size: "0.1",
+              price: "70000",
+              priceAvg: "70000",
+              filledSize: "0.1",
+              filledAmount: "7000",
+              fee: "1",
+              marginMode: "crossed",
+            };
+          }),
+        cancelFuturesOrder: (args) =>
+          Effect.sync(() => {
+            seen.cancel.push(`${args.symbol}:${args.productType}`);
+          }),
+      };
+      const adapter = makeBitgetFuturesAdapter(client);
+      await Effect.runPromise(
+        adapter.placeOrder({
+          symbol: testCase.symbol,
+          side: "buy",
+          type: "market",
+          size: money(0.1),
+          productType: testCase.requestProductType,
+          marginMode: "crossed",
+          leverage: 10,
+        }),
+      );
+      await Effect.runPromise(
+        adapter.getOrder!({
+          symbol: testCase.symbol,
+          orderId: "fut-1",
+          productType: testCase.requestProductType,
+        }),
+      );
+      await Effect.runPromise(
+        adapter.cancelOrder!({
+          symbol: testCase.symbol,
+          orderId: "fut-1",
+          productType: testCase.requestProductType,
+        }),
+      );
+      expect(seen.place).toEqual([testCase.expected]);
+      expect(seen.lookup.length).toBeGreaterThanOrEqual(2);
+      expect(new Set(seen.lookup)).toEqual(new Set([testCase.expected]));
+      expect(seen.cancel).toEqual([testCase.expected]);
+      expect(productType).toBe(testCase.expected.split(":")[1]);
     }
   });
 });

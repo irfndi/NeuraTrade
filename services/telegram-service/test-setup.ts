@@ -57,6 +57,11 @@ mock.module("grammy", () => {
       // Mock initialization - do nothing
     }
 
+    use(..._middleware: any[]) {
+      // Middleware (e.g. per-update timing) is accepted and ignored: the
+      // mock handleUpdate dispatches nothing, so there is no chain to run.
+    }
+
     command(_cmd: string, _handler: any) {
       // Do nothing
     }

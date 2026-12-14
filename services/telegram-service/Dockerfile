@@ -20,9 +20,11 @@ USER bun
 
 WORKDIR /app
 
-# Copy built artifacts and dependencies
+# Copy built artifacts only: `bun build` emits a single self-contained
+# dist/index.js (verified: boots with no node_modules), so the runtime
+# image ships no dependencies — previously the full node_modules
+# (incl. devDependencies: typescript, oxlint, tsgo) was copied in.
 COPY --chown=bun:bun --from=builder /app/dist ./dist
-COPY --chown=bun:bun --from=builder /app/node_modules ./node_modules
 COPY --chown=bun:bun package.json ./
 
 EXPOSE 3002

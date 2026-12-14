@@ -3,6 +3,7 @@ import {
   TelegramErrorInfo,
   isRetryableError,
 } from "./telegram-errors";
+import { logger } from "./src/utils/logger";
 
 /**
  * Configuration for retry behavior
@@ -49,9 +50,11 @@ export function calculateDelay(
   config: RetryConfig,
   retryAfter?: number,
 ): number {
-  // If Telegram specified a retry_after, use it (converted to ms)
+  // If Telegram specified a retry_after, use it (converted to ms) — capped
+  // at maxDelayMs so a hostile/buggy retry_after cannot park the caller
+  // for minutes (previously uncapped).
   if (retryAfter && retryAfter > 0) {
-    return retryAfter * 1000;
+    return Math.min(retryAfter * 1000, config.maxDelayMs);
   }
 
   // Calculate exponential backoff
@@ -104,17 +107,18 @@ export async function withRetry<T>(
       lastError = errorClassifier(error as ClassifiableError);
 
       // Log the error with attempt info
-      console.error(
-        `[Retry] Attempt ${attempt + 1}/${fullConfig.maxRetries + 1} failed:`,
-        lastError.code,
-        lastError.message,
-      );
+      logger.warn("Retry attempt failed", {
+        attempt: attempt + 1,
+        maxAttempts: fullConfig.maxRetries + 1,
+        code: lastError.code,
+        message: lastError.message,
+      });
 
       // Don't retry non-retryable errors
       if (!isRetryableError(lastError.code)) {
-        console.log(
-          `[Retry] Error ${lastError.code} is not retryable, giving up`,
-        );
+        logger.warn("Retry giving up: non-retryable error", {
+          code: lastError.code,
+        });
         return {
           success: false,
           error: lastError,
@@ -124,13 +128,15 @@ export async function withRetry<T>(
 
       // Don't retry if we've exhausted attempts
       if (attempt >= fullConfig.maxRetries) {
-        console.log(`[Retry] Max retries (${fullConfig.maxRetries}) exhausted`);
+        logger.warn("Retry retries exhausted", {
+          maxRetries: fullConfig.maxRetries,
+        });
         break;
       }
 
       // Calculate and apply delay before next attempt
       const delay = calculateDelay(attempt, fullConfig, lastError.retryAfter);
-      console.log(`[Retry] Waiting ${delay}ms before retry...`);
+      logger.info("Retry waiting before next attempt", { delayMs: delay });
       await sleep(delay);
     }
   }

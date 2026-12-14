@@ -114,6 +114,11 @@ const repo: PaperTradingRepositoryService = {
     }),
   getLadderState: () => Effect.succeed(null),
   saveLadderState: () => Effect.succeed(undefined),
+  recordFlowClose: () => Effect.void,
+  recordLadderTrades: () => Effect.void,
+  recordLadderClose: () => Effect.succeed([]),
+  listPendingBreakerNotifications: () => Effect.succeed([]),
+  deleteBreakerNotification: () => Effect.void,
   resetGridState: () =>
     Effect.sync(() => {
       state = null;
@@ -121,6 +126,17 @@ const repo: PaperTradingRepositoryService = {
   recordGridTrade: (t: GridPaperTrade) =>
     Effect.sync(() => {
       trades.push(t);
+    }),
+  recordGridExit: (t: GridPaperTrade, next: GridPaperState) =>
+    Effect.sync(() => {
+      trades.push(t);
+      state = next;
+      return {
+        id: t.id,
+        realizedPnl: t.capitalAfter.minus(t.capitalBefore),
+        startOfDayCapital: t.capitalBefore,
+        date: t.closedAt.toISOString().slice(0, 10),
+      };
     }),
   listRecentGridTrades: (ex: string, sym: string, tf: string) =>
     Effect.succeed(

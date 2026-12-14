@@ -7,6 +7,9 @@ import {
   DEFAULT_SESSION_TTL_MS,
 } from "./types";
 
+/** Hard cap on tracked sessions (TTL alone bounds lifetime, not count). */
+const MAX_SESSIONS = 10_000;
+
 export class SessionManager {
   private sessions: Map<string, SessionState> = new Map();
   private readonly ttlMs: number;
@@ -57,6 +60,14 @@ export class SessionManager {
       );
     }
 
+    if (!this.sessions.has(chatId) && this.sessions.size >= MAX_SESSIONS) {
+      // Bound memory: expire stale entries first, then evict oldest.
+      this.cleanupExpired();
+      if (this.sessions.size >= MAX_SESSIONS) {
+        const oldest = this.sessions.keys().next().value;
+        if (oldest !== undefined) this.sessions.delete(oldest);
+      }
+    }
     this.sessions.set(chatId, session);
     return session;
   }

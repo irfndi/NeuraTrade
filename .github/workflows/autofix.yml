@@ -62,7 +62,7 @@ jobs:
             # Pinned to match package.json's oxlint version; `|| echo` stays
             # because unfixable findings are noise for a format job, not a
             # reason to fail it.
-            bunx oxlint@1.89.0 --fix . || echo "::warning::oxlint --fix reported findings (non-fatal)"
+            bunx oxlint@1.97.0 --fix . || echo "::warning::oxlint --fix reported findings (non-fatal)"
           fi
 
       - name: Format shell scripts

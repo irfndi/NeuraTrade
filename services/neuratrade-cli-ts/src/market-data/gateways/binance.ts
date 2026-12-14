@@ -60,7 +60,10 @@ function getJSON<T>(
     const controller = new AbortController();
     const timer = setTimeout(() => controller.abort(), timeoutMs);
     const url = `${baseUrl}${path}`;
-    const headers = { Accept: "application/json" };
+    const headers = {
+      Accept: "application/json",
+      "Accept-Encoding": "gzip, deflate, br",
+    };
     const requestBytes = requestByteLength(url, headers);
 
     const response = yield* Effect.tryPromise({

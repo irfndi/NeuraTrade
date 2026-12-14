@@ -37,6 +37,28 @@ function isProduction(): boolean {
   );
 }
 
+// Env is read once at module load (tests/setups that toggle env before
+// import still work; per-call process.env reads were pure overhead).
+const PRODUCTION = isProduction();
+
+const LEVEL_ORDER = {
+  info: 0,
+  warn: 1,
+  error: 2,
+} satisfies Record<LogLevel, number>;
+
+/** Minimum emitted level from LOG_LEVEL/TELEGRAM_LOG_LEVEL (default info). */
+function minLogLevel(): LogLevel {
+  const raw = (
+    process.env.TELEGRAM_LOG_LEVEL ||
+    process.env.LOG_LEVEL ||
+    "info"
+  ).toLowerCase();
+  return raw === "warn" || raw === "error" ? raw : "info";
+}
+
+const MIN_LEVEL = minLogLevel();
+
 function formatPretty(entry: LogEntry): string {
   const timestamp = entry.timestamp;
   const level = entry.level.toUpperCase().padEnd(5);
@@ -57,6 +79,7 @@ function log(
   error?: Error,
   context?: LogContext,
 ): void {
+  if (LEVEL_ORDER[level] < LEVEL_ORDER[MIN_LEVEL]) return;
   const entry: LogEntry = {
     timestamp: new Date().toISOString(),
     level,
@@ -75,7 +98,7 @@ function log(
     };
   }
 
-  const formatted = isProduction() ? formatJson(entry) : formatPretty(entry);
+  const formatted = PRODUCTION ? formatJson(entry) : formatPretty(entry);
 
   if (level === "error") {
     console.error(formatted);

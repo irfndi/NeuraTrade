@@ -4,11 +4,16 @@ import { Console, Effect, Layer, Option } from "effect";
 import { Database } from "bun:sqlite";
 import { resolve } from "node:path";
 import { Path, PathLive } from "../services/path.js";
-import { MarketDataGateway, MarketDataError } from "../market-data/gateway.js";
+import {
+  MarketDataGateway,
+  MarketDataError,
+  type MarketDataGatewayService,
+} from "../market-data/gateway.js";
 import {
   MarketDataRepository,
   MarketDataRepositoryError,
   MarketDataRepositorySQLiteLive,
+  type MarketDataRepositoryService,
 } from "../market-data/repository.js";
 import { MarketDataGatewayLive } from "../market-data/gateways/index.js";
 
@@ -203,6 +208,148 @@ function parseDateOption(
   });
 }
 
+interface CandleFetchWindow {
+  readonly exchange: string;
+  readonly symbol: string;
+  readonly timeframe: string;
+  readonly startTime: number;
+  readonly endTime: number;
+  readonly timeframeMs: number;
+  readonly candlesPerBatch: number;
+}
+
+/**
+ * Resume resolution: bars already in ohlcv_data would only be re-downloaded
+ * and discarded by INSERT OR IGNORE. When stored coverage reaches back to
+ * the window start, forward fetches resume after the newest stored bar — a
+ * steady-state daily top-up downloads ~1 batch instead of the whole window
+ * (~99% fewer requests). A stored range starting after the window start
+ * (leading hole) still fetches the full window to fill it.
+ */
+function resolveCandleResume(
+  repo: MarketDataRepositoryService,
+  args: FetchCandlesArgs,
+  window: CandleFetchWindow,
+): Effect.Effect<
+  { readonly resumeFromMs: number; readonly storedComplete: boolean },
+  MarketDataRepositoryError
+> {
+  return Effect.gen(function* () {
+    const none = { resumeFromMs: window.startTime, storedComplete: false };
+    if (args.noResume) return none;
+    const range = yield* repo.getCandleRange(
+      args.exchange,
+      args.symbol,
+      args.timeframe,
+    );
+    if (range.earliest === null || range.latest === null) return none;
+    if (
+      range.latest.getTime() < window.startTime ||
+      range.earliest.getTime() > window.startTime + window.timeframeMs
+    ) {
+      return none;
+    }
+    const resumeFromMs = Math.max(
+      window.startTime,
+      range.latest.getTime() + window.timeframeMs,
+    );
+    const storedComplete =
+      range.latest.getTime() >= window.endTime - window.timeframeMs;
+    if (resumeFromMs > window.startTime) {
+      yield* Console.log(
+        `Resume: ${range.count} candles already stored (${range.earliest.toISOString()} → ${range.latest.toISOString()}); ` +
+          (storedComplete
+            ? "window already covered, nothing to fetch"
+            : `fetching only the tail from ${new Date(resumeFromMs).toISOString()}`),
+      );
+    }
+    return { resumeFromMs, storedComplete };
+  });
+}
+
+/** Forward paging (Binance/Bitget): each batch starts after the last saved bar. */
+function fetchCandlesForward(
+  repo: MarketDataRepositoryService,
+  gateway: MarketDataGatewayService,
+  window: CandleFetchWindow,
+  fromMs: number,
+): Effect.Effect<number, MarketDataRepositoryError | MarketDataError> {
+  return Effect.gen(function* () {
+    let totalSaved = 0;
+    let currentStart = fromMs;
+    while (currentStart < window.endTime) {
+      const candles = yield* gateway.fetchOHLCV(
+        window.exchange,
+        window.symbol,
+        window.timeframe,
+        window.candlesPerBatch,
+        new Date(currentStart),
+      );
+      if (candles.length === 0) break;
+      const filtered = candles.filter(
+        (c) =>
+          c.timestamp.getTime() >= window.startTime &&
+          c.timestamp.getTime() <= window.endTime,
+      );
+      if (filtered.length === 0) break;
+      const saved = yield* repo.saveCandles(filtered);
+      totalSaved += saved;
+      yield* Console.log(
+        `Batch saved ${saved} candles up to ${filtered[filtered.length - 1].timestamp.toISOString()}`,
+      );
+      const lastTimestamp = filtered[filtered.length - 1].timestamp.getTime();
+      if (lastTimestamp <= currentStart) break;
+      currentStart = lastTimestamp + window.timeframeMs;
+      // Respectful rate limiting: 100ms between requests (10 req/s).
+      yield* Effect.sleep("100 millis");
+    }
+    return totalSaved;
+  });
+}
+
+/**
+ * Backward paging (Bybit): the gateway cursor is `end=` — each page returns
+ * the bars ending at the cursor (ascending). The forward loop saved ~1 row
+ * per run here (first page ends at the window start, no-progress guard
+ * broke). Page from endTime down to startTime instead.
+ */
+function fetchCandlesBackward(
+  repo: MarketDataRepositoryService,
+  gateway: MarketDataGatewayService,
+  window: CandleFetchWindow,
+): Effect.Effect<number, MarketDataRepositoryError | MarketDataError> {
+  return Effect.gen(function* () {
+    let totalSaved = 0;
+    let cursorMs = window.endTime;
+    while (cursorMs > window.startTime) {
+      const candles = yield* gateway.fetchOHLCV(
+        window.exchange,
+        window.symbol,
+        window.timeframe,
+        window.candlesPerBatch,
+        new Date(cursorMs),
+      );
+      if (candles.length === 0) break;
+      const filtered = candles.filter(
+        (c) =>
+          c.timestamp.getTime() >= window.startTime &&
+          c.timestamp.getTime() <= window.endTime,
+      );
+      if (filtered.length === 0) break;
+      const saved = yield* repo.saveCandles(filtered);
+      totalSaved += saved;
+      yield* Console.log(
+        `Batch saved ${saved} candles from ${filtered[0].timestamp.toISOString()}`,
+      );
+      const firstTimestamp = filtered[0].timestamp.getTime();
+      if (firstTimestamp >= cursorMs) break;
+      cursorMs = firstTimestamp - 1;
+      yield* Effect.sleep("100 millis");
+    }
+    return totalSaved;
+  });
+}
+
 function fetchCandlesProgram(args: FetchCandlesArgs) {
   return Effect.gen(function* () {
     const repo = yield* MarketDataRepository;
@@ -230,53 +377,42 @@ function fetchCandlesProgram(args: FetchCandlesArgs) {
     const timeframeMs = timeframeToMs(args.timeframe);
     const candlesPerBatch = Math.min(args.batch, 1000);
 
-    let totalSaved = 0;
-    let currentStart = startTime;
-
-    while (currentStart < endTime) {
-      const candles = yield* gateway.fetchOHLCV(
-        args.exchange,
-        args.symbol,
-        args.timeframe,
-        candlesPerBatch,
-        new Date(currentStart),
-      );
-
-      if (candles.length === 0) break;
-
-      const filtered = candles.filter(
-        (c) =>
-          c.timestamp.getTime() >= startTime &&
-          c.timestamp.getTime() <= endTime,
-      );
-      if (filtered.length === 0) break;
-
-      const saved = yield* repo.saveCandles(filtered);
-      totalSaved += saved;
-
-      yield* Console.log(
-        `Batch saved ${saved} candles up to ${filtered[filtered.length - 1].timestamp.toISOString()}`,
-      );
-
-      const lastTimestamp = filtered[filtered.length - 1].timestamp.getTime();
-      if (lastTimestamp <= currentStart) break;
-      currentStart = lastTimestamp + timeframeMs;
-
-      // Respectful rate limiting: 100ms between requests (10 req/s).
-      yield* Effect.sleep("100 millis");
-    }
-
-    const stored = yield* repo.getCandles({
+    const window: CandleFetchWindow = {
       exchange: args.exchange,
       symbol: args.symbol,
       timeframe: args.timeframe,
-    });
-    if (stored.length > 0) {
-      const first = stored[0].timestamp.toISOString();
-      const last = stored[stored.length - 1].timestamp.toISOString();
+      startTime,
+      endTime,
+      timeframeMs,
+      candlesPerBatch,
+    };
+    const { resumeFromMs, storedComplete } = yield* resolveCandleResume(
+      repo,
+      args,
+      window,
+    );
+
+    const totalSaved =
+      args.exchange.toLowerCase() === "bybit-futures"
+        ? storedComplete
+          ? 0
+          : yield* fetchCandlesBackward(repo, gateway, window)
+        : yield* fetchCandlesForward(repo, gateway, window, resumeFromMs);
+
+    // O(1) integrity read (was: materialize the symbol's entire history).
+    const storedRange = yield* repo.getCandleRange(
+      args.exchange,
+      args.symbol,
+      args.timeframe,
+    );
+    if (
+      storedRange.count > 0 &&
+      storedRange.earliest !== null &&
+      storedRange.latest !== null
+    ) {
       const expected = Math.floor((endTime - startTime) / timeframeMs) + 1;
       yield* Console.log(
-        `Integrity: ${stored.length} candles stored (${first} → ${last}), ~${expected} expected`,
+        `Integrity: ${storedRange.count} candles stored (${storedRange.earliest.toISOString()} → ${storedRange.latest.toISOString()}), ~${expected} expected`,
       );
     }
 
@@ -603,9 +739,26 @@ function fetchFundingRatesProgram(args: FetchFundingRatesArgs) {
     }
 
     const endTime = args.end ? args.end.getTime() : Date.now();
-    const startTime = args.start
+    let startTime = args.start
       ? args.start.getTime()
       : endTime - args.days * DAY_MS;
+
+    // Resume after the newest stored settlement instead of re-downloading
+    // the whole window into INSERT OR IGNORE (steady-state top-up = the
+    // settlements since the last run only).
+    if (!args.noResume) {
+      const latest = yield* repo.getLatestFundingRateBefore(
+        args.exchange,
+        args.symbol,
+        new Date(endTime),
+      );
+      if (latest !== null && latest.timestamp.getTime() > startTime) {
+        startTime = latest.timestamp.getTime() + 1;
+        if (startTime > endTime) {
+          return { fetched: 0, saved: 0 };
+        }
+      }
+    }
 
     // Funding settles every ~8h, so a 365-day window needs ~1,095 rows. A
     // single 1000-row request silently dropped the oldest settlements; the

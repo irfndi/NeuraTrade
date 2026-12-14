@@ -36,7 +36,7 @@ import {
 import { defaultComposerConfig } from "../scalping/composer.js";
 import { ExitEngineLive, SignalComposerLive } from "../scalping/services.js";
 import type { ComposerConfig } from "../scalping/types.js";
-import { Decimal, money } from "../utils/money.js";
+import { Decimal, money, toNumber } from "../utils/money.js";
 
 const scalpingServiceLayers = Layer.merge(SignalComposerLive, ExitEngineLive);
 
@@ -246,9 +246,42 @@ class InMemoryPaperRepository implements PaperTradingRepositoryService {
     return Effect.succeed(undefined);
   }
 
+  recordFlowClose() {
+    return Effect.void;
+  }
+
+  recordLadderTrades() {
+    return Effect.void;
+  }
+
+  recordLadderClose() {
+    return Effect.succeed([]);
+  }
+
+  listPendingBreakerNotifications() {
+    return Effect.succeed([]);
+  }
+
+  deleteBreakerNotification() {
+    return Effect.void;
+  }
+
   recordGridTrade(trade: GridPaperTrade) {
     return Effect.sync(() => {
       this.gridTrades.push(trade);
+    });
+  }
+
+  recordGridExit(trade: GridPaperTrade, state: GridPaperState) {
+    return Effect.sync(() => {
+      this.gridTrades.push(trade);
+      this.gridState = state;
+      return {
+        id: trade.id,
+        realizedPnl: trade.capitalAfter.minus(trade.capitalBefore),
+        startOfDayCapital: trade.capitalBefore,
+        date: trade.closedAt.toISOString().slice(0, 10),
+      };
     });
   }
 
@@ -330,8 +363,10 @@ class InMemoryCircuitBreaker implements CircuitBreakerService {
   constructor(private openState = false) {}
   readonly recordedPnl: number[] = [];
 
-  recordTradeResult(realizedPnl: number) {
-    this.recordedPnl.push(realizedPnl);
+  recordTradeResult(realizedPnl: Decimal | number) {
+    this.recordedPnl.push(
+      realizedPnl instanceof Decimal ? toNumber(realizedPnl) : realizedPnl,
+    );
     return Effect.void;
   }
 

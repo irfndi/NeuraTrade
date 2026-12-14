@@ -200,6 +200,17 @@ export interface LadderPaperTrade {
   readonly openedAt: Date;
   readonly closedAt: Date;
   /**
+   * Whether this close may START/restart the post-loss pause (review
+   * 6315959838 #5): boundary/liquidation/position stops stamped by
+   * `applyLadderRiskExit` carry `true`; an account-drawdown exit (same
+   * `"stop"` reason, `pauseAfterLoss: false` in the model) carries
+   * `false`. Persisted in the recovery payload so replay restores a
+   * loss pause only for eligible closes — inferring from the reason
+   * alone restarted the pause for drawdown exits. Absent on legacy
+   * rows/payloads (replay falls back to the reason+loss rule).
+   */
+  readonly pauseEligible?: boolean;
+  /**
    * Exchange fill evidence for a LIVE rung (mirrors GridPaperTrade). Undefined
    * for simulated paper fills — those have no venue order behind them.
    */
@@ -277,6 +288,90 @@ export interface LadderPaperRungState {
    */
   readonly filledQty?: number;
   /**
+   * Exact confirmed quantity as Decimal text (review 6316236166): the
+   * numeric `filledQty` above is rounded to 8dp for display/legacy
+   * paths, so a confirmed `0.250000004` would reload as `0.25` and a
+   * rounded close request would book the rung closed with dust held.
+   * Persisted verbatim (never through a number) so a checkpoint reload
+   * sizes the close request and the full-fill comparison from the
+   * exact held quantity.
+   */
+  readonly filledQtyExact?: string;
+  /**
+   * Venue quantity STILL HELD after confirmed partial exit(s), exact
+   * Decimal text (review 6317119584 #1). Separate from the original
+   * held `filledQtyExact` above: a partial close fill (0.25 of
+   * 0.250000004 held) is retained durably with the remainder
+   * (`0.000000004`) here, the next close request and its full-fill
+   * comparison size against this remainder, and the rung closes only
+   * when it reaches zero. Absent = nothing partially exited yet, so
+   * the full held quantity is still open.
+   */
+  readonly remainingQtyExact?: string;
+  /**
+   * Cumulative venue-confirmed partial-exit quantity already taken
+   * from this rung (review 6317119584 #1), exact Decimal text. The
+   * completing close books ONE cumulative trade: entry/exit filled
+   * quantities include this quantity, not just the final fill.
+   */
+  readonly partialExitQtyExact?: string;
+  /**
+   * Cumulative confirmed PnL component of the partial exits already
+   * taken (review 6317119584 #1): Σ(priceDelta × filledQty − exitFee)
+   * over every partial fill, EXCLUDING the entry fee (charged once,
+   * in the completing trade). Exact Decimal text, may be negative.
+   */
+  readonly partialExitComponentExact?: string;
+  /**
+   * Cumulative exit fees charged by the partial fills already taken
+   * (review 6317119584 #1), exact Decimal text, so the completing
+   * trade's exit fee is cumulative too.
+   */
+  readonly partialExitFeeExact?: string;
+  /**
+   * Outstanding venue close order that produced the latest partial
+   * exit (review 6319523445 #2), exact Decimal text for its cumulative
+   * snapshot. Bybit limit closes are GTC: the original order can fill
+   * its remainder after the partial checkpoint, so the next attempt
+   * must fetch/reconcile THIS order's final cumulative fill (and
+   * cancel it while resting) before submitting a replacement close
+   * for the remainder. Absent = no close order is outstanding.
+   */
+  readonly partialCloseOrderId?: string;
+  /** Cumulative filled quantity of `partialCloseOrderId` at snapshot. */
+  readonly partialCloseOrderQtyExact?: string;
+  /** Cumulative notional (`avgPrice * cumQty`) of that order at snapshot. */
+  readonly partialCloseOrderNotionalExact?: string;
+  /** Cumulative fee of that order at snapshot. */
+  readonly partialCloseOrderFeeExact?: string;
+  /**
+   * Timestamp (ms epoch) of the candle that triggered the partial
+   * close order above (review 6319523445 #2). Persisted with the
+   * other partial-order fields so standalone reconciliation can
+   * stamp its synthetic close with THIS order's own trigger candle
+   * instead of the oldest pending exit-only marker, which may
+   * belong to an unrelated earlier close (wrong `closedAt`, wrong
+   * UTC day for daily-loss accounting). Absent on pre-#2
+   * checkpoints (legacy rows keep the marker fallback).
+   */
+  readonly partialCloseTriggerTimestamp?: number;
+  /**
+   * Original exit reason of `partialCloseOrderId` (review 6322651496
+   * #2): persisted with the outstanding order so a later completion
+   * books the reason that actually triggered the order — a losing
+   * `max_hold` completion must not be restated as a `stop`. Absent on
+   * pre-fix checkpoints (legacy rows keep the stop fallback).
+   */
+  readonly partialCloseReason?: "target" | "stop" | "liquidation" | "max_hold";
+  /**
+   * Whether the original exit was eligible to start the post-loss
+   * pause (review 6322651496 #2): the stamped risk-exit closes only.
+   * Persisted with the outstanding order so completion/recovery can
+   * tell a pausing boundary stop from a non-pausing account-drawdown
+   * stop or max-hold exit. Absent on pre-fix checkpoints.
+   */
+  readonly partialClosePauseEligible?: boolean;
+  /**
    * Venue evidence for a LIVE fill: `entryPrice`/`filledQty` above carry the
    * CONFIRMED values from this order, and the absolute quote-currency fee it
    * charged. Absent for simulated fills (no venue order exists).
@@ -284,6 +379,31 @@ export interface LadderPaperRungState {
   readonly entryFillSource?: "live";
   readonly entryOrderId?: string;
   readonly entryFee?: Money;
+  /**
+   * Venue bracket (TP/SL via setTradingStop) not yet confirmed for this
+   * retained fill (review 6311103299): set when the confirmed entry is
+   * persisted BEFORE bracket attachment, cleared only after the venue
+   * accepts setTradingStop. A restart retries attachment for the
+   * still-held rung instead of skipping it as already-filled.
+   */
+  readonly bracketPending?: boolean;
+  /**
+   * Exact TP/SL prices first submitted with the venue bracket
+   * (review 6311517190 #2). Persisted with the entry checkpoint at the
+   * first attempt so a retry resends the same prices instead of
+   * recomputing them from the confirmed fill price.
+   */
+  readonly bracketTakeProfit?: number;
+  readonly bracketStopLoss?: number;
+  /**
+   * Position fraction (0..1 of capital for the whole ladder) in force when
+   * this rung FILLED. Held-rung realized/unrealized PnL sizes from this
+   * persisted value, never from the CURRENT maxPositionPct cap — a later
+   * cap of 0 (stale rebalance plan) must not zero a held rung's PnL.
+   * Absent on legacy rungs filled before this field existed (callers fall
+   * back to the current options fraction).
+   */
+  readonly positionFraction?: number;
 }
 
 /**
@@ -323,4 +443,86 @@ export interface LadderPaperState {
   /** Timestamp of the last processed candle (replay bookkeeping). */
   readonly lastTimestamp: Date | null;
   readonly updatedAt: Date;
+  /**
+   * Reseed generation (0 = original seeding). Incremented when a flat
+   * config-mismatch reseed replaces this state with fresh capital while
+   * historical trades are retained: pool-snapshot derivation must only
+   * count PnL booked under the CURRENT generation, or pre-reseed gains
+   * would be added to the reset balance. Absent on legacy rows (= 0).
+   */
+  readonly stateGeneration?: number;
+  /** ISO timestamp when the current generation was seeded. */
+  readonly generationStartedAt?: string;
+  /**
+   * Monotonic checkpoint revision (review 6314892115 #5/#6): assigned by
+   * the repository on every upsert (stored revision + 1), never from the
+   * wall clock. Recovery merges compare revisions — not `updatedAt` — so
+   * same-millisecond writes cannot drop a later confirmed entry, and a
+   * replay write preserves the checkpoint revision it merged onto.
+   * Absent on legacy rows (= 0).
+   */
+  readonly checkpointRevision?: number;
+  /** Exit-only restrictions for recovered candles (reviews 6312368739
+   *  #7, 6312860851 #6): epoch-ms timestamps of EVERY candle partially
+   *  consumed by a confirmed-close replay whose cursor stayed
+   *  pre-candle. A catch-up iteration can confirm closes on several
+   *  candles before stopping, so a single last-write-wins marker would
+   *  lose all but the last restriction. Persisted with the replayed
+   *  state so the restrictions survive failures between replay and each
+   *  candle's commit; each timestamp is removed only when a commit
+   *  actually processes that candle. */
+  readonly exitOnlyCandles?: readonly number[];
+  /**
+   * Candle timestamps whose carried pause bar was already consumed by a
+   * recovery replay booking (review 6315242773 #3): two recovery rows
+   * for the same candle must consume ONE bar between them (a normal
+   * commit decrements once per processed paused bar), so replay checks
+   * this set before decrementing again. Written in the same booking
+   * transaction as the replayed state; pruned once the cursor passes
+   * the candle.
+   */
+  readonly pauseConsumedCandles?: readonly number[];
+}
+
+/**
+ * Durable close record for the Flow Ignition engine.
+ *
+ * The flow engine used to keep no trade history at all: `flow_trade_state`
+ * held the open position and its `capital` was never updated, so every risk
+ * check evaluated the untouched opening configuration and the daily-loss
+ * limit could not see flow PnL (state-machines.md RISK-03). One row per
+ * closed flow trade makes realized PnL and the trade count observable.
+ */
+export interface FlowTradeRecord {
+  readonly id: string;
+  readonly exchange: string;
+  readonly symbol: string;
+  readonly timeframe: string;
+  readonly side: "LONG" | "SHORT";
+  readonly entryPrice: number;
+  readonly exitPrice: number;
+  readonly qty: number;
+  readonly capitalBefore: number;
+  readonly capitalAfter: number;
+  readonly pnl: number;
+  readonly pnlPct: number;
+  readonly exitReason: "stop" | "emergency" | "time";
+  readonly openedAt: Date;
+  readonly closedAt: Date;
+  /**
+   * Exact Decimal strings for the monetary fields (PR #490 re-review
+   * finding 14): the REAL columns above are display/compat mirrors; every
+   * risk read prefers these TEXT columns so sub-cent PnL (e.g. -0.000000004)
+   * is not rounded to zero before the ledger sees it. Absent on legacy
+   * records — the repository falls back to the number's string form.
+   */
+  readonly entryPriceDecimal?: string;
+  readonly exitPriceDecimal?: string;
+  readonly qtyDecimal?: string;
+  readonly capitalBeforeDecimal?: string;
+  readonly capitalAfterDecimal?: string;
+  readonly pnlDecimal?: string;
+  readonly pnlPctDecimal?: string;
+  /** Confirmed venue close order identity (recovery/reconciliation). */
+  readonly exitOrderId?: string;
 }

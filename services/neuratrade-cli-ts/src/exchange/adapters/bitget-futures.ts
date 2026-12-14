@@ -1,11 +1,12 @@
 import { Effect, Layer } from "effect";
-import { ExchangeError } from "../adapter.js";
+import { ExchangeError, definitePreSubmissionRejection } from "../adapter.js";
 import {
   FuturesExchangeAdapter,
   type FuturesExchangeAdapterService,
   type FuturesBalance,
   type FuturesOrderFill,
   type FuturesOrderRequest,
+  type FuturesOrderStatus,
   type FuturesPosition,
 } from "../futures-adapter.js";
 import {
@@ -114,9 +115,11 @@ export function makeBitgetFuturesAdapter(
         lastPrice: ticker.lastPrice,
         leverage: String(order.leverage ?? 1),
       }).pipe(
-        Effect.mapError(
-          (err) =>
-            new ExchangeError(`futures guard rejected: ${err.reason}`, err),
+        Effect.mapError((err) =>
+          definitePreSubmissionRejection(
+            `futures guard rejected: ${err.reason}`,
+            err,
+          ),
         ),
       );
       return contract;
@@ -194,9 +197,11 @@ export function makeBitgetFuturesAdapter(
           ? String(finalOrder.leverage)
           : undefined,
       }).pipe(
-        Effect.mapError(
-          (err) =>
-            new ExchangeError(`futures safety rejected: ${err.reason}`, err),
+        Effect.mapError((err) =>
+          definitePreSubmissionRejection(
+            `futures safety rejected: ${err.reason}`,
+            err,
+          ),
         ),
       );
 
@@ -358,6 +363,62 @@ export function makeBitgetFuturesAdapter(
   return {
     placeOrder,
     closePosition,
+
+    // Cumulative order lookup for partial-close reconciliation (review
+    // 6319523445 #2): a poll return with a positive fill can leave a
+    // resting remainder, exactly as on Bybit. A record with no orderId
+    // and no status is "not indexed / no record", reported as null.
+    getOrder: (request) =>
+      Effect.gen(function* () {
+        // Forward the product type resolved from the symbol (placement
+        // does the same): `BTC/USDC:USDC` with a `USDT-FUTURES` request
+        // resolves to `BTCUSDC` + `USDC-FUTURES`, and the client cannot
+        // recover that from the stripped symbol alone (review
+        // 6320349617 #1).
+        const { symbol: bsymbol, productType } = toBitgetFuturesSymbol(
+          request.symbol,
+          toBitgetProductType(request.productType),
+        );
+        const data = yield* withError(
+          client.getFuturesOrder({
+            symbol: bsymbol,
+            productType,
+            orderId: request.orderId,
+          }),
+        );
+        if (data.orderId === "" && String(data.status ?? "") === "") {
+          return null;
+        }
+        const status: FuturesOrderStatus = {
+          orderId: data.orderId || request.orderId,
+          symbol: request.symbol,
+          side: data.side,
+          status: String(data.status ?? ""),
+          resting: bitgetOrderStatusCanStillFill(String(data.status ?? "")),
+          filledQty: money(data.filledSize),
+          filledPrice: money(data.priceAvg),
+          fee: money(data.fee).abs(),
+        };
+        return status;
+      }),
+
+    cancelOrder: (request) =>
+      Effect.gen(function* () {
+        // Same resolved product type as placement/lookup above (review
+        // 6320349617 #1): cancelling under `USDT-FUTURES` would target a
+        // different product than the one that accepted the order.
+        const { symbol: bsymbol, productType } = toBitgetFuturesSymbol(
+          request.symbol,
+          toBitgetProductType(request.productType),
+        );
+        yield* withError(
+          client.cancelFuturesOrder({
+            symbol: bsymbol,
+            productType,
+            orderId: request.orderId,
+          }),
+        );
+      }),
 
     getPosition: (symbol, productType) =>
       Effect.gen(function* () {

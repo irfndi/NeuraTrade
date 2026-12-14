@@ -156,9 +156,42 @@ class InMemRepo implements PaperTradingRepositoryService {
   saveLadderState() {
     return Effect.succeed(undefined);
   }
+
+  recordFlowClose() {
+    return Effect.void;
+  }
+
+  recordLadderTrades() {
+    return Effect.void;
+  }
+
+  recordLadderClose() {
+    return Effect.succeed([]);
+  }
+
+  listPendingBreakerNotifications() {
+    return Effect.succeed([]);
+  }
+
+  deleteBreakerNotification() {
+    return Effect.void;
+  }
   recordGridTrade(trade: GridPaperTrade) {
     return Effect.sync(() => {
       this.trades.push(trade);
+    });
+  }
+
+  recordGridExit(trade: GridPaperTrade, state: GridPaperState) {
+    return Effect.sync(() => {
+      this.trades.push(trade);
+      this.state = state;
+      return {
+        id: trade.id,
+        realizedPnl: trade.capitalAfter.minus(trade.capitalBefore),
+        startOfDayCapital: trade.capitalBefore,
+        date: trade.closedAt.toISOString().slice(0, 10),
+      };
     });
   }
   listRecentGridTrades(
