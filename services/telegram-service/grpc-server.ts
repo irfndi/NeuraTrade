@@ -1,6 +1,6 @@
 import { Buffer } from "node:buffer";
 import * as grpc from "@grpc/grpc-js";
-import { createHash, timingSafeEqual } from "node:crypto";
+import { createHmac, randomBytes, timingSafeEqual } from "node:crypto";
 import {
   TelegramServiceService,
   type TelegramServiceServer,
@@ -37,21 +37,30 @@ const HEALTH_CHECK_METHOD_PATH = "/telegram.TelegramService/HealthCheck";
 const CREDENTIAL_COMPARE_BYTES = 4096;
 
 /**
- * Timing-safe credential comparison via fixed-size SHA-256 digests. The
- * previous scheme allocated two 4 KiB padded buffers and ran a per-byte
- * copy loop on EVERY authenticated request. Expected secrets come from a
- * tiny config set, so their digests are cached (bounded); the provided
- * secret is hashed per call (one 32-byte compare, no padding loops).
- * Semantics preserved: empty secrets never match, lengths must be equal
- * and within the 4096-byte bound.
+ * Timing-safe credential comparison via fixed-size HMAC-SHA256 digests
+ * keyed with a per-process random key. The previous scheme allocated two
+ * 4 KiB padded buffers and ran a per-byte copy loop on EVERY authenticated
+ * request; unkeyed SHA-256 was then flagged by CodeQL
+ * (js/insufficient-password-hash) because the inputs are secrets — these
+ * are high-entropy API tokens, not user passwords, and the keyed digest
+ * exists purely to give timingSafeEqual equal-length inputs, never for
+ * storage. Expected-secret digests are cached (bounded config set); the
+ * provided secret is MACed per call. Semantics preserved: empty secrets
+ * never match, lengths must be equal and within the 4096-byte bound.
  */
+const DIGEST_KEY = randomBytes(32);
+
+function credentialDigest(value: Buffer): Buffer {
+  return createHmac("sha256", DIGEST_KEY).update(value).digest();
+}
+
 const expectedDigestCache = new Map<string, Buffer>();
 
 function expectedDigest(expected: string): Buffer {
   let digest = expectedDigestCache.get(expected);
   if (digest === undefined) {
     if (expectedDigestCache.size >= 16) expectedDigestCache.clear();
-    digest = createHash("sha256").update(expected, "utf8").digest();
+    digest = credentialDigest(Buffer.from(expected, "utf8"));
     expectedDigestCache.set(expected, digest);
   }
   return digest;
@@ -70,8 +79,10 @@ export function safeCredentialEqual(
   ) {
     return false;
   }
-  const providedDigest = createHash("sha256").update(providedBytes).digest();
-  return timingSafeEqual(providedDigest, expectedDigest(expected));
+  return timingSafeEqual(
+    credentialDigest(providedBytes),
+    expectedDigest(expected),
+  );
 }
 
 export function createAuthInterceptor(
