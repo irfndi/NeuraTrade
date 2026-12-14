@@ -238,8 +238,9 @@ def filled_dominates_gates(ch, owt):
 # services/neuratrade-cli-ts/src/risk/guards.ts (`makeRiskGuard`), whose
 # float division/rounding can differ at boundaries. The mirror also assumes
 # non-negative money inputs (Rust `Money` is signed i64; `pct_of` clamps
-# negative percentages to 0, which U32 cannot represent; pct_risk also
-# saturates above U32.MAX — see its note below).
+# negative percentages to 0, which U32 cannot represent; the pct_risk
+# VALUE saturates above U32.MAX, but the cap checks go through pct_le_cap,
+# which carries the quotient overflow and rejects instead — see below).
 #
 # DEFAULT DIVERGENCE (flagged, NOT fixed here): TS live defaults are
 # maxDrawdownPct=5 / maxDailyLossPct=2 (guards.ts `defaultRiskLimits(true)`)
@@ -262,15 +263,22 @@ def filled_dominates_gates(ch, owt):
 # from 16-bit limbs (each limb*100 fits U32) and divided by a 64-step
 # shift-subtract loop (Nat fuel); the remainder doubling detects its own
 # U32 overflow (rem >= 2^31) instead of wrapping silently.
-# LIMITATION (explicit): the result type is U32, so a true percentage
-# above U32.MAX (4294967295) saturates at U32.MAX instead of matching
-# Rust's i128 value. The mirror is exact whenever the true percentage
-# fits U32; above that the cap comparisons this pct feeds still see
-# "greater than any cap < U32.MAX".
-def pct_div64_go(fuel: Nat, +whole: U32, +rem: U32, +dhi: U32, +dlo: U32, +qhi: U32, +qlo: U32) -> U32:
+# SATURATION vs CAP DECISIONS (CR 6324102388): the pct_risk VALUE is U32,
+# so a true percentage above U32.MAX (4294967295) saturates at U32.MAX
+# instead of matching Rust's i128 value. But the divider also returns the
+# quotient's high word as an overflow flag (`over`, i.e. qhi != 0), and the
+# cap checks below use pct_le_cap, NOT the saturated value: pct_le_cap
+# rejects whenever `over` is set, for every U32 cap including U32.MAX,
+# while an exact quotient equal to the cap (including == U32.MAX) passes.
+# So the cap DECISIONS are exact for all inputs (whole > 0); only the
+# reported pct_risk value saturates above U32.MAX.
+type PctQ is Data:
+  PctQ{q: U32, over: Bool}
+
+def pct_div64_go(fuel: Nat, +whole: U32, +rem: U32, +dhi: U32, +dlo: U32, +qhi: U32, +qlo: U32) -> PctQ:
   match fuel:
     case 0n:
-      Bool.pick(U32, U32.is_ne(qhi, {0 : U32}), {4294967295 : U32}, qlo)
+      PctQ{qlo, U32.is_ne(qhi, {0 : U32})}
     case 1n+p:
       bit_lo = U32.is_ge(dlo, {2147483648 : U32})
       bit_hi = U32.is_ge(dhi, {2147483648 : U32})
@@ -285,7 +293,7 @@ def pct_div64_go(fuel: Nat, +whole: U32, +rem: U32, +dhi: U32, +dlo: U32, +qhi: 
       qhi2 = U32.add(U32.shl(qhi), Bool.to_u32(bit_qlo))
       pct_div64_go(p, whole, rem2, dhi2, dlo2, qhi2, qlo2)
 
-def pct_risk_nz(+part: U32, whole: U32) -> U32:
+def pct_risk_nz_q(+part: U32, whole: U32) -> PctQ:
   hi16 = U32.shrn(part, 16n)
   lo16 = U32.and(part, {65535 : U32})
   +hi100 = U32.mul(hi16, {100 : U32})
@@ -297,8 +305,35 @@ def pct_risk_nz(+part: U32, whole: U32) -> U32:
   dhi = U32.add(ahi, carry)
   pct_div64_go(64n, whole, {0 : U32}, dhi, dlo, {0 : U32}, {0 : U32})
 
+# Saturating value extraction: overflow collapses to U32.MAX. (Own def:
+# Bend refuses to match on a computed value inline.)
+def pct_sat(pq: PctQ) -> U32:
+  match pq:
+    case PctQ{_, True{}}:
+      {4294967295 : U32}
+    case PctQ{q, False{}}:
+      q
+
+def pct_risk_nz(+part: U32, whole: U32) -> U32:
+  pct_sat(pct_risk_nz_q(part, whole))
+
 def pct_risk(+part: U32, +whole: U32) -> U32:
   Bool.pick(U32, U32.is_eq(whole, {0 : U32}), {0 : U32}, pct_risk_nz(part, whole))
+
+# Cap check on the TRUE quotient: reject on overflow for every U32 cap;
+# exact quotient == cap (including U32.MAX) passes. whole == 0: pct is 0.
+def pct_q_le_cap(pq: PctQ, cap: U32) -> Bool:
+  match pq:
+    case PctQ{_, True{}}:
+      False{}
+    case PctQ{q, False{}}:
+      Bool.not(U32.is_gt(q, cap))
+
+def pct_nz_le_cap(+part: U32, whole: U32, cap: U32) -> Bool:
+  pct_q_le_cap(pct_risk_nz_q(part, whole), cap)
+
+def pct_le_cap(+part: U32, +whole: U32, cap: U32) -> Bool:
+  Bool.or(U32.is_eq(whole, {0 : U32}), pct_nz_le_cap(part, whole, cap))
 
 # Boundary laws pinning the overflow fix at the CR counterexample and at
 # the saturation limit (concrete cases; symbolic laws cannot reduce).
@@ -329,19 +364,19 @@ def shortfall(+from_v: U32, +to_v: U32) -> U32:
   Bool.pick(U32, U32.is_ge(to_v, from_v), {0 : U32}, U32.sub(from_v, to_v))
 
 def position_ok(pos_val: U32, lev: U32, capital: U32, max_pos_pct: U32) -> Bool:
-  Bool.not(U32.is_gt(pct_risk(U32.div(pos_val, lev_floor(lev)), capital), max_pos_pct))
+  pct_le_cap(U32.div(pos_val, lev_floor(lev)), capital, max_pos_pct)
 
 def notional_ok(notional_val: U32, capital: U32, max_notional_pct: U32) -> Bool:
-  Bool.not(U32.is_gt(pct_risk(notional_val, capital), max_notional_pct))
+  pct_le_cap(notional_val, capital, max_notional_pct)
 
 def min_orderable_ok(min_orderable: U32, lev: U32, capital: U32, max_pos_pct: U32) -> Bool:
-  Bool.not(U32.is_gt(pct_risk(U32.div(min_orderable, lev_floor(lev)), capital), max_pos_pct))
+  pct_le_cap(U32.div(min_orderable, lev_floor(lev)), capital, max_pos_pct)
 
 def drawdown_ok(current: U32, +peak: U32, max_dd_pct: U32) -> Bool:
-  Bool.not(U32.is_gt(pct_risk(shortfall(peak, current), peak), max_dd_pct))
+  pct_le_cap(shortfall(peak, current), peak, max_dd_pct)
 
 def daily_loss_ok(current: U32, +day_start: U32, max_dl_pct: U32) -> Bool:
-  Bool.not(U32.is_gt(pct_risk(shortfall(day_start, current), day_start), max_dl_pct))
+  pct_le_cap(shortfall(day_start, current), day_start, max_dl_pct)
 
 # Rust: violation iff trades_today >= max (note >=, unlike the > caps above).
 def trades_ok(trades_today: U32, max_trades_day: U32) -> Bool:
@@ -363,6 +398,45 @@ def risk_ok(
     daily_loss_ok(current, day_start, max_dl_pct),
     trades_ok(trades_today, max_trades_day),
   )
+
+# Cap-decision laws at the overflow seam (CR 6324102388). pct_risk saturates
+# above, but pct_le_cap / notional_ok / risk_ok must reject a true quotient
+# > U32.MAX even when the cap is U32.MAX, and accept an exact == cap.
+# CR counterexample: 42949673*100/1 = 4294967300 > U32.MAX, cap U32.MAX.
+law pct_cap_rejects_cr_quotient_overflow:
+  { notional_ok({42949673 : U32}, {1 : U32}, {4294967295 : U32}) == False{} : Bool }
+
+# Exact U32.MAX+1: 1073741824*100/25 = 4294967296, cap U32.MAX.
+law pct_cap_rejects_quotient_max_plus_one:
+  { notional_ok({1073741824 : U32}, {25 : U32}, {4294967295 : U32}) == False{} : Bool }
+
+# Exact quotient == U32.MAX cap: 4294967295*100/100 = 4294967295, passes.
+law pct_cap_accepts_exact_u32_max:
+  { notional_ok({4294967295 : U32}, {100 : U32}, {4294967295 : U32}) == True{} : Bool }
+
+# Same counterexample through the full gate, other caps passing
+# (pos/min 0, drawdown/daily-loss shortfall 0, trades 0 < 1).
+law risk_ok_rejects_cr_quotient_overflow:
+  { risk_ok({0 : U32}, {42949673 : U32}, {0 : U32}, {1 : U32}, {1 : U32}, {1 : U32}, {1 : U32}, {1 : U32}, {0 : U32}, {100 : U32}, {4294967295 : U32}, {100 : U32}, {100 : U32}, {1 : U32}) == False{} : Bool }
+
+# Exact-max quotient through the full gate, other caps passing.
+law risk_ok_accepts_exact_u32_max_quotient:
+  { risk_ok({0 : U32}, {4294967295 : U32}, {0 : U32}, {1 : U32}, {100 : U32}, {1 : U32}, {1 : U32}, {1 : U32}, {0 : U32}, {100 : U32}, {4294967295 : U32}, {100 : U32}, {100 : U32}, {1 : U32}) == True{} : Bool }
+
+def pct_cap_rejects_cr_quotient_overflow():
+  {==}
+
+def pct_cap_rejects_quotient_max_plus_one():
+  {==}
+
+def pct_cap_accepts_exact_u32_max():
+  {==}
+
+def risk_ok_rejects_cr_quotient_overflow():
+  {==}
+
+def risk_ok_accepts_exact_u32_max_quotient():
+  {==}
 
 # Abstract layer: approve => each component ok, as `ok OR NOT approve`
 # (Bool.or matches its first arg, so splitting the target ok — and, for
@@ -421,9 +495,10 @@ law approve_requires_trades_ok:
   for t_ok: Bool
   { Bool.or(t_ok, Bool.not(caps_approve(s_ok, n_ok, m_ok, dd_ok, dl_ok, t_ok))) == True{} : Bool }
 
-# Concrete layer: approve => each pct inequality holds (phrased as
-# `not(pct > cap)`, or `not(trades >= max)` for the daily cap), for all
-# numeric inputs. Proofs apply the abstract laws to the concrete ok defs.
+# Concrete layer: approve => each pct cap holds (phrased as pct_le_cap,
+# which also rejects quotient overflow above U32.MAX; or
+# `not(trades >= max)` for the daily cap), for all numeric inputs.
+# Proofs apply the abstract laws to the concrete ok defs.
 law approve_implies_position_le:
   for +pos_val: U32
   for +notional_val: U32
@@ -439,7 +514,7 @@ law approve_implies_position_le:
   for +max_dd_pct: U32
   for +max_dl_pct: U32
   for +max_trades_day: U32
-  { Bool.or(Bool.not(U32.is_gt(pct_risk(U32.div(pos_val, lev_floor(lev)), capital), max_pos_pct)), Bool.not(risk_ok(pos_val, notional_val, min_orderable, lev, capital, current, peak, day_start, trades_today, max_pos_pct, max_notional_pct, max_dd_pct, max_dl_pct, max_trades_day))) == True{} : Bool }
+  { Bool.or(pct_le_cap(U32.div(pos_val, lev_floor(lev)), capital, max_pos_pct), Bool.not(risk_ok(pos_val, notional_val, min_orderable, lev, capital, current, peak, day_start, trades_today, max_pos_pct, max_notional_pct, max_dd_pct, max_dl_pct, max_trades_day))) == True{} : Bool }
 
 law approve_implies_notional_le:
   for +pos_val: U32
@@ -456,7 +531,7 @@ law approve_implies_notional_le:
   for +max_dd_pct: U32
   for +max_dl_pct: U32
   for +max_trades_day: U32
-  { Bool.or(Bool.not(U32.is_gt(pct_risk(notional_val, capital), max_notional_pct)), Bool.not(risk_ok(pos_val, notional_val, min_orderable, lev, capital, current, peak, day_start, trades_today, max_pos_pct, max_notional_pct, max_dd_pct, max_dl_pct, max_trades_day))) == True{} : Bool }
+  { Bool.or(pct_le_cap(notional_val, capital, max_notional_pct), Bool.not(risk_ok(pos_val, notional_val, min_orderable, lev, capital, current, peak, day_start, trades_today, max_pos_pct, max_notional_pct, max_dd_pct, max_dl_pct, max_trades_day))) == True{} : Bool }
 
 law approve_implies_min_orderable_le:
   for +pos_val: U32
@@ -473,7 +548,7 @@ law approve_implies_min_orderable_le:
   for +max_dd_pct: U32
   for +max_dl_pct: U32
   for +max_trades_day: U32
-  { Bool.or(Bool.not(U32.is_gt(pct_risk(U32.div(min_orderable, lev_floor(lev)), capital), max_pos_pct)), Bool.not(risk_ok(pos_val, notional_val, min_orderable, lev, capital, current, peak, day_start, trades_today, max_pos_pct, max_notional_pct, max_dd_pct, max_dl_pct, max_trades_day))) == True{} : Bool }
+  { Bool.or(pct_le_cap(U32.div(min_orderable, lev_floor(lev)), capital, max_pos_pct), Bool.not(risk_ok(pos_val, notional_val, min_orderable, lev, capital, current, peak, day_start, trades_today, max_pos_pct, max_notional_pct, max_dd_pct, max_dl_pct, max_trades_day))) == True{} : Bool }
 
 law approve_implies_drawdown_le:
   for +pos_val: U32
@@ -490,7 +565,7 @@ law approve_implies_drawdown_le:
   for +max_dd_pct: U32
   for +max_dl_pct: U32
   for +max_trades_day: U32
-  { Bool.or(Bool.not(U32.is_gt(pct_risk(shortfall(peak, current), peak), max_dd_pct)), Bool.not(risk_ok(pos_val, notional_val, min_orderable, lev, capital, current, peak, day_start, trades_today, max_pos_pct, max_notional_pct, max_dd_pct, max_dl_pct, max_trades_day))) == True{} : Bool }
+  { Bool.or(pct_le_cap(shortfall(peak, current), peak, max_dd_pct), Bool.not(risk_ok(pos_val, notional_val, min_orderable, lev, capital, current, peak, day_start, trades_today, max_pos_pct, max_notional_pct, max_dd_pct, max_dl_pct, max_trades_day))) == True{} : Bool }
 
 law approve_implies_daily_loss_le:
   for +pos_val: U32
@@ -507,7 +582,7 @@ law approve_implies_daily_loss_le:
   for +max_dd_pct: U32
   for +max_dl_pct: U32
   for +max_trades_day: U32
-  { Bool.or(Bool.not(U32.is_gt(pct_risk(shortfall(day_start, current), day_start), max_dl_pct)), Bool.not(risk_ok(pos_val, notional_val, min_orderable, lev, capital, current, peak, day_start, trades_today, max_pos_pct, max_notional_pct, max_dd_pct, max_dl_pct, max_trades_day))) == True{} : Bool }
+  { Bool.or(pct_le_cap(shortfall(day_start, current), day_start, max_dl_pct), Bool.not(risk_ok(pos_val, notional_val, min_orderable, lev, capital, current, peak, day_start, trades_today, max_pos_pct, max_notional_pct, max_dd_pct, max_dl_pct, max_trades_day))) == True{} : Bool }
 
 law approve_implies_trades_lt:
   for +pos_val: U32
