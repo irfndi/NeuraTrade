@@ -48,8 +48,11 @@ jobs:
   rust:
     name: Rust checks (fmt, clippy, examples)
     runs-on: ubuntu-latest
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.2.2
+        with:
+          persist-credentials: false
 
       - name: Install Rust toolchain (pinned 1.99.1)
         # `@stable` silently rolls daily, making fmt/clippy results
@@ -96,8 +99,11 @@ jobs:
   bend:
     name: Bend parity (grid + guards + search kernels)
     runs-on: ubuntu-latest
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.2.2
+        with:
+          persist-credentials: false
 
       - name: Install Bun
         uses: oven-sh/setup-bun@ecf28ddc73e819eb6fa29df6b34ef8921c743461 # v2
@@ -175,9 +181,12 @@ jobs:
   zig:
     name: Zig cross-build (box artifact)
     runs-on: ubuntu-latest
+    timeout-minutes: 30
     needs: [rust, bend]
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.2.2
+        with:
+          persist-credentials: false
 
       - name: Install Rust toolchain (pinned 1.99.1)
         # Same pin as the rust job; see that step's comment for the rationale.
