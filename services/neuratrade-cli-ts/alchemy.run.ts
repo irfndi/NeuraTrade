@@ -40,13 +40,13 @@ const bitgetUseSandbox = Config.Boolean("BITGET_USE_SANDBOX").pipe(
 );
 
 /**
- * Only the production stage owns the cron trigger. Preview/dev stages still
- * deploy a worker for manual HTTP testing but never schedule it, so the
- * project has exactly one cron-enabled worker. `alchemy deploy` defaults to
- * `live_<user>`; an explicit `--stage prod` is also accepted.
+ * Only the explicitly-named `prod` stage owns the cron trigger. Preview/dev
+ * stages (including alchemy's default `live_<user>` stage) still deploy a
+ * worker for manual HTTP testing but never schedule it, so the project has
+ * exactly one cron-enabled worker. Deploy the scheduler with
+ * `bunx alchemy deploy --stage prod`.
  */
-export const isProdStage = (stage: string): boolean =>
-  stage === "prod" || stage.startsWith("live_");
+export const isProdStage = (stage: string): boolean => stage === "prod";
 
 export const CRON_SCHEDULE = "0 */4 * * *";
 
