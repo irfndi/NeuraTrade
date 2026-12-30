@@ -4,7 +4,7 @@
 
 > **Local (pm2):** `services/neuratrade-cli-ts/ecosystem.demo-soak.config.cjs` runs the Bitget demo soak + universe watch under pm2 (`pm2 start ecosystem.demo-soak.config.cjs`). Env comes from the repo-root `.env` (gitignored; holds `BITGET_API_KEY/API_SECRET/PASSPHRASE`, `BITGET_USE_SANDBOX=true`, `CF_ADMIN_API_KEY`). Logs: `~/.neuratrade/logs/`. Monitor: `services/neuratrade-cli-ts/scripts/demo-soak-monitor.sh`.
 >
-> **Cloudflare (alchemy):** `services/neuratrade-cli-ts/alchemy.run.ts` defines the `neuratrade-universe-watch` worker (cron `0 */6 * * *`, KV `NeuraTradeWatchlist`). Deploy: `cd services/neuratrade-cli-ts && bunx alchemy deploy --env-file ../../.env --yes`. Secrets (`BITGET_*`, `CF_ADMIN_API_KEY`) are bound from the deployer env as `secret_text`. Verify: `GET /health`, `GET /watchlist`, `POST /scan` (x-api-key).
+> **Cloudflare (alchemy):** `services/neuratrade-cli-ts/alchemy.run.ts` defines the `neuratrade-universe-watch` worker (prod-stage-only cron `0 */4 * * *`, KV `NeuraTradeWatchlist`; each run scans 2 seed symbols and pages through the universe across runs). Deploy: `cd services/neuratrade-cli-ts && bunx alchemy deploy --env-file ../../.env --yes`. Only prod stages (`prod` or the default `live_*`) get the cron trigger; non-prod stages deploy without one. Secrets (`BITGET_*`, `CF_ADMIN_API_KEY`) are bound from the deployer env as `secret_text`. Verify: `GET /health`, `GET /watchlist`, `POST /scan` (x-api-key).
 
 # Legacy Deployment Guide (frozen)
 

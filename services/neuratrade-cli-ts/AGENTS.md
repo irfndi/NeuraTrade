@@ -175,9 +175,13 @@ as-Effects, requires `effect >= 4.0.0` — this package is on `effect@4.1.0`).
 - `bun run deploy:cf` / `dev:cf` / `destroy:cf` / `logs:cf` / `tail:cf`.
 - First deploy: interactive Cloudflare OAuth (no tokens needed); saved to
   `~/.alchemy/profiles.json`.
-- Worker `neuratrade-universe-watch` (async form): cron `0 */6 * * *` scans a
-  seeded symbol universe via live Bitget public candles and persists survivors
-  to KV as a `WatchlistEntry`-compatible whitelist. HTTP: `GET /health`,
+- Worker `neuratrade-universe-watch` (async form): prod-stage-only cron
+  `0 */4 * * *` scans a seeded symbol universe via live Bitget public candles
+  and persists survivors to KV as a `WatchlistEntry`-compatible whitelist.
+  Each invocation evaluates `WATCH_BATCH_SIZE` (2) seed symbols and pages the
+  rest across runs (`scan-state` KV cursor), keeping Workers Free CPU under
+  10 ms; the static futures-symbol list is cached in KV. Non-prod stages
+  deploy without crons (`isProdStage` in `alchemy.run.ts`). HTTP: `GET /health`,
   `GET /watchlist`, `POST /scan`, `PUT /seed` (admin-gated via
   `CF_ADMIN_API_KEY`, bound as a Cloudflare secret from the deployer env).
 - The porting seam: `src/cloudflare/market-data-repository.ts` implements only
