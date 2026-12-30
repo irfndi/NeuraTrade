@@ -1,6 +1,9 @@
 import { describe, expect, it } from "bun:test";
 import worker, {
+  CRON_INTERVAL_MS,
+  WATCH_BATCH_SIZE,
   WHITELIST_MAX_AGE_MS,
+  batchForSlot,
   buildWatchlistEnvelope,
   isWhitelistStale,
   parseWhitelistMeta,
@@ -192,6 +195,46 @@ describe("whitelist freshness (clever-cabin-gzk)", () => {
     expect(parseWhitelistMeta("not-json")).toBeNull();
     expect(parseWhitelistMeta(JSON.stringify({ nope: 1 }))).toBeNull();
     expect(isWhitelistStale(null)).toBe(true);
+  });
+
+  it("fails closed when the oldest scanned symbol exceeds the max age", () => {
+    const fresh = new Date().toISOString();
+    const old = new Date(
+      Date.now() - WHITELIST_MAX_AGE_MS - 1000,
+    ).toISOString();
+    expect(
+      isWhitelistStale({
+        updatedAt: fresh,
+        entries: 10,
+        survivors: 1,
+        ok: true,
+        oldestScannedAt: old,
+      }),
+    ).toBe(true);
+    expect(
+      isWhitelistStale({
+        updatedAt: fresh,
+        entries: 10,
+        survivors: 1,
+        ok: true,
+        oldestScannedAt: fresh,
+      }),
+    ).toBe(false);
+  });
+
+  it("cycles batches across cron slots covering the whole seed", () => {
+    const seed = ["A", "B", "C", "D", "E"];
+    const seen = new Set<string>();
+    for (
+      let slot = 0;
+      slot < Math.ceil(seed.length / WATCH_BATCH_SIZE);
+      slot += 1
+    ) {
+      const batch = batchForSlot(seed, slot * CRON_INTERVAL_MS);
+      expect(batch.symbols.length).toBeLessThanOrEqual(WATCH_BATCH_SIZE);
+      for (const symbol of batch.symbols) seen.add(symbol);
+    }
+    expect([...seen].sort()).toEqual(seed);
   });
 
   it("serves /watchlist/meta before any scan", async () => {

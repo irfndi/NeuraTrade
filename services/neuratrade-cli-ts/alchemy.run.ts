@@ -39,18 +39,35 @@ const bitgetUseSandbox = Config.Boolean("BITGET_USE_SANDBOX").pipe(
   Config.withDefault(true),
 );
 
-export const UniverseWatch = Cloudflare.Worker("neuratrade-universe-watch", {
-  main: "./src/cloudflare/worker.ts",
-  env: {
-    watchlist: Cloudflare.KV.Namespace("NeuraTradeWatchlist"),
-    adminKey,
-    bitgetApiKey,
-    bitgetApiSecret,
-    bitgetPassphrase,
-    bitgetUseSandbox,
-  },
-  crons: ["0 */6 * * *"],
-});
+/**
+ * Only the explicitly-named `prod` stage owns the cron trigger. Preview/dev
+ * stages (including alchemy's default `live_<user>` stage) still deploy a
+ * worker for manual HTTP testing but never schedule it, so the project has
+ * exactly one cron-enabled worker. Deploy the scheduler with
+ * `bunx alchemy deploy --stage prod`.
+ */
+export const isProdStage = (stage: string): boolean => stage === "prod";
+
+export const CRON_SCHEDULE = "0 */4 * * *";
+
+export const UniverseWatch = Cloudflare.Worker(
+  "neuratrade-universe-watch",
+  Effect.gen(function* () {
+    const stage = yield* Alchemy.Stage;
+    return {
+      main: "./src/cloudflare/worker.ts",
+      env: {
+        watchlist: Cloudflare.KV.Namespace("NeuraTradeWatchlist"),
+        adminKey,
+        bitgetApiKey,
+        bitgetApiSecret,
+        bitgetPassphrase,
+        bitgetUseSandbox,
+      },
+      crons: isProdStage(stage) ? [CRON_SCHEDULE] : undefined,
+    };
+  }),
+);
 
 export type UniverseWatchEnv = Cloudflare.InferEnv<typeof UniverseWatch>;
 
