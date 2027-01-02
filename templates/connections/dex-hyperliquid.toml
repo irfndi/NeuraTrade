@@ -15,7 +15,7 @@ signer_ref = "env:HYPERLIQUID_AGENT_PRIVATE_KEY"
 # signer_ref = "wallet_signer:ipc:/run/neuratrade/signer.sock"
 
 [chain]
-chain_id = 42161
+chain_id = 421614 # Arbitrum Sepolia testnet (use 42161 for Arbitrum One mainnet)
 rpc_url_ref = "env:HYPERLIQUID_API_URL"
 wallet_address_ref = "env:HYPERLIQUID_VAULT_ADDRESS"
 max_slippage_bps = 15

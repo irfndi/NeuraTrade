@@ -16,7 +16,7 @@ signer_ref = "wallet_signer:hardware:ledger-0"
 # signer_ref = "file:/run/secrets/evm_signer_key"
 
 [chain]
-chain_id = 42161
+chain_id = 421614 # Arbitrum Sepolia testnet (use 42161 for Arbitrum One mainnet)
 rpc_url_ref = "env:ARBITRUM_RPC_URL"
 ws_url_ref = "env:ARBITRUM_WS_URL"
 wallet_address_ref = "env:EVM_WALLET_ADDRESS"
