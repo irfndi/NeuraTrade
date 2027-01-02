@@ -1,0 +1,469 @@
+/// JSON-lines differential runner for the shadow scalping port. The TypeScript
+/// harness computes causal indicator snapshots and serializes one decision case
+/// per line; numeric outputs use f64 bit patterns so the harness can distinguish
+/// exact special values while applying its documented floating-point tolerance.
+namespace neuratrade.scalping_parity
+
+@derive(Copy)
+priv struct InvalidFixture {}
+
+priv fn field(n: std.json.DocNode, key: str) -> std.json.DocNode fails { InvalidFixture } {
+    let .Some(x) = n.get(key) else { fail InvalidFixture {} }
+    x
+}
+
+priv fn elem(n: std.json.DocNode, index: u64) -> std.json.DocNode fails { InvalidFixture } {
+    let .Some(x) = n.at(index) else { fail InvalidFixture {} }
+    x
+}
+
+priv fn req_f64(n: std.json.DocNode, key: str) -> f64 fails { InvalidFixture } {
+    let x = field(n, key)?
+    let .Some(v) = x.as_f64() else { fail InvalidFixture {} }
+    v
+}
+
+priv fn req_u64(n: std.json.DocNode, key: str) -> u64 fails { InvalidFixture } {
+    let x = field(n, key)?
+    let .Some(v) = x.as_u64() else { fail InvalidFixture {} }
+    v
+}
+
+priv fn req_i64(n: std.json.DocNode, key: str) -> i64 fails { InvalidFixture } {
+    let x = field(n, key)?
+    let .Some(v) = x.as_i64() else { fail InvalidFixture {} }
+    v
+}
+
+priv fn req_bool(n: std.json.DocNode, key: str) -> bool fails { InvalidFixture } {
+    let x = field(n, key)?
+    let .Some(v) = x.as_bool() else { fail InvalidFixture {} }
+    v
+}
+
+priv fn opt_f64(n: std.json.DocNode, key: str) -> Option<f64> {
+    match n.get(key) {
+        .Some(x) => x.as_f64()
+        .None => .None
+    }
+}
+
+priv fn opt_bool(n: std.json.DocNode, key: str) -> Option<bool> {
+    match n.get(key) {
+        .Some(x) => x.as_bool()
+        .None => .None
+    }
+}
+
+priv fn arr_f64(n: std.json.DocNode, index: u64) -> f64 fails { InvalidFixture } {
+    let x = elem(n, index)?
+    let .Some(v) = x.as_f64() else { fail InvalidFixture {} }
+    v
+}
+
+priv fn arr_i64(n: std.json.DocNode, index: u64) -> i64 fails { InvalidFixture } {
+    let x = elem(n, index)?
+    let .Some(v) = x.as_i64() else { fail InvalidFixture {} }
+    v
+}
+
+priv fn parse_candles(root: std.json.DocNode) -> Vec<neuratrade.scalping.Candle> fails { InvalidFixture } {
+    let rows = field(root, "candles")?
+    if !rows.is_array() { fail InvalidFixture {} }
+    let candles = Vec.new<neuratrade.scalping.Candle>()
+    for i in 0..rows.len() {
+        let row = elem(rows, i)?
+        candles.push(neuratrade.scalping.Candle {
+            timestamp_ms: arr_i64(row, 0)?
+            open: arr_f64(row, 1)?
+            high: arr_f64(row, 2)?
+            low: arr_f64(row, 3)?
+            close: arr_f64(row, 4)?
+            volume: arr_f64(row, 5)?
+        })
+    }
+    candles
+}
+
+priv fn parse_orderbook(root: std.json.DocNode) -> neuratrade.scalping.OrderBook fails { InvalidFixture } {
+    let ob = field(root, "orderbook")?
+    neuratrade.scalping.OrderBook {
+        spread: req_f64(ob, "spread")?
+        spread_percent: req_f64(ob, "spreadPercent")?
+        bid_depth: req_f64(ob, "bidDepth")?
+        ask_depth: req_f64(ob, "askDepth")?
+        imbalance: req_f64(ob, "imbalance")?
+        mid_price: req_f64(ob, "midPrice")?
+        timestamp_ms: req_i64(ob, "timestamp")?
+    }
+}
+
+priv fn parse_weights(n: std.json.DocNode) -> neuratrade.scalping.ComposerWeights fails { InvalidFixture } {
+    neuratrade.scalping.ComposerWeights {
+        spread: req_f64(n, "spread")?
+        imbalance: req_f64(n, "imbalance")?
+        volatility: req_f64(n, "volatility")?
+        trend: req_f64(n, "trend")?
+        liquidity: req_f64(n, "liquidity")?
+        rsi: req_f64(n, "rsi")?
+        rsi_pullback: req_f64(n, "rsiPullback")?
+        ema_pullback: req_f64(n, "emaPullback")?
+        regime: req_f64(n, "regime")?
+        funding: req_f64(n, "funding")?
+        connors_rsi2: req_f64(n, "connorsRsi2")?
+    }
+}
+
+priv fn parse_enabled(n: std.json.DocNode) -> neuratrade.scalping.ComposerEnabled fails { InvalidFixture } {
+    neuratrade.scalping.ComposerEnabled {
+        spread: req_bool(n, "spread")?
+        imbalance: req_bool(n, "imbalance")?
+        volatility: req_bool(n, "volatility")?
+        trend: req_bool(n, "trend")?
+        liquidity: req_bool(n, "liquidity")?
+        rsi: req_bool(n, "rsi")?
+        rsi_pullback: req_bool(n, "rsiPullback")?
+        ema_pullback: req_bool(n, "emaPullback")?
+        regime: req_bool(n, "regime")?
+        funding: req_bool(n, "funding")?
+        connors_rsi2: req_bool(n, "connorsRsi2")?
+    }
+}
+
+priv fn parse_stats(n: std.json.DocNode) -> neuratrade.scalping.SymbolStatistics fails { InvalidFixture } {
+    neuratrade.scalping.SymbolStatistics {
+        atr_14_pct: opt_f64(n, "atr14Pct")
+        atr_pct_median: opt_f64(n, "atrPctMedian")
+        atr_pct_20: opt_f64(n, "atrPct20")
+        atr_pct_80: opt_f64(n, "atrPct80")
+        annualized_volatility: req_f64(n, "annualizedVolatility")?
+        adx_14: opt_f64(n, "adx14")
+        is_trending: req_bool(n, "isTrending")?
+        volume_ratio: opt_f64(n, "volumeRatio")
+        sample_size: req_u64(n, "sampleSize")?
+    }
+}
+
+priv fn opt_stats(n: std.json.DocNode, key: str) -> Option<neuratrade.scalping.SymbolStatistics> fails { InvalidFixture } {
+    match n.get(key) {
+        .Some(x) => {
+            if x.is_object() { .Some(parse_stats(x)?) } else { .None }
+        }
+        .None => .None
+    }
+}
+
+priv fn regime_mode(v: u64) -> neuratrade.scalping.RegimeMode fails { InvalidFixture } {
+    if v == 1 { return .Reversion }
+    if v == 2 { return .Breakout }
+    if v == 0 { return .Trend }
+    fail InvalidFixture {}
+}
+
+priv fn trend_style(v: u64) -> neuratrade.scalping.TrendSignalStyle fails { InvalidFixture } {
+    if v == 1 { return .Cross }
+    if v == 0 { return .Slope }
+    fail InvalidFixture {}
+}
+
+priv fn parse_thresholds(n: std.json.DocNode) -> neuratrade.scalping.ComposerThresholds fails { InvalidFixture } {
+    neuratrade.scalping.ComposerThresholds {
+        spread_tight_pct: req_f64(n, "spreadTightPct")?
+        spread_moderate_pct: req_f64(n, "spreadModeratePct")?
+        spread_wide_pct: req_f64(n, "spreadWidePct")?
+        imbalance_weak: req_f64(n, "imbalanceWeak")?
+        imbalance_strong: req_f64(n, "imbalanceStrong")?
+        volatility_low_pct: req_f64(n, "volatilityLowPct")?
+        volatility_moderate_pct: req_f64(n, "volatilityModeratePct")?
+        volatility_high_pct: req_f64(n, "volatilityHighPct")?
+        trend_weak_pct: req_f64(n, "trendWeakPct")?
+        trend_strong_pct: req_f64(n, "trendStrongPct")?
+        liquidity_medium: req_f64(n, "liquidityMedium")?
+        liquidity_strong: req_f64(n, "liquidityStrong")?
+        rsi_period: req_u64(n, "rsiPeriod")?
+        rsi_oversold_strong: req_f64(n, "rsiOversoldStrong")?
+        rsi_oversold_medium: req_f64(n, "rsiOversoldMedium")?
+        rsi_overbought_medium: req_f64(n, "rsiOverboughtMedium")?
+        rsi_overbought_strong: req_f64(n, "rsiOverboughtStrong")?
+        adx_strong_trend: req_f64(n, "adxStrongTrend")?
+        adx_weak_trend: req_f64(n, "adxWeakTrend")?
+        adx_min: opt_f64(n, "adxMin")
+        atr_max_pct_of_price: req_f64(n, "atrMaxPctOfPrice")?
+        atr_min_pct_of_price: req_f64(n, "atrMinPctOfPrice")?
+        bollinger_entry_max_pct: req_f64(n, "bollingerEntryMaxPct")?
+        bollinger_entry_min_pct: req_f64(n, "bollingerEntryMinPct")?
+        min_confidence_spread: req_f64(n, "minConfidenceSpread")?
+        regime_mode: regime_mode(req_u64(n, "regimeMode")?)?
+        breakout_lookback: req_u64(n, "breakoutLookback")?
+        breakout_volume_min_ratio: req_f64(n, "breakoutVolumeMinRatio")?
+        breakout_adx_min: req_f64(n, "breakoutAdxMin")?
+        trend_filter_fast_period: req_u64(n, "trendFilterFastPeriod")?
+        trend_filter_slow_period: req_u64(n, "trendFilterSlowPeriod")?
+        trend_filter_period: req_u64(n, "trendFilterPeriod")?
+        entry_rsi_long_threshold: req_f64(n, "entryRsiLongThreshold")?
+        entry_rsi_short_threshold: req_f64(n, "entryRsiShortThreshold")?
+        funding_bias_threshold: req_f64(n, "fundingBiasThreshold")?
+        use_funding: req_bool(n, "useFunding")?
+        volume_min_ratio: req_f64(n, "volumeMinRatio")?
+        volume_lookback: req_u64(n, "volumeLookback")?
+        min_confluence: req_u64(n, "minConfluence")?
+        min_category_confluence: req_u64(n, "minCategoryConfluence")?
+        entry_candle_confirm: req_bool(n, "entryCandleConfirm")?
+        momentum_confirm_bars: req_u64(n, "momentumConfirmBars")?
+        directional_only: req_bool(n, "directionalOnly")?
+        rsi_follow_trend: req_bool(n, "rsiFollowTrend")?
+        strict_agreement: req_bool(n, "strictAgreement")?
+        max_spread_pct: req_f64(n, "maxSpreadPct")?
+        min_liquidity: req_f64(n, "minLiquidity")?
+        session_start_minutes: req_i64(n, "sessionStartMinutes")?
+        session_end_minutes: req_i64(n, "sessionEndMinutes")?
+        min_efficiency_ratio: req_f64(n, "minEfficiencyRatio")?
+        use_adaptive_market_filters: req_bool(n, "useAdaptiveMarketFilters")?
+        trend_signal_style: trend_style(req_u64(n, "trendSignalStyle")?)?
+        trend_fast_period: req_u64(n, "trendFastPeriod")?
+        trend_slow_period: req_u64(n, "trendSlowPeriod")?
+        symbol_stats: opt_stats(n, "symbolStats")?
+    }
+}
+
+priv fn parse_config(root: std.json.DocNode) -> neuratrade.scalping.ComposerConfig fails { InvalidFixture } {
+    let config = field(root, "config")?
+    let weights = parse_weights(field(config, "weights")?)?
+    let thresholds = parse_thresholds(field(config, "thresholds")?)?
+    let enabled_node = field(config, "enabled")?
+    let has_enabled = enabled_node.is_object()
+    let enabled = if has_enabled {
+        parse_enabled(enabled_node)?
+    } else {
+        neuratrade.scalping.ComposerEnabled {
+            spread: true
+            imbalance: true
+            volatility: true
+            trend: true
+            liquidity: true
+            rsi: true
+            rsi_pullback: true
+            ema_pullback: true
+            regime: true
+            funding: true
+            connors_rsi2: true
+        }
+    }
+    neuratrade.scalping.ComposerConfig { weights: weights, thresholds: thresholds, enabled: enabled, has_enabled: has_enabled }
+}
+
+priv fn parse_snapshot(root: std.json.DocNode) -> neuratrade.scalping.IndicatorSnapshot fails { InvalidFixture } {
+    let n = field(root, "snapshot")?
+    let rsi_previous = Vec.new<f64>()
+    let previous = field(n, "rsiPrevious")?
+    for i in 0..previous.len() {
+        let item = elem(previous, i)?
+        rsi_previous.push(item.as_f64() ?? std.f64.NAN)
+    }
+    let adx: Option<neuratrade.scalping.AdxPoint> = match n.get("adx") {
+        .Some(x) => {
+            if x.is_object() {
+                Option.Some(neuratrade.scalping.AdxPoint { adx: req_f64(x, "adx")?, plus_di: req_f64(x, "plusDI")?, minus_di: req_f64(x, "minusDI")? })
+            } else { Option.None }
+        }
+        .None => Option.None
+    }
+    let bollinger: Option<neuratrade.scalping.BollingerPosition> = match n.get("bollinger") {
+        .Some(x) => {
+            if x.is_object() {
+                Option.Some(neuratrade.scalping.BollingerPosition { upper: req_f64(x, "upper")?, middle: req_f64(x, "middle")?, lower: req_f64(x, "lower")?, percent_b: req_f64(x, "percentB")? })
+            } else { Option.None }
+        }
+        .None => Option.None
+    }
+    neuratrade.scalping.IndicatorSnapshot {
+        volatility: opt_f64(n, "volatility")
+        trend_fast: opt_f64(n, "trendFast")
+        trend_slow: opt_f64(n, "trendSlow")
+        trend_fast_prev: opt_f64(n, "trendFastPrev")
+        trend_slow_prev: opt_f64(n, "trendSlowPrev")
+        rsi: opt_f64(n, "rsi")
+        rsi_previous: rsi_previous
+        rsi2: opt_f64(n, "rsi2")
+        trend_filter_sma: opt_f64(n, "trendFilterSma")
+        adx: adx
+        atr: opt_f64(n, "atr")
+        bollinger: bollinger
+        volume_ratio: opt_f64(n, "volumeRatio")
+        higher_timeframe: opt_bool(n, "higherTimeframe")
+    }
+}
+
+priv fn parse_funding(root: std.json.DocNode) -> Vec<neuratrade.scalping.FundingRate> fails { InvalidFixture } {
+    let rows = field(root, "fundingRates")?
+    let funding = Vec.new<neuratrade.scalping.FundingRate>()
+    for i in 0..rows.len() {
+        let row = elem(rows, i)?
+        funding.push(neuratrade.scalping.FundingRate { timestamp_ms: arr_i64(row, 0)?, funding_rate: arr_f64(row, 1)? })
+    }
+    funding
+}
+
+priv fn write_number(mut out: std.text.Builder, x: f64) {
+    out.push_u64(std.f64.to_bits(x))
+    out.push_byte(',')
+}
+
+priv fn write_option(mut out: std.text.Builder, value: Option<f64>) {
+    match value {
+        .Some(x) => write_number(mut out, x)
+        .None => out.push_str("null,")
+    }
+}
+
+priv fn direction_name(direction: neuratrade.scalping.Direction) -> str {
+    match direction {
+        .Buy => "buy"
+        .Sell => "sell"
+        .Hold => "hold"
+    }
+}
+
+priv fn strength_name(strength: neuratrade.scalping.Strength) -> str {
+    match strength {
+        .Weak => "weak"
+        .Medium => "medium"
+        .Strong => "strong"
+    }
+}
+
+priv fn write_decision(mut out: std.text.Builder, decision: Option<neuratrade.scalping.SignalDecision>) {
+    match decision {
+        .Some(signal) => {
+            out.push_str("decision,")
+            out.push_str(direction_name(signal.direction))
+            out.push_byte(',')
+            write_number(mut out, signal.confidence)
+            out.push_u64(signal.components.len())
+            out.push_byte(',')
+            for component in signal.components {
+                out.push_str(component.name)
+                out.push_byte(',')
+                out.push_str(component.description)
+                out.push_byte(',')
+                write_number(mut out, component.value)
+                out.push_str(direction_name(component.signal))
+                out.push_byte(',')
+                out.push_str(strength_name(component.strength))
+                out.push_byte(',')
+                write_number(mut out, component.weight)
+            }
+            out.push_u64(signal.attribution.len())
+            out.push_byte(',')
+            for attribution in signal.attribution {
+                out.push_str(attribution.name)
+                out.push_byte(',')
+                write_number(mut out, attribution.weight)
+            }
+            write_number(mut out, signal.microstructure.spread)
+            write_number(mut out, signal.microstructure.spread_percent)
+            write_number(mut out, signal.microstructure.bid_depth)
+            write_number(mut out, signal.microstructure.ask_depth)
+            write_number(mut out, signal.microstructure.imbalance)
+            write_number(mut out, signal.microstructure.mid_price)
+            write_number(mut out, signal.microstructure.timestamp_ms.to_f64())
+            out.push_str(signal.timeframe)
+            out.push_byte(',')
+            out.push_u64(signal.candle_count)
+            out.push_byte(',')
+        }
+        .None => out.push_str("none,")
+    }
+}
+
+priv fn evaluate_composer(root: std.json.DocNode, mut out: std.text.Builder) fails { InvalidFixture } {
+    let synthetic = req_bool(root, "synthetic")?
+    let candles = parse_candles(root)?
+    let ob = parse_orderbook(root)?
+    let config = parse_config(root)?
+    let snapshot = parse_snapshot(root)?
+    let funding = parse_funding(root)?
+    let type_timeframe = field(root, "timeframe")?
+    let .Some(timeframe) = type_timeframe.as_str() else { fail InvalidFixture {} }
+    write_decision(mut out, neuratrade.scalping.compose_signal(synthetic, move timeframe, candles, ob, config, snapshot, funding))
+}
+
+priv fn evaluate_levels(root: std.json.DocNode, mut out: std.text.Builder) fails { InvalidFixture } {
+    let side_text = field(root, "side")?
+    let .Some(side_name) = side_text.as_str() else { fail InvalidFixture {} }
+    let side = if side_name == "long" { neuratrade.scalping.PositionSide.Long } else { neuratrade.scalping.PositionSide.Short }
+    let stats = opt_stats(root, "symbolStats")?
+    let options = neuratrade.scalping.ExitOptions {
+        side: side
+        entry_price: req_f64(root, "entryPrice")?
+        atr: opt_f64(root, "atr")
+        candles: parse_candles(root)?
+        use_atr: req_bool(root, "useAtr")?
+        atr_stop_multiplier: req_f64(root, "atrStopMultiplier")?
+        atr_risk_reward: req_f64(root, "atrRiskReward")?
+        stop_loss_pct: req_f64(root, "stopLossPct")?
+        take_profit_pct: req_f64(root, "takeProfitPct")?
+        scale_out_atr: req_f64(root, "scaleOutAtR")?
+        volatility_lookback: req_u64(root, "volatilityLookback")?
+        volatility_low_pct: req_f64(root, "volatilityLowPct")?
+        volatility_high_pct: req_f64(root, "volatilityHighPct")?
+        volatility_low_factor: req_f64(root, "volatilityLowFactor")?
+        volatility_high_factor: req_f64(root, "volatilityHighFactor")?
+        symbol_stats: stats
+        use_adaptive_stops: req_bool(root, "useAdaptiveStops")?
+        adaptive_stop_atr_multiplier: req_f64(root, "adaptiveStopAtrMultiplier")?
+        adaptive_risk_reward: req_f64(root, "adaptiveRiskReward")?
+    }
+    let levels = neuratrade.scalping.compute_exit_levels(options)
+    out.push_str("levels,")
+    write_number(mut out, levels.stop_loss)
+    write_number(mut out, levels.take_profit)
+    write_option(mut out, levels.scale_out_price)
+}
+
+priv fn evaluate_rsi(root: std.json.DocNode, mut out: std.text.Builder) fails { InvalidFixture } {
+    let side_text = field(root, "side")?
+    let .Some(side_name) = side_text.as_str() else { fail InvalidFixture {} }
+    let side = if side_name == "long" { neuratrade.scalping.PositionSide.Long } else { neuratrade.scalping.PositionSide.Short }
+    let candles = parse_candles(root)?
+    let result = neuratrade.scalping.check_rsi_exit(
+        side,
+        opt_f64(root, "rsi"),
+        req_u64(root, "exitRsiPeriod")?,
+        req_f64(root, "exitRsiLongLevel")?,
+        req_f64(root, "exitRsiShortLevel")?,
+        candles.len(),
+    )
+    out.push_str("rsi,")
+    out.push_bool(result)
+    out.push_byte(',')
+}
+
+priv fn evaluate_line(line: str, mut out: std.text.Builder) fails { InvalidFixture } {
+    let doc = std.json.Doc.parse(line) ?? fail InvalidFixture {}
+    let root = doc.root()
+    let type_node = field(root, "type")?
+    let .Some(case_type) = type_node.as_str() else { fail InvalidFixture {} }
+    if case_type == "composer" { evaluate_composer(root, mut out)?; return }
+    if case_type == "levels" { evaluate_levels(root, mut out)?; return }
+    if case_type == "rsi" { evaluate_rsi(root, mut out)?; return }
+    fail InvalidFixture {}
+}
+
+pub fn main() -> u8 needs { std.sys.Stdio } {
+    let bytes = std.bytes.Bytes.new()
+    while true {
+        let count = std.sys.Stdio.read_in(mut bytes) ?? return 1
+        if count == 0 { break }
+    }
+    let input = bytes.to_str() ?? return 1
+    let out = std.text.Builder.new()
+    for line in std.text.lines(input) {
+        if !line.is_empty() {
+            evaluate_line(line, mut out) ?? return 2
+            out.push_byte('\n')
+        }
+    }
+    std.sys.Stdio.write_out(out.to_str()) ?? return 1
+    0
+}
