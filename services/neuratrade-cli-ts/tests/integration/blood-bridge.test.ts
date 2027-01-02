@@ -172,4 +172,56 @@ describe("Blood bridge integration", () => {
       2.5,
     ]);
   });
+
+  it("rejects deterministic native domain inputs without poisoning the bridge", () => {
+    const bridge = new BloodBridge();
+    const rejections: unknown[] = [];
+
+    for (const invoke of [
+      () => bridge.inverseNormalCdf(0, new Float64Array(1)),
+      () =>
+        bridge.computePerformanceMetrics(
+          new Float64Array([1]),
+          10_000,
+          0,
+          0,
+          1,
+          0,
+          new Float64Array(8),
+        ),
+    ]) {
+      try {
+        invoke();
+      } catch (error) {
+        rejections.push(error);
+      }
+    }
+
+    expect(rejections).toHaveLength(2);
+    for (const rejection of rejections) {
+      if (!(rejection instanceof BloodBridgeError)) {
+        throw new Error(
+          `Expected a Blood bridge error, got ${String(rejection)}`,
+        );
+      }
+      expect(rejection.code).toBe("blood_error");
+    }
+
+    const output = new Float64Array(1);
+    expect(bridge.normalCdf(0, output)).toBe(1);
+    expect(Math.abs(output[0] - 0.5)).toBeLessThan(1e-12);
+  });
+
+  it("classifies deflated Sharpe values using the exported verdict constants", () => {
+    const bridge = new BloodBridge();
+    expect(bridge.classifyDeflatedSharpe(0.96)).toBe(
+      bridge.sharpeVerdictCodes.robust,
+    );
+    expect(bridge.classifyDeflatedSharpe(0.85)).toBe(
+      bridge.sharpeVerdictCodes.marginal,
+    );
+    expect(bridge.classifyDeflatedSharpe(0.5)).toBe(
+      bridge.sharpeVerdictCodes.likelyFalsePositive,
+    );
+  });
 });

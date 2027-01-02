@@ -55,6 +55,16 @@ describe("CLI e2e", () => {
     expect(stdout).toContain("Runtime file");
   });
 
+  it("fails at startup when the Blood library cannot load", async () => {
+    const { exitCode, stderr } = await runCli(["doctor"], {
+      NEURATRADE_HOME: home,
+      NEURATRADE_BLOOD_LIBRARY: "/nonexistent/libneuratrade-blood.so",
+    });
+    expect(exitCode).toBe(1);
+    expect(stderr).toContain("Blood bridge startup check failed");
+    expect(stderr).toContain("make blood-bridge-build");
+  });
+
   it("status reports unreachable backend when not running", async () => {
     const { exitCode, stdout } = await runCli(["status"], {
       NEURATRADE_HOME: home,

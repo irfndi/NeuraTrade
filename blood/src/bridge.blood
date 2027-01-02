@@ -196,12 +196,31 @@ pub fn deflated_sharpe(observed_sharpe: f64, n_obs: f64, skewness: f64, kurtosis
     }
 }
 
+priv const SHARPE_VERDICT_LIKELY_FALSE_POSITIVE: i64 = 0
+priv const SHARPE_VERDICT_MARGINAL: i64 = 1
+priv const SHARPE_VERDICT_ROBUST: i64 = 2
+
+@export("neuratrade_blood_sharpe_verdict_likely_false_positive")
+pub fn sharpe_verdict_likely_false_positive() -> i64 {
+    SHARPE_VERDICT_LIKELY_FALSE_POSITIVE
+}
+
+@export("neuratrade_blood_sharpe_verdict_marginal")
+pub fn sharpe_verdict_marginal() -> i64 {
+    SHARPE_VERDICT_MARGINAL
+}
+
+@export("neuratrade_blood_sharpe_verdict_robust")
+pub fn sharpe_verdict_robust() -> i64 {
+    SHARPE_VERDICT_ROBUST
+}
+
 @export("neuratrade_blood_classify_deflated_sharpe")
 pub fn classify_deflated_sharpe(dsr: f64) -> i64 {
     match neuratrade.deflated_sharpe.classify_deflated_sharpe(dsr) {
-        .Robust => 2,
-        .Marginal => 1,
-        .LikelyFalsePositive => 0,
+        .Robust => SHARPE_VERDICT_ROBUST,
+        .Marginal => SHARPE_VERDICT_MARGINAL,
+        .LikelyFalsePositive => SHARPE_VERDICT_LIKELY_FALSE_POSITIVE,
     }
 }
 

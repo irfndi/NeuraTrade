@@ -4,6 +4,10 @@
  * this module is the Bun adapter that validates inputs and marshals arrays
  * across the `bun:ffi` boundary.
  *
+ * These functions may throw `BloodBridgeError` when the production native
+ * bridge is missing, unloadable, ABI-incompatible, trapped, or poisoned by a
+ * native contract violation. The CLI checks the bridge once at startup.
+ *
  * UNITS — `observedSharpe` and every entry of `trialSharpes` must be Sharpe
  * ratios in the SAME per-observation period as `nObs`. Mixing annualized
  * Sharpes with a daily T inflates the z-score by roughly sqrt(252).

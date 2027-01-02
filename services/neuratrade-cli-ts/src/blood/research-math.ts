@@ -109,14 +109,10 @@ export function classifyDeflatedSharpeThroughBlood(
   dsr: number,
   bridge: BloodBridge = getBloodBridge(),
 ): SharpVerdict {
-  switch (bridge.classifyDeflatedSharpe(dsr)) {
-    case 2:
-      return "robust";
-    case 1:
-      return "marginal";
-    default:
-      return "likely-false-positive";
-  }
+  const verdict = bridge.classifyDeflatedSharpe(dsr);
+  if (verdict === bridge.sharpeVerdictCodes.robust) return "robust";
+  if (verdict === bridge.sharpeVerdictCodes.marginal) return "marginal";
+  return "likely-false-positive";
 }
 
 export interface BloodPerformanceMetricValues {

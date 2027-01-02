@@ -61,6 +61,18 @@ const bloodFfiSymbols = {
     ],
     returns: FFIType.i64,
   },
+  neuratrade_blood_sharpe_verdict_likely_false_positive: {
+    args: [],
+    returns: FFIType.i64,
+  },
+  neuratrade_blood_sharpe_verdict_marginal: {
+    args: [],
+    returns: FFIType.i64,
+  },
+  neuratrade_blood_sharpe_verdict_robust: {
+    args: [],
+    returns: FFIType.i64,
+  },
   neuratrade_blood_classify_deflated_sharpe: {
     args: [FFIType.double],
     returns: FFIType.i64,
@@ -101,6 +113,12 @@ function loadBloodLibrary(libraryPath: string) {
 }
 
 type BloodLibrary = ReturnType<typeof loadBloodLibrary>;
+
+export interface BloodSharpeVerdictCodes {
+  readonly robust: number;
+  readonly marginal: number;
+  readonly likelyFalsePositive: number;
+}
 
 export type BloodBridgeErrorCode =
   | "load_failed"
@@ -213,6 +231,10 @@ function validateBufferContract(
   }
 }
 
+function isDocumentedBloodError(code: bigint): boolean {
+  return code === -1n || (code <= -10n && code >= -13n);
+}
+
 function bloodErrorName(code: bigint): string {
   switch (code) {
     case -1n:
@@ -232,6 +254,7 @@ function bloodErrorName(code: bigint): string {
 
 export class BloodBridge {
   private readonly library: BloodLibrary;
+  readonly sharpeVerdictCodes: BloodSharpeVerdictCodes;
   private failure: BloodBridgeError | undefined;
 
   constructor(libraryPath?: string) {
@@ -241,7 +264,7 @@ export class BloodBridge {
     } catch (cause) {
       throw new BloodBridgeError(
         "load_failed",
-        `Unable to load Blood bridge library at ${resolvedLibraryPath}`,
+        `Unable to load Blood bridge library at ${resolvedLibraryPath}; rebuild it with 'make blood-bridge-build' or set NEURATRADE_BLOOD_LIBRARY`,
         { cause },
       );
     }
@@ -258,6 +281,32 @@ export class BloodBridge {
         `Blood bridge ABI version ${abiVersion} does not match required version ${bloodAbiVersion}`,
       );
     }
+    const sharpeVerdictCodes: BloodSharpeVerdictCodes = {
+      robust: Number(
+        this.library.symbols.neuratrade_blood_sharpe_verdict_robust(),
+      ),
+      marginal: Number(
+        this.library.symbols.neuratrade_blood_sharpe_verdict_marginal(),
+      ),
+      likelyFalsePositive: Number(
+        this.library.symbols.neuratrade_blood_sharpe_verdict_likely_false_positive(),
+      ),
+    };
+    if (new Set(Object.values(sharpeVerdictCodes)).size !== 3) {
+      throw new BloodBridgeError(
+        "unsupported_abi",
+        "Blood bridge Sharpe verdict constants are not distinct",
+      );
+    }
+    this.sharpeVerdictCodes = Object.freeze(sharpeVerdictCodes);
+  }
+
+  private bloodInvocationError(label: string, code: bigint): BloodBridgeError {
+    const message = `Blood bridge rejected the ${label} invocation: ${bloodErrorName(code)}`;
+    if (isDocumentedBloodError(code)) {
+      return new BloodBridgeError("blood_error", message);
+    }
+    return this.poison("blood_error", message);
   }
 
   calculateSma(
@@ -316,10 +365,7 @@ export class BloodBridge {
       }
     }
     if (written < 0n) {
-      throw this.poison(
-        "blood_error",
-        `Blood bridge rejected the SMA invocation: ${bloodErrorName(written)}`,
-      );
+      throw this.bloodInvocationError("SMA", written);
     }
     if (written > BigInt(outputLength)) {
       throw this.poison(
@@ -381,10 +427,7 @@ export class BloodBridge {
       }
     }
     if (written < 0n) {
-      throw this.poison(
-        "blood_error",
-        `Blood bridge rejected the ${label} invocation: ${bloodErrorName(written)}`,
-      );
+      throw this.bloodInvocationError(label, written);
     }
     if (written > BigInt(output.length)) {
       throw this.poison(
@@ -541,13 +584,14 @@ export class BloodBridge {
         );
       }
     }
-    if (verdict < 0n || verdict > 2n) {
+    const numericVerdict = Number(verdict);
+    if (!Object.values(this.sharpeVerdictCodes).includes(numericVerdict)) {
       throw this.poison(
         "invalid_response",
         `Blood bridge returned invalid deflated Sharpe verdict ${verdict}`,
       );
     }
-    return Number(verdict);
+    return numericVerdict;
   }
 
   computePerformanceMetrics(
@@ -615,4 +659,8 @@ let sharedBridge: BloodBridge | undefined;
 export function getBloodBridge(): BloodBridge {
   sharedBridge ??= new BloodBridge();
   return sharedBridge;
+}
+
+export function assertBloodBridgeReady(): void {
+  getBloodBridge();
 }

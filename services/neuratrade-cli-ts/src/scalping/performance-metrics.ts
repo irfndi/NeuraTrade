@@ -1,3 +1,9 @@
+/**
+ * Blood-authoritative performance metric adapters. They may throw
+ * `BloodBridgeError` when the production native bridge is missing, unloadable,
+ * ABI-incompatible, trapped, or poisoned by a native contract violation; the
+ * CLI checks the bridge once at startup.
+ */
 import {
   computePerformanceMetricsThroughBlood,
   robustnessScoreThroughBlood,
