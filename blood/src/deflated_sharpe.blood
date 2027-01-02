@@ -1,0 +1,193 @@
+namespace neuratrade.deflated_sharpe
+
+pub enum RangeError {
+    InvalidProbability
+    InvalidEffectiveTrials
+    EffectiveTrialsExceedCount
+}
+
+pub enum SharpeVerdict {
+    Robust
+    Marginal
+    LikelyFalsePositive
+}
+
+pub struct ReturnMoments {
+    skewness: f64
+    kurtosis: f64
+}
+
+pub struct SharpeObservation {
+    observed_sharpe: f64
+    n_obs: f64
+    skewness: f64 = 0.0
+    kurtosis: f64 = 3.0
+    benchmark_sharpe: f64 = 0.0
+}
+
+priv const EULER_GAMMA: f64 = 0.5772156649015329
+
+pub fn inverse_normal_cdf(p: f64) -> Result<f64, RangeError> {
+    if !std.f64.is_finite(p) || p <= 0.0 || p >= 1.0 {
+        return .Err(.InvalidProbability)
+    }
+    .Ok(normal_quantile(p))
+}
+
+priv fn normal_quantile(p: f64) -> f64 {
+    let a: [f64; 6] = [-3.969683028665376e1, 2.209460984245205e2, -2.759285104469687e2,
+        1.38357751867269e2, -3.066479806614716e1, 2.506628277459239]
+    let b: [f64; 5] = [-5.447609879822406e1, 1.615858368580409e2, -1.556989798598866e2,
+        6.680131188771972e1, -1.328068155288572e1]
+    let c: [f64; 6] = [-7.784894002430293e-3, -3.223964580411365e-1, -2.400758277161838,
+        -2.549732539343734, 4.374664141464968, 2.938163982698783]
+    let d: [f64; 4] = [7.784695709041462e-3, 3.224671290700398e-1, 2.445134137142996,
+        3.754408661907416]
+    let low = 0.02425
+    if p < low || p > 1.0 - low {
+        let tail = if p < low { p } else { 1.0 - p }
+        let q = std.f64.sqrt(-2.0 * std.f64.ln(tail))
+        let value = (((((c[0] * q + c[1]) * q + c[2]) * q + c[3]) * q + c[4]) * q + c[5]) /
+            ((((d[0] * q + d[1]) * q + d[2]) * q + d[3]) * q + 1.0)
+        return if p < low { value } else { -value }
+    }
+    let q = p - 0.5
+    let r = q * q
+    (((((a[0] * r + a[1]) * r + a[2]) * r + a[3]) * r + a[4]) * r + a[5]) * q /
+        (((((b[0] * r + b[1]) * r + b[2]) * r + b[3]) * r + b[4]) * r + 1.0)
+}
+
+pub fn normal_cdf(z: f64) -> f64 {
+    if !std.f64.is_finite(z) { return if z > 0.0 { 1.0 } else { 0.0 } }
+    0.5 * erfc(-z / 1.4142135623730951)
+}
+
+priv fn erfc(x: f64) -> f64 {
+    let z = std.f64.abs(x)
+    let t = 2.0 / (2.0 + z)
+    let ty = 4.0 * t - 2.0
+    let coefficients: [f64; 24] = [
+        -1.3026537197817094, 6.419697923564902e-1, 1.9476473204185836e-2,
+        -9.561514786808631e-3, -9.46595344482036e-4, 3.66839497852761e-4,
+        4.2523324806907e-5, -2.0278578112534e-5, -1.624290004647e-6,
+        1.30365583558e-6, 1.5626441722e-8, -8.5238095915e-8, 6.529054439e-9,
+        5.059343495e-9, -9.91364156e-10, -2.27365122e-10, 9.6467911e-11,
+        2.394038e-12, -6.886027e-12, 8.94487e-13, 3.13092e-13, -1.12708e-13,
+        3.81e-16, 7.106e-15,
+    ]
+    let d = 0.0
+    let dd = 0.0
+    let j: u64 = 23
+    while j > 0 {
+        let previous = d
+        d = ty * d - dd + coefficients[j]
+        dd = previous
+        j -= 1
+    }
+    let result = t * std.f64.exp(-z * z + 0.5 * (coefficients[0] + ty * d) - dd)
+    if x >= 0.0 { result } else { 2.0 - result }
+}
+
+priv fn finite_sum_and_count(values: Vec<f64>) -> (f64, f64) {
+    let sum = 0.0
+    let count: f64 = 0.0
+    for value in values {
+        if std.f64.is_finite(value) {
+            sum += value
+            count += 1.0
+        }
+    }
+    (sum, count)
+}
+
+priv fn squared_deviations(values: Vec<f64>, mean: f64) -> f64 {
+    let sum = 0.0
+    for value in values {
+        if std.f64.is_finite(value) {
+            let d = value - mean
+            sum += d * d
+        }
+    }
+    sum
+}
+
+pub fn sharpe_from_returns(returns: Vec<f64>) -> Option<f64> {
+    let stats = finite_sum_and_count(returns)
+    if stats.1 < 2.0 { return .None }
+    let mean = stats.0 / stats.1
+    let variance = squared_deviations(returns, mean) / (stats.1 - 1.0)
+    if variance <= 0.0 { .None } else { .Some(mean / std.f64.sqrt(variance)) }
+}
+
+pub fn return_moments(returns: Vec<f64>) -> ReturnMoments {
+    let stats = finite_sum_and_count(returns)
+    if stats.1 < 2.0 { return ReturnMoments { skewness: 0.0, kurtosis: 3.0 } }
+    let mean = stats.0 / stats.1
+    let m2 = 0.0
+    let m3 = 0.0
+    let m4 = 0.0
+    for value in returns {
+        if std.f64.is_finite(value) {
+            let d = value - mean
+            let d2 = d * d
+            m2 += d2
+            m3 += d2 * d
+            m4 += d2 * d2
+        }
+    }
+    m2 /= stats.1
+    m3 /= stats.1
+    m4 /= stats.1
+    if m2 <= 0.0 { return ReturnMoments { skewness: 0.0, kurtosis: 3.0 } }
+    let sd = std.f64.sqrt(m2)
+    ReturnMoments { skewness: m3 / std.f64.pow(sd, 3.0), kurtosis: m4 / (m2 * m2) }
+}
+
+priv fn safe_quantile(p: f64) -> f64 {
+    normal_quantile(std.f64.clamp(p, 1e-12, 1.0 - 1e-12))
+}
+
+pub fn expected_max_sharpe(sr_std: f64, n_trials: f64) -> f64 {
+    if !std.f64.is_finite(n_trials) || n_trials <= 1.0 || !(sr_std > 0.0) { return 0.0 }
+    let z1 = safe_quantile(1.0 - 1.0 / n_trials)
+    if n_trials <= 2.0 { return sr_std * z1 }
+    let z2 = safe_quantile(1.0 - 1.0 / (n_trials * std.f64.E))
+    sr_std * ((1.0 - EULER_GAMMA) * z1 + EULER_GAMMA * z2)
+}
+
+pub fn deflated_sharpe(input: SharpeObservation, trial_sharpes: Vec<f64>, effective_trials: Option<f64>) -> Result<f64, RangeError> {
+    if !std.f64.is_finite(input.observed_sharpe) { return .Ok(0.0) }
+    let stats = finite_sum_and_count(trial_sharpes)
+    let raw_n = stats.1
+    let effective_n = match effective_trials { .Some(n) => n, .None => raw_n }
+    if !std.f64.is_finite(effective_n) || effective_n < 1.0 { return .Err(.InvalidEffectiveTrials) }
+    if effective_n > raw_n && raw_n >= 1.0 { return .Err(.EffectiveTrialsExceedCount) }
+
+    let sr_std = if raw_n > 1.0 { std.f64.sqrt(squared_deviations(trial_sharpes, stats.0 / raw_n) / raw_n) } else { 0.0 }
+    let sr0 = if effective_n <= 1.0 || sr_std == 0.0 { input.benchmark_sharpe }
+        else { input.benchmark_sharpe + expected_max_sharpe(sr_std, effective_n) }
+    .Ok(probabilistic_sharpe(SharpeObservation {
+        observed_sharpe: input.observed_sharpe
+        n_obs: input.n_obs
+        skewness: input.skewness
+        kurtosis: input.kurtosis
+        benchmark_sharpe: sr0
+    }))
+}
+
+pub fn probabilistic_sharpe(input: SharpeObservation) -> f64 {
+    let observed = input.observed_sharpe
+    if !std.f64.is_finite(observed) || !std.f64.is_finite(input.n_obs) || input.n_obs < 2.0 { return 0.0 }
+    let square = observed * observed
+    let denom_sq = 1.0 - input.skewness * observed + ((input.kurtosis - 1.0) / 4.0) * square
+    if !(denom_sq > 0.0) { denom_sq = 1.0 + 0.5 * square }
+    let z = (observed - input.benchmark_sharpe) * std.f64.sqrt(input.n_obs - 1.0) / std.f64.sqrt(denom_sq)
+    normal_cdf(z)
+}
+
+pub fn classify_deflated_sharpe(dsr: f64) -> SharpeVerdict {
+    if !std.f64.is_finite(dsr) { return .LikelyFalsePositive }
+    if dsr >= 0.95 { return .Robust }
+    if dsr >= 0.8 { return .Marginal }
+    .LikelyFalsePositive
+}

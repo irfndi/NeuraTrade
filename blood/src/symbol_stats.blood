@@ -1,0 +1,127 @@
+namespace neuratrade.symbol_stats
+pub struct SymbolStatistics {
+    atr_14_pct: Option<f64> = .Some(0.0)
+    atr_pct_median: Option<f64> = .Some(0.0)
+    atr_pct_20: Option<f64> = .Some(0.0)
+    atr_pct_80: Option<f64> = .Some(0.0)
+    annualized_volatility: f64 = 0.0
+    adx_14: Option<f64> = .Some(0.0)
+    is_trending: bool = false
+    volume_ratio: Option<f64> = .Some(1.0)
+    sample_size: u64
+}
+
+pub struct CausalSymbolStats {
+    atr_pct: Vec<f64>
+    adx: Vec<neuratrade.indicators.AdxPoint>
+    volume_ratio: Vec<f64>
+    width: u64
+}
+
+priv const PERIOD: u64 = 14
+
+priv fn max_width(lookback: u64) -> u64 {
+    if lookback < 20 { 20 } else { lookback }
+}
+
+priv fn window_start(end: u64, width: u64) -> u64 {
+    if end > width { end - width } else { 0 }
+}
+
+priv fn percentile(sorted: Vec<f64>, p: f64) -> f64 {
+    if sorted.is_empty() { return 0.0 }
+    if sorted.len() == 1 { return sorted[0] }
+    let index = p * (sorted.len() - 1).to_f64()
+    let lower = std.f64.floor(index).to_u64()
+    let upper = std.f64.ceil(index).to_u64()
+    let weight = index - lower.to_f64()
+    sorted[lower] * (1.0 - weight) + sorted[upper] * weight
+}
+
+priv fn summarize(mut sorted: Vec<f64>, atr_pct: f64, adx: f64, volume: f64, n: u64) -> SymbolStatistics {
+    sorted.sort_by { a, b => if a < b { .Less } else if a > b { .Greater } else { .Equal } }
+    SymbolStatistics {
+        atr_14_pct: .Some(atr_pct)
+        atr_pct_median: .Some(percentile(sorted, 0.5))
+        atr_pct_20: .Some(percentile(sorted, 0.2))
+        atr_pct_80: .Some(percentile(sorted, 0.8))
+        adx_14: .Some(adx)
+        is_trending: adx >= 25.0
+        volume_ratio: .Some(volume)
+        sample_size: n
+    }
+}
+
+priv fn batch_atr_pct(atr: f64, close: f64) -> f64 {
+    if close > 0.0 && atr != 0.0 && !std.f64.is_nan(atr) { atr / close } else { 0.0 }
+}
+
+pub fn compute_symbol_stats(prices: neuratrade.indicators.PriceSeries, lookback: u64) -> SymbolStatistics {
+    let n = prices.closes.len()
+    if n < 20 { return SymbolStatistics { sample_size: n } }
+    let current = n - 1
+    let atr_pct = match neuratrade.indicators.calculate_atr(prices, PERIOD) {
+        .Some(atr) => batch_atr_pct(atr, prices.closes[current])
+        .None => 0.0
+    }
+    let from = window_start(n, max_width(lookback))
+    let window = neuratrade.indicators.atr_series(prices, PERIOD, from)
+    let sorted = Vec.new<f64>()
+    for i in (from + PERIOD)..n {
+        if prices.closes[i] > 0.0 && window[i] != 0.0 && !std.f64.is_nan(window[i]) {
+            sorted.push(window[i] / prices.closes[i])
+        }
+    }
+    let adx = match neuratrade.indicators.calculate_adx(prices, PERIOD) { .Some(point) => point.adx, .None => 0.0 }
+    let sum = 0.0
+    for i in (n - 20)..n { sum += prices.volumes[i] }
+    let average = sum / 20.0
+    let volume = if average > 0.0 { prices.volumes[current] / average } else { 1.0 }
+    summarize(mut sorted, atr_pct, adx, volume, n)
+}
+
+pub fn make_causal_symbol_stats(prices: neuratrade.indicators.PriceSeries, lookback: u64) -> CausalSymbolStats {
+    let n = prices.closes.len()
+    let atr_pct = neuratrade.indicators.atr_series(prices, PERIOD, 0)
+    for i in PERIOD..n {
+        atr_pct[i] = if prices.closes[i] > 0.0 { atr_pct[i] / prices.closes[i] } else { 0.0 }
+    }
+    let volume_ratio = Vec.with_capacity<f64>(n)
+    let sum = 0.0
+    for i in 0..n {
+        sum += prices.volumes[i]
+        if i >= 20 { sum -= prices.volumes[i - 20] }
+        let average = sum / (if i < 20 { (i + 1).to_f64() } else { 20.0 })
+        volume_ratio.push(if n > 1 && average > 0.0 { prices.volumes[i] / average } else { 1.0 })
+    }
+    CausalSymbolStats {
+        atr_pct: atr_pct
+        adx: neuratrade.indicators.adx_series(prices, PERIOD)
+        volume_ratio: volume_ratio
+        width: max_width(lookback)
+    }
+}
+
+pub fn symbol_stats_at(series: CausalSymbolStats, index: i64) -> SymbolStatistics {
+    let n = series.atr_pct.len()
+    if n == 0 {
+        return SymbolStatistics {
+            atr_14_pct: .None
+            atr_pct_median: .None
+            atr_pct_20: .None
+            atr_pct_80: .None
+            adx_14: .None
+            volume_ratio: .None
+            sample_size: 1
+        }
+    }
+    let i = if index < 0 { 0 } else if index.to_u64() >= n { n - 1 } else { index.to_u64() }
+    let sorted = Vec.new<f64>()
+    for j in window_start(i + 1, series.width)..(i + 1) {
+        if !std.f64.is_nan(series.atr_pct[j]) { sorted.push(series.atr_pct[j]) }
+    }
+    let atr = series.atr_pct[i]
+    let adx = series.adx[i].adx
+    summarize(mut sorted, if std.f64.is_nan(atr) { 0.0 } else { atr },
+        if std.f64.is_nan(adx) { 0.0 } else { adx }, series.volume_ratio[i], i + 1)
+}
