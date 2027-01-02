@@ -454,6 +454,8 @@ def main():
     want_tools = sorted([
         "nt_system_status", "nt_market_snapshot", "nt_market_candles", "nt_portfolio_summary", "nt_risk_status", "nt_readiness_check",
         "nt_hill_climb_start", "nt_hill_climb_status", "nt_hill_climb_stop",
+        "nt_acp_session_create", "nt_acp_session_prompt", "nt_acp_session_step",
+        "nt_acp_session_cancel", "nt_acp_session_resume", "nt_acp_session_close",
     ])
     by_name = {t.get("name"): t for t in tools}
     want_read_only = sorted([
@@ -463,7 +465,11 @@ def main():
     read_only = sorted(t.get("name") for t in tools if (t.get("annotations") or {}).get("readOnlyHint") is True)
     hill_climb_closed_world = all(
         ((by_name.get(name) or {}).get("annotations") or {}).get("openWorldHint") is False
-        for name in ("nt_hill_climb_start", "nt_hill_climb_status", "nt_hill_climb_stop")
+        for name in (
+            "nt_hill_climb_start", "nt_hill_climb_status", "nt_hill_climb_stop",
+            "nt_acp_session_create", "nt_acp_session_prompt", "nt_acp_session_step",
+            "nt_acp_session_cancel", "nt_acp_session_resume", "nt_acp_session_close",
+        )
     )
     stop_annotations = (by_name.get("nt_hill_climb_stop") or {}).get("annotations") or {}
     start_annotations = (by_name.get("nt_hill_climb_start") or {}).get("annotations") or {}
@@ -1245,6 +1251,255 @@ def main():
         hc_mcp.kill()
         hc_exit = -1
     record("mcp hill-climb session clean EOF exit", hc_exit == 0, f"exit={hc_exit}")
+
+    # --- ACP v1 session lifecycle over CLI ---------------------------------
+    def acp_cli(args):
+        return hc_cli(["acp", "session"] + args)
+
+    def acp_envelope(proc):
+        return envelope_of(proc)
+
+    proc = acp_cli([
+        "create", "--connection", hc_conn, "--profile", "aa", "--mode", "backtest",
+        "--max-trials", "2", "--max-compute-ms", "100000", "--risk-policy", "default-local-risk",
+        "--seed", "7", "--session-id", "acp-e2e-1", "--json",
+    ])
+    acp_create_env = acp_envelope(proc)
+    shape = check_envelope_shape(acp_create_env, "acp.session.create")
+    acp_created = acp_create_env.get("result") or {}
+    acp_events_1 = os.path.join(hc_home, "acp", "sessions", "acp-e2e-1.events.jsonl")
+    record(
+        "cli acp session create binds connection/profile/mode/budget/risk policy and emits ordered artifact event",
+        proc.returncode == 0
+        and shape is None
+        and acp_create_env.get("ok") is True
+        and acp_created.get("session_id") == "acp-e2e-1"
+        and acp_created.get("run_id")
+        and acp_created.get("state") == "active"
+        and acp_created.get("promotion_stage") == "paper"
+        and (acp_created.get("budget") or {}).get("max_trials") == 2
+        and acp_created.get("seed") == 7
+        and len(acp_created.get("events") or []) == 1
+        and (acp_created.get("events") or [{}])[0].get("event") == "artifact_written"
+        and (acp_created.get("events") or [{}])[0].get("seq") == 1
+        and os.path.exists(acp_events_1),
+        f"exit={proc.returncode} shape={shape} result={json.dumps(acp_created)[:200]}",
+    )
+    proc = acp_cli(["step", "--session-id", "acp-e2e-1", "--json"])
+    step_env = acp_envelope(proc)
+    stepped = step_env.get("result") or {}
+    record(
+        "cli acp session step advances one trial and checkpoints paused",
+        proc.returncode == 0
+        and step_env.get("ok") is True
+        and stepped.get("run_state") == "paused"
+        and (stepped.get("progress") or {}).get("trials_started") == 1,
+        f"exit={proc.returncode} result={json.dumps(stepped)[:160]}",
+    )
+    proc = acp_cli(["cancel", "--session-id", "acp-e2e-1", "--json"])
+    cancel_env = acp_envelope(proc)
+    cancelled = cancel_env.get("result") or {}
+    proc_resume = acp_cli(["resume", "--session-id", "acp-e2e-1", "--json"])
+    resume_env = acp_envelope(proc_resume)
+    resumed = resume_env.get("result") or {}
+    record(
+        "cli acp session cancel checkpoints and resume restores pins, seed, budget and progress",
+        proc.returncode == 0
+        and cancel_env.get("ok") is True
+        and cancelled.get("state") == "cancelled"
+        and cancelled.get("run_state") == "paused"
+        and proc_resume.returncode == 0
+        and resume_env.get("ok") is True
+        and resumed.get("state") == "active"
+        and resumed.get("dataset_hash") == acp_created.get("dataset_hash")
+        and resumed.get("seed") == 7
+        and (resumed.get("budget") or {}).get("max_trials") == 2
+        and (resumed.get("progress") or {}).get("trials_started") == 1,
+        f"cancel_exit={proc.returncode} resume_exit={proc_resume.returncode} resumed={json.dumps(resumed)[:160]}",
+    )
+    proc = acp_cli(["step", "--session-id", "acp-e2e-1", "--json"])
+    step2_env = acp_envelope(proc)
+    stepped2 = step2_env.get("result") or {}
+    proc = acp_cli(["close", "--session-id", "acp-e2e-1", "--json"])
+    close_env = acp_envelope(proc)
+    closed = close_env.get("result") or {}
+    proc_resume_closed = acp_cli(["resume", "--session-id", "acp-e2e-1", "--json"])
+    resume_closed_env = acp_envelope(proc_resume_closed)
+    proc_close_again = acp_cli(["close", "--session-id", "acp-e2e-1", "--json"])
+    close_again_env = acp_envelope(proc_close_again)
+    events_1 = []
+    if os.path.exists(acp_events_1):
+        with open(acp_events_1) as fh:
+            for line in fh:
+                line = line.strip()
+                if line:
+                    events_1.append(json.loads(line))
+    seq_ok = all(ev.get("seq") == i + 1 for i, ev in enumerate(events_1))
+    bound_ok = all(ev.get("session_id") == "acp-e2e-1" and ev.get("run_id") == acp_created.get("run_id") for ev in events_1)
+    event_kinds = [ev.get("event") for ev in events_1]
+    record(
+        "cli acp session close ends the session and cannot restart a terminal run",
+        proc_resume_closed.returncode != 0
+        and resume_closed_env.get("ok") is False
+        and (resume_closed_env.get("error") or {}).get("code") == "invalid_request"
+        and proc_close_again.returncode == 0
+        and close_again_env.get("ok") is True
+        and close_env.get("ok") is True
+        and closed.get("state") == "closed"
+        and step2_env.get("ok") is True
+        and stepped2.get("run_state") == "stopped"
+        and (stepped2.get("progress") or {}).get("trials_started") == 2,
+        f"close_exit={proc.returncode} resume_exit={proc_resume_closed.returncode}",
+    )
+    record(
+        "cli acp event stream is ordered with monotonic seq and discriminated payloads",
+        seq_ok
+        and bound_ok
+        and "artifact_written" in event_kinds
+        and "candidate_evaluated" in event_kinds
+        and "metric_tick" in event_kinds
+        and len(events_1) >= 5
+        and all(
+            ev.get("event") != "candidate_evaluated" or ("candidate_id" in ev and "phase" in ev and "verdict" in ev)
+            for ev in events_1
+        )
+        and all(
+            ev.get("event") != "metric_tick" or ("phase" in ev and "progress" in ev)
+            for ev in events_1
+        ),
+        json.dumps({"seq_ok": seq_ok, "bound_ok": bound_ok, "kinds": event_kinds})[:240],
+    )
+
+    # --- ACP promotion approval gates using the gg claimed champion -------
+    gg_claim_path = os.path.join(hc_home, "hill-climb", hc_conn, "gg", "claimed.json")
+    gg_claim = {}
+    if os.path.exists(gg_claim_path):
+        with open(gg_claim_path) as fh:
+            gg_claim = json.load(fh)
+    os.makedirs(os.path.join(hc_home, "readiness"), exist_ok=True)
+    now_ms = int(time.time() * 1000)
+    manifest = {
+        "schema_version": "real-money-readiness/v2",
+        "manifest_ref": "manifest-e2e",
+        "candidate_ref": gg_claim.get("candidate_id") or "",
+        "cohort_ref": gg_claim.get("dataset_hash") or "",
+        "passed": True,
+        "issued_at_ms": 0,
+        "expires_at_ms": now_ms + 3600000,
+    }
+    with open(os.path.join(hc_home, "readiness", "manifest-e2e.json"), "w") as fh:
+        fh.write(json.dumps(manifest))
+    passing_evidence = {
+        "timeframe_minutes": 5,
+        "main": {
+            "present": True, "trades_per_month": 25, "win_rate_bp": 5500,
+            "gross_profit_micros": 1300000, "gross_loss_micros": 1000000,
+            "net_expectancy_bp": 5, "avg_duration_minutes": 120,
+        },
+        "oos": {
+            "present": True, "trades": 15, "net_return_bp": 10,
+            "max_drawdown_bp": 1000, "claim_oos_bars": True,
+        },
+        "monte_carlo": {"present": True, "p95_max_drawdown_bp": 1500, "ruin_probability_bp": 300},
+    }
+    proc = acp_cli([
+        "create", "--connection", hc_conn, "--profile", "gg", "--mode", "paper",
+        "--max-trials", "1", "--max-compute-ms", "1000", "--risk-policy", "default-local-risk",
+        "--seed", "5", "--session-id", "acp-promo", "--json",
+    ])
+    promo_created_env = acp_envelope(proc)
+    record(
+        "cli acp session create binds the claimed profile for promotion",
+        proc.returncode == 0
+        and promo_created_env.get("ok") is True
+        and (promo_created_env.get("result") or {}).get("promotion_stage") == "paper"
+        and (promo_created_env.get("result") or {}).get("claim_ref") is None,
+        f"exit={proc.returncode} err={json.dumps(promo_created_env.get('error') or {})[:160]}",
+    )
+    to_testnet = {
+        "session_id": "acp-promo",
+        "promotion": {"to_stage": "testnet", "evidence": passing_evidence, "manifest_ref": ""},
+    }
+    proc = acp_cli(["step", "--input", json.dumps(to_testnet), "--json"])
+    testnet_env = acp_envelope(proc)
+    testnet_result = testnet_env.get("result") or {}
+    record(
+        "cli acp non-live promotion advances one stage with passing readiness evidence",
+        proc.returncode == 0
+        and testnet_env.get("ok") is True
+        and testnet_result.get("promotion_stage") == "testnet"
+        and testnet_result.get("awaiting_approval") is False,
+        f"exit={proc.returncode} result={json.dumps(testnet_result)[:160]}",
+    )
+    to_micro = {
+        "session_id": "acp-promo",
+        "promotion": {"to_stage": "micro_live", "evidence": passing_evidence, "manifest_ref": "manifest-e2e"},
+    }
+    proc = acp_cli(["step", "--input", json.dumps(to_micro), "--json"])
+    micro_env = acp_envelope(proc)
+    micro_result = micro_env.get("result") or {}
+    approval_id = micro_result.get("pending_approval_id") or ""
+    record(
+        "cli acp live promotion requires a current v2 manifest and emits approval_required",
+        proc.returncode == 0
+        and micro_env.get("ok") is True
+        and micro_result.get("promotion_stage") == "testnet"
+        and micro_result.get("awaiting_approval") is True
+        and approval_id != "",
+        f"exit={proc.returncode} result={json.dumps(micro_result)[:120]} err={json.dumps(micro_env.get('error') or {})[:200]}",
+    )
+    deny_req = {"session_id": "acp-promo", "approval": {"approval_id": approval_id, "decision": "deny", "reason": "hold"}}
+    proc = acp_cli(["step", "--input", json.dumps(deny_req), "--json"])
+    deny_env = acp_envelope(proc)
+    record(
+        "cli acp denied live approval cannot advance the stage",
+        proc.returncode == 1
+        and deny_env.get("ok") is False
+        and (deny_env.get("error") or {}).get("code") == "promotion_blocked"
+        and (deny_env.get("error") or {}).get("category") == "risk_gate",
+        f"exit={proc.returncode} err={json.dumps(deny_env.get('error') or {})[:160]}",
+    )
+    proc = acp_cli(["step", "--input", json.dumps(to_micro), "--json"])
+    micro2_env = acp_envelope(proc)
+    micro2_result = micro2_env.get("result") or {}
+    approval_id2 = micro2_result.get("pending_approval_id") or ""
+    approve_req = {"session_id": "acp-promo", "approval": {"approval_id": approval_id2, "decision": "approve", "reason": "ok"}}
+    proc = acp_cli(["step", "--input", json.dumps(approve_req), "--json"])
+    approve_env = acp_envelope(proc)
+    approve_result = approve_env.get("result") or {}
+    proc_replay = acp_cli(["step", "--input", json.dumps(approve_req), "--json"])
+    replay_env = acp_envelope(proc_replay)
+    promo_events_path = os.path.join(hc_home, "acp", "sessions", "acp-promo.events.jsonl")
+    promo_events = []
+    if os.path.exists(promo_events_path):
+        with open(promo_events_path) as fh:
+            for line in fh:
+                line = line.strip()
+                if line:
+                    promo_events.append(json.loads(line))
+    approval_events = [e for e in promo_events if e.get("event") == "approval_required"]
+    promo_seq_ok = all(ev.get("seq") == i + 1 for i, ev in enumerate(promo_events))
+    record(
+        "cli acp approved live step advances once, replay is blocked, approval event payload is complete",
+        proc.returncode == 0
+        and approve_env.get("ok") is True
+        and approve_result.get("promotion_stage") == "micro_live"
+        and approve_result.get("awaiting_approval") is False
+        and approval_id2 != ""
+        and proc_replay.returncode == 1
+        and replay_env.get("ok") is False
+        and "approval_replayed" in json.dumps(replay_env.get("error") or {})
+        and approval_events
+        and all(
+            e.get("approval_id") and e.get("action") == "promotion" and e.get("claim_ref")
+            and e.get("evidence_ref") and e.get("expires_at") is not None
+            and e.get("from_stage") and e.get("to_stage")
+            for e in approval_events
+        )
+        and promo_seq_ok
+        and any(e.get("event") == "risk_guard_tripped" and e.get("reason_code") == "approval_denied" for e in promo_events),
+        f"approve_exit={proc.returncode} replay_exit={proc_replay.returncode} stage={approve_result.get('promotion_stage')}",
+    )
 
     passed = sum(1 for r in RESULTS if r["ok"])
     total = len(RESULTS)

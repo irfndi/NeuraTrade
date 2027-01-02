@@ -1101,6 +1101,13 @@ pub struct ChampionRecord {
     pub revision: u64 = 0u64,
     /// Retained confirm-cohort metrics of the incumbent (tie-break comparators).
     pub metrics: Option<neuratrade.hill_climb_core.PhaseMetrics> = .None,
+    /// Trial Sharpes seen in the confirm cohort, persisted so a resumed run
+    /// computes the same deflated-Sharpe witness as an uninterrupted one.
+    pub trial_sharpes: Vec<f64> = [],
+    pub incumbent_sharpe: Option<f64> = .None,
+    pub incumbent_skewness: f64 = 0.0,
+    pub incumbent_kurtosis: f64 = 0.0,
+    pub incumbent_n_obs: u64 = 0u64,
 }
 
 pub fn load_champion(root: str) -> Result<Option<ChampionRecord>, HillClimbError> needs { RunnerPorts } {
@@ -1146,6 +1153,11 @@ pub fn save_champion(root: str, record: ChampionRecord) -> Result<ChampionRecord
         pins_hash: record.pins_hash.clone(),
         revision: expected_revision.saturating_add(1u64),
         metrics: record.metrics,
+        trial_sharpes: record.trial_sharpes.clone(),
+        incumbent_sharpe: record.incumbent_sharpe,
+        incumbent_skewness: record.incumbent_skewness,
+        incumbent_kurtosis: record.incumbent_kurtosis,
+        incumbent_n_obs: record.incumbent_n_obs,
     }
     match RunnerPorts.compare_replace(path, raw, std.json.encode(next)) {
         .Ok(.Applied) => .Ok(next),
@@ -1710,12 +1722,23 @@ priv fn halt_evaluation_failure(root: str, mut run: RunRecord, candidate_id: str
 /// every ClaimEvidence witness holds, claimed via claimed.json plus the
 /// comment-preserving profile champion write.
 pub fn drive_run(root: str, run: RunRecord, settings: DriveSettings) -> Result<DriveOutcome, HillClimbError> needs { RunnerPorts, HillClimbEvaluator } {
+    drive_run_limit(root, run, settings, .None)
+}
+
+/// Same deterministic loop, optionally capped to at most `max_new_trials`
+/// newly admitted trials for one caller. A capped call checkpoints the run
+/// without finalizing a claim; only budget exhaustion finalizes the holdout
+/// and claim path. This is what ACP `session.step` uses.
+pub fn drive_run_limit(root: str, run: RunRecord, settings: DriveSettings, max_new_trials: Option<u32>) -> Result<DriveOutcome, HillClimbError> needs { RunnerPorts, HillClimbEvaluator } {
     let current = run.clone()
     let incumbent_score: Option<f64> = .None
     let incumbent_metrics: Option<neuratrade.hill_climb_core.PhaseMetrics> = .None
     let incumbent_guards = false
     let incumbent_ref: Option<str> = .None
     let champion_revision = 0u64
+    let champion_trial_sharpes_restore = false
+    let restored_trial_sharpes: Vec<f64> = Vec.new()
+    let restored_diag: Option<neuratrade.hill_climb_evidence.SharpeDiagnostics> = .None
     let finalist_knobs: Option<neuratrade.hill_climb_core.LadderKnobs> = .None
     let finalist_candidate_id = ""
     let finalist_trial_index = 0u32
@@ -1731,19 +1754,52 @@ pub fn drive_run(root: str, run: RunRecord, settings: DriveSettings) -> Result<D
                 incumbent_guards = champion.guards_pass
                 incumbent_ref = .Some(champion.incumbent_ref.clone())
                 champion_revision = champion.revision
+                restored_trial_sharpes = champion.trial_sharpes.clone()
+                champion_trial_sharpes_restore = true
+                match champion.incumbent_sharpe {
+                    .Some(sharpe) => {
+                        restored_diag = .Some(neuratrade.hill_climb_evidence.SharpeDiagnostics {
+                            observed_sharpe: sharpe,
+                            skewness: champion.incumbent_skewness,
+                            kurtosis: champion.incumbent_kurtosis,
+                            n_obs: champion.incumbent_n_obs,
+                            trial_sharpes: champion.trial_sharpes.clone(),
+                            effective_trials: .None,
+                        })
+                    },
+                    .None => (),
+                }
             }
         },
         .None => (),
     }
     let trial_sharpes: Vec<f64> = Vec.new()
-    let incumbent_diag: Option<neuratrade.hill_climb_evidence.SharpeDiagnostics> = .None
+    if champion_trial_sharpes_restore {
+        trial_sharpes = restored_trial_sharpes
+    }
+    let incumbent_diag: Option<neuratrade.hill_climb_evidence.SharpeDiagnostics> = restored_diag
     let screen_passed = 0u32
     let confirm_passed = 0u32
     let failed = false
+    let admitted_this_call = 0u32
+    let budget_exhausted = false
     loop {
+        if max_new_trials is .Some(limit) && admitted_this_call >= limit {
+            if current.progress.trials_started >= current.budget.max_trials
+                || current.progress.compute_ms >= current.budget.max_compute_ms {
+                budget_exhausted = true
+                current.state = .Stopped
+                current.active_since_ms = .None
+                current.stop_reason = .Some(.BudgetExhausted)
+            }
+            break
+        }
         match admit_trial(mut current, RunnerPorts.now_ms()) {
-            .Ok(.Admitted) => (),
-            .Ok(.Exhausted) => break,
+            .Ok(.Admitted) => { admitted_this_call = admitted_this_call.saturating_add(1u32) },
+            .Ok(.Exhausted) => {
+                budget_exhausted = true
+                break
+            },
             .Err(e) => return .Err(e.clone()),
         }
         let trial_index = current.progress.trials_started - 1u32
@@ -1824,17 +1880,6 @@ pub fn drive_run(root: str, run: RunRecord, settings: DriveSettings) -> Result<D
                     incumbent_guards = guards
                     let next_ref = "candidate://${current.run_id}/${candidate_id}"
                     incumbent_ref = .Some(next_ref.clone())
-                    let saved = save_champion(root, ChampionRecord {
-                        connection_id: current.connection_id.clone(),
-                        profile_id: current.profile_id.clone(),
-                        incumbent_ref: next_ref,
-                        score: confirm.score,
-                        guards_pass: guards,
-                        pins_hash: current.dataset.content_hash.clone(),
-                        revision: champion_revision,
-                        metrics: .Some(m),
-                    })?
-                    champion_revision = saved.revision
                     match confirm.sharpe {
                         .Some(value) => {
                             incumbent_diag = .Some(neuratrade.hill_climb_evidence.SharpeDiagnostics {
@@ -1848,6 +1893,29 @@ pub fn drive_run(root: str, run: RunRecord, settings: DriveSettings) -> Result<D
                         },
                         .None => incumbent_diag = .None,
                     }
+                    let diag_sharpe: Option<f64> = match incumbent_diag {
+                        .Some(d) => .Some(d.observed_sharpe),
+                        .None => .None,
+                    }
+                    let diag_skew = match incumbent_diag { .Some(d) => d.skewness, .None => 0.0 }
+                    let diag_kurt = match incumbent_diag { .Some(d) => d.kurtosis, .None => 0.0 }
+                    let diag_n = match incumbent_diag { .Some(d) => d.n_obs, .None => 0u64 }
+                    let saved = save_champion(root, ChampionRecord {
+                        connection_id: current.connection_id.clone(),
+                        profile_id: current.profile_id.clone(),
+                        incumbent_ref: next_ref,
+                        score: confirm.score,
+                        guards_pass: guards,
+                        pins_hash: current.dataset.content_hash.clone(),
+                        revision: champion_revision,
+                        metrics: .Some(m),
+                        trial_sharpes: trial_sharpes.clone(),
+                        incumbent_sharpe: diag_sharpe,
+                        incumbent_skewness: diag_skew,
+                        incumbent_kurtosis: diag_kurt,
+                        incumbent_n_obs: diag_n,
+                    })?
+                    champion_revision = saved.revision
                     record_trial_ledger(root, current, candidate_id.clone(), .Confirm, .Kept, .None)?
                     finalist_knobs = .Some(knobs)
                     finalist_candidate_id = candidate_id.clone()
@@ -1896,7 +1964,7 @@ pub fn drive_run(root: str, run: RunRecord, settings: DriveSettings) -> Result<D
         finish_trial(mut current, RunnerPorts.now_ms())?
     }
     let deflated: Option<neuratrade.hill_climb_evidence.DeflatedSharpeVerdict> = .None
-    if !failed && incumbent_ref is .Some(_) {
+    if !failed && budget_exhausted && incumbent_ref is .Some(_) {
         let verdict = neuratrade.hill_climb_evidence.deflated_sharpe_verdict(incumbent_diag)
         let outcome = match verdict {
             .Robust => CandidateVerdict.Kept,
@@ -1906,7 +1974,7 @@ pub fn drive_run(root: str, run: RunRecord, settings: DriveSettings) -> Result<D
         record_trial_ledger(root, current, "incumbent", .DeflatedSharpe, outcome, .None)?
         deflated = .Some(verdict)
     }
-    if !failed && incumbent_ref is .Some(_) {
+    if !failed && budget_exhausted && incumbent_ref is .Some(_) {
         let deflated_ok = match deflated {
             .Some(v) => v == .Robust,
             .None => false,

@@ -28,6 +28,8 @@ const STATE_SCHEMA: str = "{\"type\":\"object\",\"properties\":{\"state\":{\"typ
 const EMPTY_SCHEMA: str = "{\"type\":\"object\",\"additionalProperties\":false}"
 const HILL_CLIMB_START_SCHEMA: str = "{\"type\":\"object\",\"properties\":{\"connection_id\":{\"type\":\"string\",\"minLength\":1},\"profile_id\":{\"type\":\"string\",\"minLength\":1},\"mode\":{\"type\":\"string\",\"enum\":[\"backtest\",\"paper\",\"testnet\"]},\"budget\":{\"type\":\"object\",\"properties\":{\"max_trials\":{\"type\":\"integer\",\"minimum\":1,\"maximum\":4294967295},\"max_compute_ms\":{\"type\":\"integer\",\"minimum\":1}},\"required\":[\"max_trials\",\"max_compute_ms\"],\"additionalProperties\":false},\"seed\":{\"type\":\"integer\",\"minimum\":0}},\"required\":[\"connection_id\",\"profile_id\",\"mode\",\"budget\"],\"additionalProperties\":false}"
 const HILL_CLIMB_RUN_SCHEMA: str = "{\"type\":\"object\",\"properties\":{\"connection_id\":{\"type\":\"string\",\"minLength\":1},\"profile_id\":{\"type\":\"string\",\"minLength\":1},\"run_id\":{\"type\":\"string\",\"minLength\":1}},\"required\":[\"connection_id\",\"profile_id\",\"run_id\"],\"additionalProperties\":false}"
+const ACP_CREATE_SCHEMA: str = "{\"type\":\"object\",\"properties\":{\"connection_id\":{\"type\":\"string\",\"minLength\":1},\"profile_id\":{\"type\":\"string\",\"minLength\":1},\"mode\":{\"type\":\"string\",\"enum\":[\"backtest\",\"paper\",\"testnet\"]},\"budget\":{\"type\":\"object\",\"properties\":{\"max_trials\":{\"type\":\"integer\",\"minimum\":1,\"maximum\":4294967295},\"max_compute_ms\":{\"type\":\"integer\",\"minimum\":1}},\"required\":[\"max_trials\",\"max_compute_ms\"],\"additionalProperties\":false},\"risk_policy_id\":{\"type\":\"string\",\"minLength\":1},\"seed\":{\"type\":\"integer\",\"minimum\":0},\"session_id\":{\"type\":\"string\",\"minLength\":1}},\"required\":[\"connection_id\",\"profile_id\",\"mode\",\"budget\",\"risk_policy_id\"],\"additionalProperties\":false}"
+const ACP_SESSION_SCHEMA: str = "{\"type\":\"object\",\"properties\":{\"session_id\":{\"type\":\"string\",\"minLength\":1}},\"required\":[\"session_id\"],\"additionalProperties\":true}"
 
 priv fn tool(move name: str, move description: str, schema_raw: str, read_only: bool, destructive: bool, open_world: bool) -> mcp.Tool fails { mcp.Error } {
     let schema = mcp.Schema.parse(schema_raw)?
@@ -46,6 +48,12 @@ pub fn catalog() -> mcp.Catalog fails { mcp.Error } {
     tools.push(tool("nt_hill_climb_start", "Start a bounded hill-climb research run for one connection/profile; single active writer, no order authority.", HILL_CLIMB_START_SCHEMA, false, false, false)?)
     tools.push(tool("nt_hill_climb_status", "Read a hill-climb run snapshot (state, phase, budget, progress); read-only.", HILL_CLIMB_RUN_SCHEMA, true, false, false)?)
     tools.push(tool("nt_hill_climb_stop", "Idempotently stop a hill-climb run for its bound connection/profile; stops admitting trials.", HILL_CLIMB_RUN_SCHEMA, false, true, false)?)
+    tools.push(tool("nt_acp_session_create", "Create an ACP v1 session binding connection, profile, mode, budget and risk policy.", ACP_CREATE_SCHEMA, false, false, false)?)
+    tools.push(tool("nt_acp_session_prompt", "Drive a bound ACP hill-climb session toward its remaining budget.", ACP_SESSION_SCHEMA, false, false, false)?)
+    tools.push(tool("nt_acp_session_step", "Advance one ACP session step, or pass a typed promotion/approval decision.", ACP_SESSION_SCHEMA, false, false, false)?)
+    tools.push(tool("nt_acp_session_cancel", "Quiesce and checkpoint an ACP session; invalidates pending approval.", ACP_SESSION_SCHEMA, false, false, false)?)
+    tools.push(tool("nt_acp_session_resume", "Resume a cancelled ACP session with the same pins, RNG, holdouts and budget.", ACP_SESSION_SCHEMA, false, false, false)?)
+    tools.push(tool("nt_acp_session_close", "Close an ACP session; cannot restart a terminal run.", ACP_SESSION_SCHEMA, false, true, false)?)
     mcp.Catalog.new(mcp.Catalog.Spec { tools: move tools })?
 }
 
@@ -138,6 +146,21 @@ priv fn dispatch(call: mcp.Tool.Call) -> mcp.Tool.Result needs { std.sys.Env, st
                 _ => return usage_failure(op, "invalid arguments: expected {state?}"),
             }
             neuratrade.runtime.OpRequest { op: op.clone(), state_path: args.state.clone() }
+        },
+        "nt_acp_session_create" | "nt_acp_session_prompt" | "nt_acp_session_step" | "nt_acp_session_cancel" | "nt_acp_session_resume" | "nt_acp_session_close" => {
+            let op = match call.name {
+                "nt_acp_session_create" => neuratrade.hill_climb_acp.OP_SESSION_CREATE,
+                "nt_acp_session_prompt" => neuratrade.hill_climb_acp.OP_SESSION_PROMPT,
+                "nt_acp_session_step" => neuratrade.hill_climb_acp.OP_SESSION_STEP,
+                "nt_acp_session_cancel" => neuratrade.hill_climb_acp.OP_SESSION_CANCEL,
+                "nt_acp_session_resume" => neuratrade.hill_climb_acp.OP_SESSION_RESUME,
+                _ => neuratrade.hill_climb_acp.OP_SESSION_CLOSE,
+            }
+            let home = neuratrade.state.home_dir()
+            let outcome = neuratrade.hill_climb_ops.execute(home, op, call.arguments_raw.clone())
+            let result = mcp.Tool.Result.text(outcome.envelope_json.clone())
+            if !outcome.ok || outcome.exit is .GateFailure { result.status = .Error }
+            return result
         },
         "nt_hill_climb_start" | "nt_hill_climb_status" | "nt_hill_climb_stop" => {
             let op = match call.name {

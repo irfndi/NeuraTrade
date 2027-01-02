@@ -1,0 +1,244 @@
+/// nt_hill_climb_promotion: pure deployment-promotion decisions per
+/// docs/specs/strategy-hill-climbing.md section 4. Advance only the exact
+/// claimed strategy, one contiguous stage at a time, with explicit main, OOS
+/// and Monte Carlo readiness evidence, and a current passing v2 manifest for
+/// live tiers. Equity tiers and profile knob changes are never inputs here, so
+/// they can never infer a deployment transition. No order or risk authority.
+namespace neuratrade.hill_climb_promotion
+
+@derive(Copy, Eq, std.Json)
+@std.Json(rename_all: "snake_case")
+pub enum PromotionStage {
+    Paper,
+    Testnet,
+    MicroLive,
+    ScaledLive,
+}
+
+pub fn stage_str(stage: PromotionStage) -> str {
+    match stage {
+        .Paper => "paper",
+        .Testnet => "testnet",
+        .MicroLive => "micro_live",
+        .ScaledLive => "scaled_live",
+    }
+}
+
+pub fn parse_stage(raw: str) -> Option<PromotionStage> {
+    match raw {
+        "paper" => .Some(.Paper),
+        "testnet" => .Some(.Testnet),
+        "micro_live" => .Some(.MicroLive),
+        "scaled_live" => .Some(.ScaledLive),
+        _ => .None,
+    }
+}
+
+pub fn stage_index(stage: PromotionStage) -> u64 {
+    match stage {
+        .Paper => 0u64,
+        .Testnet => 1u64,
+        .MicroLive => 2u64,
+        .ScaledLive => 3u64,
+    }
+}
+
+/// The only allowed next deployment stage; never skips or regresses.
+pub fn next_stage(stage: PromotionStage) -> Option<PromotionStage> {
+    match stage {
+        .Paper => .Some(.Testnet),
+        .Testnet => .Some(.MicroLive),
+        .MicroLive => .Some(.ScaledLive),
+        .ScaledLive => .None,
+    }
+}
+
+/// Live tiers additionally require a current passing v2 manifest and explicit
+/// operator approval of the exact step.
+pub fn is_live(stage: PromotionStage) -> bool {
+    stage == .MicroLive || stage == .ScaledLive
+}
+
+/// Explicit main backtest evidence (G1a, G2a-c, G4). Missing evidence fails
+/// closed even when zeroed fields would otherwise satisfy a lower bound.
+@derive(Copy, Eq, std.Json)
+pub struct MainEvidence {
+    pub present: bool = false,
+    pub trades_per_month: i64 = 0,
+    pub win_rate_bp: i64 = 0,
+    pub gross_profit_micros: i64 = 0,
+    pub gross_loss_micros: i64 = 0,
+    pub net_expectancy_bp: i64 = 0,
+    pub avg_duration_minutes: i64 = 0,
+}
+
+/// Explicit out-of-sample evidence (G1b, G3a-b) plus the claim's own OOS bars.
+@derive(Copy, Eq, std.Json)
+pub struct OosEvidence {
+    pub present: bool = false,
+    pub trades: i64 = 0,
+    pub net_return_bp: i64 = 0,
+    pub max_drawdown_bp: i64 = 0,
+    pub claim_oos_bars: bool = false,
+}
+
+/// Explicit Monte Carlo evidence (G3c-d). `present` must be true; zeroed
+/// defaults are missing evidence, never a pass.
+@derive(Copy, Eq, std.Json)
+pub struct MonteCarloEvidence {
+    pub present: bool = false,
+    pub p95_max_drawdown_bp: i64 = 0,
+    pub ruin_probability_bp: i64 = 0,
+}
+
+@derive(Copy, Eq, std.Json)
+pub struct DeploymentEvidence {
+    pub timeframe_minutes: i64 = 5,
+    pub main: MainEvidence,
+    pub oos: OosEvidence,
+    pub monte_carlo: MonteCarloEvidence,
+}
+
+/// Adapts explicit deployment evidence to the single `ReadinessEvidence`
+/// shape `evaluate_readiness` consumes, forcing missing blocks to clearly
+/// failing sentinels so a zeroed field can never masquerade as a pass.
+pub fn to_readiness_evidence(ev: DeploymentEvidence) -> neuratrade.hill_climb_core.ReadinessEvidence {
+    neuratrade.hill_climb_core.ReadinessEvidence {
+        timeframe_minutes: ev.timeframe_minutes,
+        main_trades_per_month: if ev.main.present { ev.main.trades_per_month } else { -1 },
+        oos_trades: if ev.oos.present { ev.oos.trades } else { -1 },
+        win_rate_bp: if ev.main.present { ev.main.win_rate_bp } else { -1 },
+        gross_profit_micros: if ev.main.present { ev.main.gross_profit_micros } else { 0 },
+        gross_loss_micros: if ev.main.present { ev.main.gross_loss_micros } else { 0 },
+        net_expectancy_bp: if ev.main.present { ev.main.net_expectancy_bp } else { -1 },
+        oos_net_return_bp: if ev.oos.present { ev.oos.net_return_bp } else { -1 },
+        oos_max_drawdown_bp: if ev.oos.present { ev.oos.max_drawdown_bp } else { 1_000_000_000 },
+        mc_p95_max_drawdown_bp: ev.monte_carlo.p95_max_drawdown_bp,
+        mc_ruin_probability_bp: ev.monte_carlo.ruin_probability_bp,
+        avg_duration_minutes: if ev.main.present { ev.main.avg_duration_minutes } else { 1_000_000_000 },
+        has_monte_carlo: ev.monte_carlo.present,
+    }
+}
+
+/// Full gate evaluation: reuses the canonical readiness helper, fails closed
+/// on missing evidence, and additionally requires the claim's OOS bars.
+pub fn readiness_failures(ev: DeploymentEvidence, cfg: neuratrade.config_schema.HillClimbReadiness) -> Vec<str> {
+    let failures = neuratrade.hill_climb_core.evaluate_readiness(to_readiness_evidence(ev), cfg)
+    let out = Vec.new<str>()
+    for gate in failures {
+        out.push(gate.clone())
+    }
+    if !ev.oos.present || !ev.oos.claim_oos_bars {
+        out.push("claim_oos_bars")
+    }
+    out
+}
+
+/// A current passing real-money-readiness/v2 manifest for the exact candidate
+/// and cohort. `passed`, both refs, the schema version and freshness must all
+/// hold; anything less blocks a live tier.
+@derive(std.Json)
+pub struct ReadinessManifest {
+    pub schema_version: str = "",
+    pub manifest_ref: str = "",
+    pub candidate_ref: str = "",
+    pub cohort_ref: str = "",
+    pub passed: bool = false,
+    pub issued_at_ms: u64 = 0u64,
+    pub expires_at_ms: u64 = 0u64,
+}
+
+pub const READINESS_SCHEMA_VERSION: str = "real-money-readiness/v2"
+
+pub fn manifest_failure(manifest: Option<ReadinessManifest>, candidate_ref: str, cohort_ref: str, now_ms: u64) -> Option<str> {
+    let m = match manifest {
+        .Some(value) => value,
+        .None => return .Some("manifest_missing"),
+    }
+    if m.schema_version != READINESS_SCHEMA_VERSION { return .Some("manifest_schema") }
+    if m.manifest_ref.is_empty() { return .Some("manifest_ref_missing") }
+    if !m.passed { return .Some("manifest_not_passed") }
+    if m.candidate_ref != candidate_ref || candidate_ref.is_empty() { return .Some("manifest_candidate_mismatch") }
+    if m.cohort_ref != cohort_ref || cohort_ref.is_empty() { return .Some("manifest_cohort_mismatch") }
+    if m.expires_at_ms <= m.issued_at_ms { return .Some("manifest_invalid_window") }
+    if now_ms < m.issued_at_ms { return .Some("manifest_not_yet_valid") }
+    if now_ms >= m.expires_at_ms { return .Some("manifest_expired") }
+    .None
+}
+
+/// Pure promotion decision. Never skips a stage, never advances a different
+/// claim, never treats a live tier as approved without explicit evidence and
+/// an approval challenge supplied by the caller.
+pub struct PromotionDecision {
+    pub allowed: bool,
+    pub approval_required: bool,
+    pub failed_gates: Vec<str>,
+    pub reason: str,
+}
+
+priv fn blocked(reason: str, gates: Vec<str>) -> PromotionDecision {
+    PromotionDecision {
+        allowed: false,
+        approval_required: false,
+        failed_gates: gates.clone(),
+        reason: reason.clone(),
+    }
+}
+
+pub fn evaluate_promotion(
+    ev: DeploymentEvidence,
+    cfg: neuratrade.config_schema.HillClimbReadiness,
+    from_stage: PromotionStage,
+    to_stage: PromotionStage,
+    manifest: Option<ReadinessManifest>,
+    candidate_ref: str,
+    cohort_ref: str,
+    now_ms: u64,
+) -> PromotionDecision {
+    let empty: Vec<str> = Vec.new()
+    if from_stage == to_stage {
+        return blocked("already_at_stage", empty)
+    }
+    let next = match next_stage(from_stage) {
+        .Some(value) => value,
+        .None => return blocked("stage_terminal", empty),
+    }
+    if to_stage != next {
+        if stage_index(to_stage) < stage_index(from_stage) {
+            return blocked("stage_regression", empty)
+        }
+        return blocked("stage_skip", empty)
+    }
+    let failures = readiness_failures(ev, cfg)
+    if !failures.is_empty() {
+        return blocked("readiness_failed", failures)
+    }
+    if is_live(to_stage) {
+        match manifest_failure(manifest, candidate_ref, cohort_ref, now_ms) {
+            .Some(code) => {
+                let gates: Vec<str> = Vec.new()
+                gates.push(code.clone())
+                return blocked(code, gates)
+            },
+            .None => (),
+        }
+        return PromotionDecision {
+            allowed: true,
+            approval_required: true,
+            failed_gates: empty,
+            reason: "",
+        }
+    }
+    PromotionDecision {
+        allowed: true,
+        approval_required: false,
+        failed_gates: empty,
+        reason: "",
+    }
+}
+
+/// Evidence artifact reference for a promotion decision, binding the exact
+/// claim and stage transition into one stable string.
+pub fn evidence_ref(claim_ref: str, from_stage: PromotionStage, to_stage: PromotionStage) -> str {
+    "promotion://${claim_ref}/${stage_str(from_stage)}->${stage_str(to_stage)}"
+}

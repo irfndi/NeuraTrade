@@ -1,0 +1,219 @@
+/// nt_hill_climb_approval: typed single-use operator approval challenges for
+/// live deployment promotion (docs/specs/strategy-hill-climbing.md sections 4
+/// and 5). A challenge is bound to the session, connection/profile, current
+/// policy revision, exact evidence and the requested transition, and expires.
+/// Denial, expiry, replay or stale state cannot advance; cancellation
+/// invalidates a pending challenge. Pure state machine, no order authority.
+namespace neuratrade.hill_climb_approval
+
+@derive(Copy, Eq, std.Json)
+@std.Json(rename_all: "snake_case")
+pub enum ApprovalDecision {
+    Approve,
+    Deny,
+}
+
+pub fn parse_decision(raw: str) -> Option<ApprovalDecision> {
+    match raw {
+        "approve" => .Some(.Approve),
+        "deny" => .Some(.Deny),
+        _ => .None,
+    }
+}
+
+pub fn decision_str(decision: ApprovalDecision) -> str {
+    match decision {
+        .Approve => "approve",
+        .Deny => "deny",
+    }
+}
+
+@derive(Copy, Eq, std.Json)
+@std.Json(rename_all: "snake_case")
+pub enum ApprovalState {
+    Pending,
+    Approved,
+    Denied,
+    Expired,
+    Consumed,
+    Invalidated,
+}
+
+pub fn state_str(state: ApprovalState) -> str {
+    match state {
+        .Pending => "pending",
+        .Approved => "approved",
+        .Denied => "denied",
+        .Expired => "expired",
+        .Consumed => "consumed",
+        .Invalidated => "invalidated",
+    }
+}
+
+@derive(std.Json)
+pub struct ApprovalChallenge {
+    pub approval_id: str,
+    pub session_id: str,
+    pub connection_id: str,
+    pub profile_id: str,
+    pub policy_revision: str,
+    pub evidence_ref: str,
+    pub evidence_hash: str,
+    pub claim_ref: str,
+    pub from_stage: neuratrade.hill_climb_promotion.PromotionStage,
+    pub to_stage: neuratrade.hill_climb_promotion.PromotionStage,
+    pub created_at_ms: u64,
+    pub expires_at_ms: u64,
+    pub decision: Option<ApprovalDecision> = .None,
+    pub consumed: bool = false,
+    pub invalidated: bool = false,
+}
+
+/// Current live state of a stored challenge at `now_ms`.
+pub fn challenge_state(c: ApprovalChallenge, now_ms: u64) -> ApprovalState {
+    if c.invalidated { return .Invalidated }
+    match c.decision {
+        .Some(.Deny) => .Denied,
+        .Some(.Approve) => {
+            if now_ms >= c.expires_at_ms { return .Expired }
+            if c.consumed { return .Consumed }
+            .Approved
+        },
+        .None => if now_ms >= c.expires_at_ms { .Expired } else { .Pending },
+    }
+}
+
+/// Creates a bounded challenge for exactly one live promotion step.
+pub fn new_challenge(
+    approval_id: str,
+    session_id: str,
+    connection_id: str,
+    profile_id: str,
+    policy_revision: str,
+    evidence_ref: str,
+    evidence_hash: str,
+    claim_ref: str,
+    from_stage: neuratrade.hill_climb_promotion.PromotionStage,
+    to_stage: neuratrade.hill_climb_promotion.PromotionStage,
+    created_at_ms: u64,
+    ttl_ms: u64,
+) -> Result<ApprovalChallenge, str> {
+    if approval_id.is_empty() || session_id.is_empty() || connection_id.is_empty() || profile_id.is_empty() {
+        return .Err("approval_challenge_incomplete")
+    }
+    if policy_revision.is_empty() || evidence_ref.is_empty() || evidence_hash.is_empty() || claim_ref.is_empty() {
+        return .Err("approval_challenge_unbound")
+    }
+    if !neuratrade.hill_climb_promotion.is_live(to_stage) {
+        return .Err("approval_not_required")
+    }
+    match neuratrade.hill_climb_promotion.next_stage(from_stage) {
+        .Some(next) => if next != to_stage { return .Err("approval_stage_invalid") },
+        .None => return .Err("approval_stage_invalid"),
+    }
+    if ttl_ms == 0u64 { return .Err("approval_ttl_invalid") }
+    .Ok(ApprovalChallenge {
+        approval_id: approval_id.clone(),
+        session_id: session_id.clone(),
+        connection_id: connection_id.clone(),
+        profile_id: profile_id.clone(),
+        policy_revision: policy_revision.clone(),
+        evidence_ref: evidence_ref.clone(),
+        evidence_hash: evidence_hash.clone(),
+        claim_ref: claim_ref.clone(),
+        from_stage: from_stage,
+        to_stage: to_stage,
+        created_at_ms: created_at_ms,
+        expires_at_ms: created_at_ms.saturating_add(ttl_ms),
+        decision: .None,
+        consumed: false,
+        invalidated: false,
+    })
+}
+
+/// Applies a typed operator decision to a pending challenge. Enough to reject
+/// mismatched ids/sessions, expiry, invalidation, and any replay of a decision.
+pub fn apply_decision(
+    c: ApprovalChallenge,
+    approval_id: str,
+    session_id: str,
+    decision: ApprovalDecision,
+    now_ms: u64,
+) -> Result<ApprovalChallenge, str> {
+    if c.approval_id != approval_id {
+        return .Err("approval_not_found")
+    }
+    if c.session_id != session_id {
+        return .Err("approval_session_mismatch")
+    }
+    match challenge_state(c, now_ms) {
+        .Pending => (),
+        .Expired => return .Err("approval_expired"),
+        .Denied => return .Err("approval_replayed"),
+        .Consumed => return .Err("approval_replayed"),
+        .Invalidated => return .Err("approval_invalidated"),
+        .Approved => return .Err("approval_replayed"),
+    }
+    let next = c.clone()
+    next.decision = .Some(decision)
+    .Ok(next)
+}
+
+/// Current state to re-verify immediately before advancing. Every field is
+/// compared against the challenge so stale policy/evidence/state cannot pass.
+@derive(Eq)
+pub struct ApprovalContext {
+    pub session_id: str,
+    pub connection_id: str,
+    pub profile_id: str,
+    pub policy_revision: str,
+    pub evidence_ref: str,
+    pub evidence_hash: str,
+    pub claim_ref: str,
+    pub from_stage: neuratrade.hill_climb_promotion.PromotionStage,
+    pub to_stage: neuratrade.hill_climb_promotion.PromotionStage,
+}
+
+/// Rechecks the challenge against the current context, then consumes it so it
+/// can never be replayed. Returns the consumed challenge.
+pub fn recheck_and_consume(c: ApprovalChallenge, current: ApprovalContext, now_ms: u64) -> Result<ApprovalChallenge, str> {
+    match challenge_state(c, now_ms) {
+        .Approved => (),
+        .Pending => return .Err("approval_pending"),
+        .Denied => return .Err("approval_denied"),
+        .Expired => return .Err("approval_expired"),
+        .Consumed => return .Err("approval_replayed"),
+        .Invalidated => return .Err("approval_invalidated"),
+    }
+    if c.session_id != current.session_id || c.connection_id != current.connection_id || c.profile_id != current.profile_id {
+        return .Err("approval_stale_binding")
+    }
+    if c.policy_revision != current.policy_revision {
+        return .Err("approval_stale_policy")
+    }
+    if c.evidence_ref != current.evidence_ref || c.evidence_hash != current.evidence_hash {
+        return .Err("approval_stale_evidence")
+    }
+    if c.claim_ref != current.claim_ref {
+        return .Err("approval_stale_claim")
+    }
+    if c.from_stage != current.from_stage || c.to_stage != current.to_stage {
+        return .Err("approval_stale_transition")
+    }
+    match neuratrade.hill_climb_promotion.next_stage(current.from_stage) {
+        .Some(next) => if next != current.to_stage { return .Err("approval_stale_transition") },
+        .None => return .Err("approval_stale_transition"),
+    }
+    let next = c.clone()
+    next.consumed = true
+    .Ok(next)
+}
+
+/// Cancellation invalidates a pending challenge in place.
+pub fn invalidate(c: ApprovalChallenge) -> ApprovalChallenge {
+    let next = c.clone()
+    if challenge_state(c, 0u64) == .Pending || next.decision is .None {
+        next.invalidated = true
+    }
+    next
+}
