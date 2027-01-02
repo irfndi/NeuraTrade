@@ -70,6 +70,7 @@ pub fn err_live_gate(path: str, msg: str) -> ConfigError {
 // Format-neutral value tree
 // ---------------------------------------------------------------------------
 
+@derive(std.Json)
 pub struct Entry {
     pub key: str,
     pub value: Val,
@@ -77,6 +78,7 @@ pub struct Entry {
 
 /// A format-neutral scalar/container tree both TOML and YAML decode into, so
 /// every validation rule runs once regardless of source format.
+@derive(std.Json)
 pub enum Val {
     Null,
     Bool { v: bool },
@@ -367,7 +369,16 @@ pub fn parse_money(text: str, path: str) -> Money fails { ConfigError } {
         frac = frac * 10
         frac_digits += 1u64
     }
-    Money { micros: whole * MICROS_PER_USDT + frac }
+    // i64::MAX / 1e6 = 9223372036854.775807; bound the whole part first so the
+    // multiply itself cannot trap.
+    if whole > 9223372036854i64 {
+        fail err(.BadValue, path, "money value overflows micro-USDT range")
+    }
+    let micros = whole * MICROS_PER_USDT
+    if micros > 9223372036854775807i64 - frac {
+        fail err(.BadValue, path, "money value overflows micro-USDT range")
+    }
+    Money { micros: micros + frac }
 }
 
 fn req_money(v: Val, path: str, key: str) -> Money fails { ConfigError } {
@@ -840,6 +851,8 @@ pub struct Universe {
     pub symbols: Vec<str>,
     pub product_type: str,
     pub timeframe: str,
+    /// The full validated `[universe]` table, so weights and overrides survive.
+    pub spec: Val,
 }
 
 /// Portable strategy risk hints; effective limits are min(local cap, hint).
@@ -858,6 +871,8 @@ pub struct StrategyRisk {
 pub struct StrategySpec {
     pub family: str,
     pub template: str = "",
+    /// The full validated `[strategy]` table: params, rules, steps, sleeves.
+    pub spec: Val,
 }
 
 @derive(std.Json)
@@ -875,6 +890,8 @@ pub struct HillClimb {
     pub promotion_stage: str = "paper",
     pub lineage_generation: i64 = 0,
     pub stages: Vec<HillClimbStage>,
+    /// Validated `{ min, max, step }` mutation bounds per knob.
+    pub mutable_knobs: Val,
 }
 
 @derive(std.Json)
@@ -1009,6 +1026,7 @@ pub fn validate_profile(doc: Val) -> ProfileConfig fails { ConfigError } {
         symbols: symbols,
         product_type: req_str(universe_t, "universe", "product_type")?,
         timeframe: req_str(universe_t, "universe", "timeframe")?,
+        spec: universe_t.clone(),
     }
 
     let strategy_risk = match opt_tbl(doc, "", "strategy_risk")? {
@@ -1099,6 +1117,7 @@ pub fn validate_profile(doc: Val) -> ProfileConfig fails { ConfigError } {
                 promotion_stage: promotion,
                 lineage_generation: lineage,
                 stages: stages,
+                mutable_knobs: hc.get("mutable_knobs") ?? Val.Null,
             })
         },
         .None => Option.None,
@@ -1138,7 +1157,7 @@ pub fn validate_profile(doc: Val) -> ProfileConfig fails { ConfigError } {
         capital: capital,
         universe: universe,
         strategy_risk: strategy_risk,
-        strategy: StrategySpec { family: family, template: template },
+        strategy: StrategySpec { family: family, template: template, spec: strategy_t.clone() },
         hill_climb: hill_climb,
         marketplace: marketplace,
     }
@@ -1168,10 +1187,12 @@ pub fn check_capital_partition(conn: ConnectionConfig, profiles: [ProfileConfig]
         fail err(.CapitalExceeded, "limits.max_concurrent_profiles", "more profiles than the connection allows")
     }
     let total: i64 = 0
+    let cap = conn.limits.max_total_capital.micros
     for p in profiles {
-        total += p.capital.allocated.micros
-        if total > conn.limits.max_total_capital.micros {
+        let alloc = p.capital.allocated.micros
+        if alloc > cap - total {
             fail err(.CapitalExceeded, "limits.max_total_capital_usdt", "allocated capital exceeds the connection aggregate limit")
         }
+        total += alloc
     }
 }
