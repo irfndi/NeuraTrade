@@ -81,6 +81,9 @@ jobs:
       - name: Install TypeScript CLI dependencies
         run: cd services/neuratrade-cli-ts && bun install --frozen-lockfile
 
+      - name: Verify scalping signal fixtures
+        run: make scalping-signal-fixtures
+
       - name: Check TypeScript CLI formatting
         # Pinned (matches autofix's oxfmt@0.84.0): an unpinned formatter track
         # reformats churn across PRs as the tool updates.
