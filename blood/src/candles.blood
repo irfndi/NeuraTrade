@@ -30,9 +30,11 @@ pub fn Panel.closes(panel: Panel) -> Vec<neuratrade.money.Money> {
     closes
 }
 
-pub fn ts_roundtrip_micros(value: neuratrade.money.Money) -> decimal.Decimal {
+pub fn ts_roundtrip_micros(value: neuratrade.money.Money) -> Option<decimal.Decimal> {
     let price = value.micros.to_f64() / 1_000_000.0
     let rounded = (price * 1_000_000.0).round()
+    let limit = 9_223_372_036_854_775_808.0
+    if rounded < -limit || rounded >= limit { return .None }
     let magnitude = decimal.Decimal.from_u64(rounded.abs().to_u64())
-    if rounded < 0.0 { magnitude.neg() } else { magnitude }
+    .Some(if rounded < 0.0 { magnitude.neg() } else { magnitude })
 }

@@ -93,15 +93,25 @@ export function computePanelHash(rows: readonly CandleRow[]): string {
   return digest.digest("hex");
 }
 
-/** Convert a float64 USDT price to micro-USDT, rounding half away from zero. */
+/** Convert a float64 USDT price to signed i64 micro-USDT, rounding half away from zero. */
 export function toMicros(value: number): bigint {
   if (!Number.isFinite(value)) {
     throw new RangeError(`non-finite price: ${value}`);
   }
   const scaled = value * 1_000_000;
+  if (!Number.isFinite(scaled)) {
+    throw new RangeError(`price outside signed i64 micro-USDT range: ${value}`);
+  }
   // Round half away from zero so a value that lands exactly on a micro
   // boundary does not silently truncate toward zero.
-  return BigInt(Math.sign(scaled) * Math.round(Math.abs(scaled)));
+  const micros = BigInt(Math.sign(scaled) * Math.round(Math.abs(scaled)));
+  if (
+    micros < -9_223_372_036_854_775_808n ||
+    micros > 9_223_372_036_854_775_807n
+  ) {
+    throw new RangeError(`price outside signed i64 micro-USDT range: ${value}`);
+  }
+  return micros;
 }
 
 /** Convert micro-USDT back to a float64 USDT price (approximate). */

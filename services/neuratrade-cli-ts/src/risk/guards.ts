@@ -306,14 +306,9 @@ function allowlistRiskViolations(
       violations.push(`product type ${context.productType} is not allowed`);
     }
   }
-  if (
-    limits.maxLeverage !== undefined &&
-    context.leverage !== undefined &&
-    context.leverage > limits.maxLeverage
-  ) {
-    violations.push(
-      `leverage ${context.leverage}x exceeds max ${limits.maxLeverage}x`,
-    );
+  const leverage = context.leverage ?? 1;
+  if (limits.maxLeverage !== undefined && leverage > limits.maxLeverage) {
+    violations.push(`leverage ${leverage}x exceeds max ${limits.maxLeverage}x`);
   }
   return violations;
 }

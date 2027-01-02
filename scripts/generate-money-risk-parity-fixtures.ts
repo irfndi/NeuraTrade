@@ -1,5 +1,6 @@
 import * as fc from "../services/neuratrade-cli-ts/node_modules/fast-check/lib/fast-check.js";
 import {
+  candleOverflow,
   domains,
   fixtures,
   header,
@@ -89,6 +90,8 @@ const candleCases: Case[] = [
     "i64-price-extrema",
     [candle(t + 60_000, maxI64), candle(t, minI64)].join(";"),
   ],
+  ["i64-min-price", candle(t, minI64)],
+  ["i64-near-max-price", candle(t, maxI64 - 2_047n)],
   ...generated(
     fc.array(
       fc.tuple(
@@ -210,6 +213,7 @@ const riskEdges: [string, RiskOverrides][] = [
   ["leverage-at-cap", { leverage: 10 }],
   ["leverage-above-cap", { leverage: 11 }],
   ["missing-leverage-with-zero-cap", { leverage: "-", maxLeverage: 0 }],
+  ["missing-leverage-with-one-cap", { leverage: "-", maxLeverage: 1 }],
   ["live-disabled-live", { liveEnabled: 0, live: 1 }],
   ["live-disabled-paper", { liveEnabled: 0, live: 0 }],
   ["trades-today-below-cap", { dailyCount: 9 }],
@@ -277,7 +281,6 @@ function riskParity(id: string, ts: string, rust: string): string[] {
     ["position size ", "position-threshold"],
     ["notional", "notional-threshold"],
     ["minimum orderable ", "min-orderable-threshold"],
-    ["leverage ", "leverage-default"],
     ["throughput ", "throughput-value"],
     ["fee share ", "throughput-value"],
   ];
@@ -304,7 +307,10 @@ function riskParity(id: string, ts: string, rust: string): string[] {
 function parity(domain: Domain, id: string, ts: string, rust: string): string {
   if (ts === rust) return "match";
   if (domain === "risk") return `diverge:${riskParity(id, ts, rust).join("+")}`;
-  if (domain === "candles") return "diverge:candle-number-precision";
+  if (domain === "candles")
+    return ts === candleOverflow
+      ? "diverge:candle-i64-overflow"
+      : "diverge:candle-number-precision";
   const [exact, render, number] = ts.split("|");
   const [rustExact, rustRender] = rust.split("|");
   if (exact !== rustExact) return "diverge:usdt-saturation";

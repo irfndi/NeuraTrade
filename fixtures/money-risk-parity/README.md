@@ -32,7 +32,9 @@ outputs differ; a known difference still fails if either output drifts.
 - **Candle input:** `timestamp_ms:open:high:low:close:volume` rows separated by
   semicolons, or `-` for an empty panel. Monetary values are micros and volume
   uses micro base units. Output: `length|is_empty|latest_close_or_-|oldest_first_closes`,
-  where closes are comma-separated micros. The TS runner uses the timestamp
+  where closes are comma-separated micros, or `error:i64-overflow` if a
+  close cannot be converted back from float64 within signed i64 bounds.
+  The TS runner uses the timestamp
   ordering in `splitCandlesByOos` (joins its two slices without reordering them)
   and the real float64 candle conversions `fromMicros` / `toMicros`. The Rust
   runner calls `Panel::new`, `len`, `is_empty`, `latest_close` and `closes`.
@@ -60,7 +62,8 @@ outputs differ; a known difference still fails if either output drifts.
 | `cent-rounding`                                                       | TS rounds half away from zero (−5,000 micros renders as `-0.01`); Rust truncates toward zero (`-0.00`).                                             |
 | `number-precision`                                                    | TS conversion to a JS number can lose micros; Rust retains the integer.                                                                             |
 | `usdt-saturation`                                                     | Rust saturates whole-USDT conversion at signed i64 bounds; TS Decimal does not.                                                                     |
-| `candle-number-precision`                                             | Converting TS candle closes to float64 and back loses micros at i64 extrema.                                                                        |
+| `candle-i64-overflow`                                                 | TS rejects a float64 close that rounds outside the signed i64 range; Rust preserves the original micros.                                             |
+| `candle-number-precision`                                             | Converting TS candle closes to float64 and back can lose micros even within i64 bounds.                                                              |
 | `capital-format`                                                      | Capital floor violations use different number rendering even when both sides deny.                                                                  |
 | `drawdown-threshold`                                                  | TS compares the exact ratio; Rust truncates to whole percent before the strict `>` check.                                                           |
 | `daily-loss-threshold`                                                | TS checks negative realized loss at an inclusive exact boundary; for equivalent equity loss, Rust checks strict `>` after whole-percent truncation. |
@@ -68,13 +71,13 @@ outputs differ; a known difference still fails if either output drifts.
 | `daily-loss-basis-or-threshold`                                       | A generated row has a daily-loss rejection on one side only, where both the loss inputs and threshold rules can differ.                             |
 | `day-start-fail-closed`                                               | TS rejects a nonpositive day start, while Rust skips its daily-loss calculation.                                                                    |
 | `position-threshold`, `notional-threshold`, `min-orderable-threshold` | Rust truncates ratios to whole percent; TS compares fractional percentages. Both clamp position leverage to at least 1.                             |
-| `leverage-default`                                                    | TS skips the leverage cap for missing leverage; native approval passes its effective leverage (1) to the cap.                                       |
 | `risk-message-format`                                                 | Both emit the same kind of violation, but the percentage/wording differs.                                                                           |
 | `throughput-channel`                                                  | TS hard-denies a throughput breach; Rust reports the same breach as a separate symbol-halt note, even when a hard violation also occurred.          |
 
 The last nonsaturating whole-USDT magnitude is `9_223_372_036_854`.
-The candle extrema are valid micro values but need not survive a TS float64
-round trip. Native drawdown and daily loss subtract signed i64 values before
+The candle extrema are valid micro values on the exact path, but the TS
+float64 view cannot round-trip every value and rejects signed i64 overflow.
+Native drawdown and daily loss subtract signed i64 values before
 widening; e.g. `i64::MAX - (-1)` cannot be represented. Risk generation stays
 within a small micro range so both subtractions and whole-percent results
 fit in i64. These fixtures do not freeze a Rust debug panic or release wrap
