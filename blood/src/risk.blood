@@ -148,8 +148,9 @@ pub fn allowlist_violations(intent: TradeIntent, limits: RiskLimits) -> Vec<str>
             .None => out.push("product type unknown is not allowed"),
         }
     }
-    match (limits.max_leverage, intent.leverage) {
-        (.Some(cap), .Some(leverage)) if leverage > cap => out.push("leverage ${leverage}x exceeds max ${cap}x"),
+    let leverage = intent.leverage ?? 1i64
+    match limits.max_leverage {
+        .Some(cap) if leverage > cap => out.push("leverage ${leverage}x exceeds max ${cap}x"),
         _ => (),
     }
     out

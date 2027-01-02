@@ -22,6 +22,7 @@ export const fixtures = new URL(
   import.meta.url,
 );
 export const header = "id\tinput\tts_expected\trust_expected\tparity";
+export const candleOverflow = "error:i64-overflow";
 
 function fromMoneyMicros(micros: string) {
   return money(micros).div(1_000_000);
@@ -66,9 +67,15 @@ function observeCandles(input: string): string {
           };
         });
   const { is, oos } = splitCandlesByOos(candles, 50);
-  const closes = [...is, ...oos].map((candle) =>
-    toMicros(candle.close).toString(),
-  );
+  const closes: string[] = [];
+  for (const candle of [...is, ...oos]) {
+    try {
+      closes.push(toMicros(candle.close).toString());
+    } catch (error) {
+      if (error instanceof RangeError) return candleOverflow;
+      throw error;
+    }
+  }
   return [
     closes.length,
     closes.length === 0,

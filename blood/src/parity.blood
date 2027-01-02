@@ -58,9 +58,17 @@ priv fn observe_candles(input: str) -> str fails { std.Malformed, std.Overflow }
     }
     let panel = neuratrade.candles.Panel.new(move candles)
     let closes = Vec.new<str>()
-    for close in panel.closes() { closes.push(neuratrade.candles.ts_roundtrip_micros(close).to_str()) }
+    for close in panel.closes() {
+        match neuratrade.candles.ts_roundtrip_micros(close) {
+            .Some(value) => closes.push(value.to_str()),
+            .None => return "error:i64-overflow",
+        }
+    }
     let latest = match panel.latest_close() {
-        .Some(close) => neuratrade.candles.ts_roundtrip_micros(close).to_str(),
+        .Some(close) => match neuratrade.candles.ts_roundtrip_micros(close) {
+            .Some(value) => value.to_str(),
+            .None => return "error:i64-overflow",
+        },
         .None => "-",
     }
     "${panel.len()}|${panel.is_empty()}|${latest}|${std.text.join(closes, ",")}"
