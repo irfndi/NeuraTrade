@@ -83,16 +83,15 @@ jobs:
 
       - name: Install pinned Blood
         run: |
-          blood_version="$(<.blood-version)"
-          [[ "$blood_version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]
-          installer="$RUNNER_TEMP/blood-install.sh"
-          curl -fsSL "https://raw.githubusercontent.com/anomalyco/blood/v${blood_version}/tools/install/install.sh" -o "$installer"
-          sh "$installer" --version "$blood_version"
+          scripts/install-blood-toolchain.sh
           "$HOME/.blood/bin/blood" --version
           echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
 
       - name: Verify scalping signal fixtures
         run: make scalping-signal-fixtures
+
+      - name: Verify Blood indicator parity
+        run: make blood-indicators-parity
 
       - name: Check TypeScript CLI formatting
         # Pinned (matches autofix's oxfmt@0.62.0): an unpinned formatter track

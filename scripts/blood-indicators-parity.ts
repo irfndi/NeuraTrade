@@ -64,6 +64,15 @@ function readCell(token: string): Cell {
   return token;
 }
 
+function numericClose(actual: number, expected: number): boolean {
+  if (!Number.isFinite(actual) || !Number.isFinite(expected)) return false;
+  if (Number.isInteger(expected)) return false;
+  return (
+    Math.abs(actual - expected) <=
+    tolerance * Math.max(1, Math.abs(actual), Math.abs(expected))
+  );
+}
+
 function add(
   module: Module,
   name: string,
@@ -608,6 +617,10 @@ try {
     [blood, "build", "neuratrade.indicators_parity.main", "-o", binary],
     {
       cwd: join(root, "blood"),
+      env: {
+        ...process.env,
+        BLOOD_CC: process.env.BLOOD_CC ?? join(root, "scripts", "blood-cc.sh"),
+      },
       stdout: "inherit",
       stderr: "inherit",
     },
@@ -645,9 +658,7 @@ try {
       if (
         typeof got === "number" &&
         typeof expected === "number" &&
-        Number.isFinite(got) &&
-        Number.isFinite(expected) &&
-        Math.abs(got - expected) <= tolerance
+        numericClose(got, expected)
       )
         continue;
       throw new Error(
@@ -669,9 +680,9 @@ try {
   console.log(
     "Seed 0x" +
       seed.toString(16) +
-      "; absolute tolerance " +
+      "; combined absolute/relative tolerance " +
       tolerance +
-      "; special values matched exactly",
+      "; integers and special values matched exactly",
   );
 } finally {
   rmSync(scratch, { recursive: true, force: true });
