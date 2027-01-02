@@ -4,4 +4,5 @@ Package {
     entry: "neuratrade.main"
     src: "src"
     deps: [Dep { name: "decimal", source: .Blood }, Dep { name: "toml", source: .Blood }, Dep { name: "yaml", source: .Blood }, Dep { name: "semver", source: .Blood }]
+    toolchain: "0.0.30"
 }

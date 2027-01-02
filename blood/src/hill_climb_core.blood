@@ -1,0 +1,677 @@
+/// nt_hill_climb_core: pure hill-climbing core per
+/// docs/specs/strategy-hill-climbing.md. caps=[]: bounded knob mutation on the
+/// profile lattice given a seeded PRNG, integer-unit guard/claim comparators,
+/// readiness (G1-G4) and capital-stage gates, local risk clamping of stage
+/// hints, and champion promotion decisions. No IO, clocks, randomness effects
+/// or order authority; the effectful runner is a separate package.
+namespace neuratrade.hill_climb_core
+
+// ---------------------------------------------------------------------------
+// Knob lattice: whitelist, bounds, snapping, validation
+// ---------------------------------------------------------------------------
+
+/// Typed `{ min, max, step }` lattice bounds for one mutable knob.
+/// Validated: min <= max and step > 0.
+@derive(Copy, Eq)
+pub struct KnobBounds {
+    pub min: i64,
+    pub max: i64,
+    pub step: i64,
+}
+
+/// The whitelisted mutable knobs, each present only when the profile's
+/// `hill_climb.mutable_knobs` table lists it. Absent knobs stay pinned.
+pub struct MutableKnobs {
+    pub rungs: Option<KnobBounds> = .None,
+    pub grid_step_bp: Option<KnobBounds> = .None,
+    pub grid_max_grids: Option<KnobBounds> = .None,
+    pub grid_pause_after_loss_bars: Option<KnobBounds> = .None,
+    pub stop_ratio_x100: Option<KnobBounds> = .None,
+    pub target_ratio_x100: Option<KnobBounds> = .None,
+    pub max_hold_bars: Option<KnobBounds> = .None,
+    pub chop_gate_adx: Option<KnobBounds> = .None,
+}
+
+/// Typed strategy parameter vector over exactly the whitelisted knobs.
+/// Non-whitelisted params are never represented here, so they cannot drift.
+@derive(Copy, Eq)
+pub struct LadderKnobs {
+    pub rungs: i64 = 0,
+    pub grid_step_bp: i64 = 0,
+    pub grid_max_grids: i64 = 0,
+    pub grid_pause_after_loss_bars: i64 = 0,
+    pub stop_ratio_x100: i64 = 0,
+    pub target_ratio_x100: i64 = 0,
+    pub max_hold_bars: i64 = 0,
+    pub chop_gate_adx: i64 = 0,
+}
+
+pub const KNOB_COUNT: u64 = 8u64
+
+pub fn knob_name(i: u64) -> str {
+    match i {
+        0u64 => "rungs",
+        1u64 => "grid_step_bp",
+        2u64 => "grid_max_grids",
+        3u64 => "grid_pause_after_loss_bars",
+        4u64 => "stop_ratio_x100",
+        5u64 => "target_ratio_x100",
+        6u64 => "max_hold_bars",
+        _ => "chop_gate_adx",
+    }
+}
+
+priv fn knob_index(name: str) -> Option<u64> {
+    for i in 0..KNOB_COUNT {
+        if knob_name(i) == name { return .Some(i) }
+    }
+    .None
+}
+
+pub fn LadderKnobs.get(k: LadderKnobs, i: u64) -> i64 {
+    match i {
+        0u64 => k.rungs,
+        1u64 => k.grid_step_bp,
+        2u64 => k.grid_max_grids,
+        3u64 => k.grid_pause_after_loss_bars,
+        4u64 => k.stop_ratio_x100,
+        5u64 => k.target_ratio_x100,
+        6u64 => k.max_hold_bars,
+        _ => k.chop_gate_adx,
+    }
+}
+
+pub fn LadderKnobs.set(mut k: LadderKnobs, i: u64, v: i64) {
+    match i {
+        0u64 => k.rungs = v,
+        1u64 => k.grid_step_bp = v,
+        2u64 => k.grid_max_grids = v,
+        3u64 => k.grid_pause_after_loss_bars = v,
+        4u64 => k.stop_ratio_x100 = v,
+        5u64 => k.target_ratio_x100 = v,
+        6u64 => k.max_hold_bars = v,
+        _ => k.chop_gate_adx = v,
+    }
+}
+
+pub fn MutableKnobs.bounds(space: MutableKnobs, i: u64) -> Option<KnobBounds> {
+    match i {
+        0u64 => space.rungs,
+        1u64 => space.grid_step_bp,
+        2u64 => space.grid_max_grids,
+        3u64 => space.grid_pause_after_loss_bars,
+        4u64 => space.stop_ratio_x100,
+        5u64 => space.target_ratio_x100,
+        6u64 => space.max_hold_bars,
+        _ => space.chop_gate_adx,
+    }
+}
+
+/// Marks knob `i` mutable with the given bounds (used by parsers and tests).
+pub fn MutableKnobs.set(mut space: MutableKnobs, i: u64, b: KnobBounds) {
+    match i {
+        0u64 => space.rungs = .Some(b),
+        1u64 => space.grid_step_bp = .Some(b),
+        2u64 => space.grid_max_grids = .Some(b),
+        3u64 => space.grid_pause_after_loss_bars = .Some(b),
+        4u64 => space.stop_ratio_x100 = .Some(b),
+        5u64 => space.target_ratio_x100 = .Some(b),
+        6u64 => space.max_hold_bars = .Some(b),
+        _ => space.chop_gate_adx = .Some(b),
+    }
+}
+
+priv fn table_int(v: neuratrade.config_schema.Val, key: str) -> Option<i64> {
+    let .Tbl { entries } = v else { return .None }
+    for e in entries {
+        if e.key == key {
+            match e.value {
+                .Int { v: n } => return .Some(n),
+                _ => return .None,
+            }
+        }
+    }
+    .None
+}
+
+priv fn parse_bounds(v: neuratrade.config_schema.Val, name: str) -> Result<KnobBounds, str> {
+    if !(v is neuratrade.config_schema.Val.Tbl { .. }) {
+        return .Err("knob $name must be a table")
+    }
+    let .Some(lo) = table_int(v, "min") else { return .Err("knob $name requires integer min") }
+    let .Some(hi) = table_int(v, "max") else { return .Err("knob $name requires integer max") }
+    let .Some(step) = table_int(v, "step") else { return .Err("knob $name requires integer step") }
+    if lo > hi || step <= 0 {
+        return .Err("knob $name requires min <= max and step > 0")
+    }
+    .Ok(KnobBounds { min: lo, max: hi, step: step })
+}
+
+/// Parses `hill_climb.mutable_knobs` into typed whitelisted bounds. Unknown
+/// or non-whitelisted knob names are rejected before any backtest.
+pub fn parse_mutable_knobs(v: neuratrade.config_schema.Val) -> Result<MutableKnobs, str> {
+    let out = MutableKnobs {}
+    match v {
+        .Null => .Ok(out),
+        .Tbl { entries } => {
+            for e in entries {
+                let .Some(i) = knob_index(e.key) else {
+                    return .Err("knob ${e.key} is not whitelisted")
+                }
+                let .Ok(b) = parse_bounds(e.value, e.key) else {
+                    return .Err("knob ${e.key} has invalid bounds")
+                }
+                out.set(i, b)
+            }
+            .Ok(out)
+        },
+        _ => .Err("mutable_knobs must be a table"),
+    }
+}
+
+/// Reads the typed seed knobs from a validated `[strategy]` table's `params`.
+/// Missing whitelisted params default to 0; non-whitelisted params are
+/// ignored here and stay pinned by construction.
+pub fn knobs_from_strategy(spec: neuratrade.config_schema.Val) -> LadderKnobs {
+    let out = LadderKnobs {}
+    let .Some(params) = spec.get("params") else { return out }
+    for i in 0..KNOB_COUNT {
+        if table_int(params, knob_name(i)) is .Some(v) {
+            out.set(i, v)
+        }
+    }
+    out
+}
+
+/// Exact lattice membership: `min + k * step` for integer k >= 0, not
+/// exceeding max. Computed in wrapping unsigned space so extreme validated
+/// bounds cannot trap.
+pub fn on_lattice(v: i64, b: KnobBounds) -> bool {
+    if v < b.min || v > b.max { return false }
+    let delta = v.cast_unsigned().wrapping_sub(b.min.cast_unsigned())
+    delta % b.step.to_u64() == 0u64
+}
+
+/// Snaps a value onto the lattice inside [min, max], clamping first and
+/// breaking equal-distance ties toward the lower value.
+pub fn snap(v: i64, b: KnobBounds) -> i64 {
+    let c = std.num.clamp(v, b.min, b.max)
+    let step_u = b.step.to_u64()
+    let delta = c.cast_unsigned().wrapping_sub(b.min.cast_unsigned())
+    let k = delta / step_u
+    let lo = b.min.cast_unsigned().wrapping_add(k.wrapping_mul(step_u))
+    let hi = lo.wrapping_add(step_u)
+    let hi_i = hi.cast_signed()
+    if hi_i > b.max || hi_i < b.min { return lo.cast_signed() }
+    let c_u = c.cast_unsigned()
+    let d_lo = c_u.wrapping_sub(lo)
+    let d_hi = hi.wrapping_sub(c_u)
+    if d_hi < d_lo { hi_i } else { lo.cast_signed() }
+}
+
+/// Uniform lattice sample for hard restarts.
+priv fn sample_lattice(mut rng: std.rand.Rng, b: KnobBounds) -> i64 {
+    let step_u = b.step.to_u64()
+    let span = b.max.cast_unsigned().wrapping_sub(b.min.cast_unsigned())
+    let count = span / step_u + 1u64
+    let idx = if count == 0u64 { rng.next() } else { rng.below(count) }
+    b.min.cast_unsigned().wrapping_add(idx.wrapping_mul(step_u)).cast_signed()
+}
+
+priv fn mutable_indices(space: MutableKnobs) -> Vec<u64> {
+    let out: Vec<u64> = Vec.new()
+    for i in 0..KNOB_COUNT {
+        if space.bounds(i).is_some() { out.push(i) }
+    }
+    out
+}
+
+/// Bounded weighted one- or multi-knob perturbation of the seed, with an
+/// occasional (1/16) hard restart of the mutable subset. Every changed value
+/// lands on the lattice inside its bounds; unchanged knobs keep the seed
+/// value even when the seed is off-lattice. Deterministic for a given seed.
+pub fn mutate(mut rng: std.rand.Rng, seed: LadderKnobs, space: MutableKnobs) -> LadderKnobs {
+    let out = seed
+    let mutable = mutable_indices(space)
+    if mutable.is_empty() { return out }
+    if rng.below(16u64) == 0u64 {
+        for i in mutable {
+            if space.bounds(i) is .Some(b) {
+                out.set(i, sample_lattice(mut rng, b))
+            }
+        }
+        return out
+    }
+    let changes = if rng.below(10u64) < 7u64 { 1u64 } else { 2u64 }
+    for _ in 0u64..changes {
+        let pick = mutable[rng.below(mutable.len())]
+        if space.bounds(pick) is .Some(b) {
+            let steps = 1i64 + rng.below(3u64).to_i64()
+            let dir = if rng.below(2u64) == 0u64 { -1i64 } else { 1i64 }
+            let candidate = out.get(pick).saturating_add(dir.saturating_mul(steps).saturating_mul(b.step))
+            out.set(pick, snap(candidate, b))
+        }
+    }
+    out
+}
+
+/// The validator gate run before any backtest: a changed value must be on
+/// the lattice and in bounds; unchanged seed values need not be snapped;
+/// knobs outside the whitelist never change.
+pub fn validate_candidate(seed: LadderKnobs, candidate: LadderKnobs, space: MutableKnobs) -> Result<(), str> {
+    for i in 0..KNOB_COUNT {
+        let sv = seed.get(i)
+        let cv = candidate.get(i)
+        match space.bounds(i) {
+            .Some(b) => {
+                if cv != sv && !on_lattice(cv, b) {
+                    return .Err("knob ${knob_name(i)} changed off-lattice or out of bounds")
+                }
+            },
+            .None => {
+                if cv != sv {
+                    return .Err("knob ${knob_name(i)} is not mutable and must stay pinned")
+                }
+            },
+        }
+    }
+    .Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// Integer-unit evidence comparators (keep guards / claim bars / screen / confirm)
+// ---------------------------------------------------------------------------
+
+/// Confirm-cohort evidence in integer units: basis points and counts.
+@derive(Copy)
+pub struct PhaseMetrics {
+    pub median_log_return_bp: i64,
+    pub win_rate_bp: i64,
+    pub median_drawdown_bp: i64,
+    pub trades_per_sym_month: i64,
+    pub expectancy_bp: i64,
+}
+
+/// Keep guards: log return and expectancy strictly positive AND >= their
+/// configured minima; win rate and trades per symbol-month >= minima;
+/// median drawdown <= cap. All comparisons on unrounded integer units.
+pub fn keep_guards_pass(m: PhaseMetrics, bars: neuratrade.config_schema.HillClimbBars) -> bool {
+    m.median_log_return_bp > 0 && m.median_log_return_bp >= bars.min_median_log_return_bp
+        && m.expectancy_bp > 0 && m.expectancy_bp >= bars.min_expectancy_bp
+        && m.win_rate_bp >= bars.min_win_rate_bp
+        && m.trades_per_sym_month >= bars.min_trades_per_sym_month
+        && m.median_drawdown_bp <= bars.max_median_drawdown_bp
+}
+
+/// Claim bars: inclusive >= minima, inclusive <= drawdown cap. Keep guards
+/// must still pass; callers combine with `keep_guards_pass`.
+pub fn claim_bars_pass(m: PhaseMetrics, bars: neuratrade.config_schema.HillClimbBars) -> bool {
+    m.median_log_return_bp >= bars.min_median_log_return_bp
+        && m.expectancy_bp >= bars.min_expectancy_bp
+        && m.win_rate_bp >= bars.min_win_rate_bp
+        && m.trades_per_sym_month >= bars.min_trades_per_sym_month
+        && m.median_drawdown_bp <= bars.max_median_drawdown_bp
+}
+
+/// A claim configuration must never loosen any corresponding keep threshold.
+pub fn claim_config_valid(keep: neuratrade.config_schema.HillClimbBars, claim: neuratrade.config_schema.HillClimbBars) -> bool {
+    claim.min_median_log_return_bp >= keep.min_median_log_return_bp
+        && claim.min_win_rate_bp >= keep.min_win_rate_bp
+        && claim.max_median_drawdown_bp <= keep.max_median_drawdown_bp
+        && claim.min_trades_per_sym_month >= keep.min_trades_per_sym_month
+        && claim.min_expectancy_bp >= keep.min_expectancy_bp
+}
+
+/// Screen gate: finite score and, if a screen incumbent exists,
+/// `score > incumbent - 0.0025`. Non-finite scores fail closed.
+pub fn screen_passes(score: f64, incumbent_score: Option<f64>) -> bool {
+    if !std.f64.is_finite(score) { return false }
+    match incumbent_score {
+        .Some(s) => score > s - 0.0025,
+        .None => true,
+    }
+}
+
+/// Confirm comparison for the same pinned phase: higher median log return
+/// wins; scores within the legacy 1e-9 tolerance tie-break toward lower
+/// drawdown, then higher expectancy at equal drawdown. Non-finite candidate
+/// scores fail closed; a finite candidate always beats a non-finite one.
+pub fn confirm_better(cand_score: f64, cand: PhaseMetrics, inc_score: f64, inc: PhaseMetrics) -> bool {
+    if !std.f64.is_finite(cand_score) { return false }
+    if !std.f64.is_finite(inc_score) { return true }
+    let d = cand_score - inc_score
+    if d > 1e-9 { return true }
+    if d < -1e-9 { return false }
+    if cand.median_drawdown_bp != inc.median_drawdown_bp {
+        return cand.median_drawdown_bp < inc.median_drawdown_bp
+    }
+    cand.expectancy_bp > inc.expectancy_bp
+}
+
+// ---------------------------------------------------------------------------
+// Readiness gates G1-G4 (deployment evidence, integer units)
+// ---------------------------------------------------------------------------
+
+/// Evidence feeding `evaluate_readiness`. `gross_profit_micros` /
+/// `gross_loss_micros` are non-negative magnitudes: positive profit with zero
+/// loss is the +infinity profit-factor case; zero/zero is missing evidence
+/// and must never pass as that case.
+pub struct ReadinessEvidence {
+    pub timeframe_minutes: i64 = 5,
+    pub main_trades_per_month: i64 = 0,
+    pub oos_trades: i64 = 0,
+    pub win_rate_bp: i64 = 0,
+    pub gross_profit_micros: i64 = 0,
+    pub gross_loss_micros: i64 = 0,
+    pub net_expectancy_bp: i64 = 0,
+    pub oos_net_return_bp: i64 = 0,
+    pub oos_max_drawdown_bp: i64 = 0,
+    pub mc_p95_max_drawdown_bp: i64 = 0,
+    pub mc_ruin_probability_bp: i64 = 0,
+    pub avg_duration_minutes: i64 = 0,
+}
+
+/// Wide multiply-compare: `a * mul_a >= b * mul_b` with 128-bit intermediates.
+priv fn wide_ge(a: u64, mul_a: u64, b: u64, mul_b: u64) -> bool {
+    let left = std.u64.mul_wide(a, mul_a)
+    let right = std.u64.mul_wide(b, mul_b)
+    if left.hi == right.hi { left.lo >= right.lo } else { left.hi > right.hi }
+}
+
+/// Profit factor gate: `gross_profit * 100 >= min_x100 * gross_loss`
+/// cross-multiplied, never rounded into a pass.
+priv fn profit_factor_passes(profit: i64, loss: i64, min_x100: i64) -> bool {
+    if profit < 0 || loss < 0 { return false }
+    if loss == 0 { return profit > 0 }
+    if profit == 0 { return false }
+    if min_x100 <= 0 { return true }
+    wide_ge(profit.cast_unsigned(), 100u64, loss.cast_unsigned(), min_x100.to_u64())
+}
+
+/// Evaluates gates G1-G4, returning the failed gate ids (empty = ready).
+/// Missing or invalid evidence fails closed.
+pub fn evaluate_readiness(e: ReadinessEvidence, cfg: neuratrade.config_schema.HillClimbReadiness) -> Vec<str> {
+    let out = Vec.new<str>()
+    let floor = if cfg.min_trades_per_month > 0 {
+        cfg.min_trades_per_month
+    } else if e.timeframe_minutes == 5 { 20 } else { 10 }
+    if e.main_trades_per_month < floor { out.push("G1a") }
+    if e.oos_trades < cfg.min_oos_trades { out.push("G1b") }
+    if e.win_rate_bp < cfg.min_win_rate_bp { out.push("G2a") }
+    if !profit_factor_passes(e.gross_profit_micros, e.gross_loss_micros, cfg.min_profit_factor_x100) {
+        out.push("G2b")
+    }
+    // Net expectancy must be strictly positive even though the template omits that floor.
+    if e.net_expectancy_bp <= 0 { out.push("G2c") }
+    if e.oos_net_return_bp < cfg.min_oos_return_bp { out.push("G3a") }
+    if e.oos_max_drawdown_bp > cfg.max_oos_drawdown_bp { out.push("G3b") }
+    if e.mc_p95_max_drawdown_bp > cfg.max_mc_p95_drawdown_bp { out.push("G3c") }
+    if e.mc_ruin_probability_bp > cfg.max_mc_ruin_bp { out.push("G3d") }
+    if cfg.max_avg_duration_hours >= 0 && e.avg_duration_minutes > cfg.max_avg_duration_hours * 60 {
+        out.push("G4")
+    }
+    out
+}
+
+// ---------------------------------------------------------------------------
+// Local risk clamping of candidates and stage hints
+// ---------------------------------------------------------------------------
+
+/// Per-stage effective risk after clamping to both the resolved profile's
+/// effective limit and the local risk policy via `min`. A zero/absent hint
+/// inherits the profile's effective limit; hints can only tighten.
+@derive(Copy)
+pub struct StageRisk {
+    pub position_size_pct: i64,
+    pub drawdown_pct: i64,
+}
+
+pub fn clamp_stage(caps: neuratrade.config_schema.RiskCaps, profile_hints: neuratrade.config_schema.StrategyRisk, stage: neuratrade.config_schema.HillClimbStage) -> StageRisk {
+    let effective = neuratrade.config_schema.clamp_risk(caps, profile_hints)
+    StageRisk {
+        position_size_pct: if stage.target_position_size_pct <= 0 {
+            effective.position_size_pct
+        } else { std.num.min(effective.position_size_pct, stage.target_position_size_pct) },
+        drawdown_pct: if stage.target_drawdown_pct <= 0 {
+            effective.drawdown_pct
+        } else { std.num.min(effective.drawdown_pct, stage.target_drawdown_pct) },
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Capital-stage ladder evaluation
+// ---------------------------------------------------------------------------
+
+/// Checkpoint-carried ladder state. `high_water_micros` is the pinned
+/// portfolio high-water equity: never reset on demotion.
+@derive(Copy)
+pub struct StageState {
+    pub tier: u64 = 0u64,
+    pub pending_advance: u64 = 0u64,
+    pub high_water_micros: i64 = 0,
+    pub entries_blocked: bool = false,
+    pub complete: bool = false,
+}
+
+@derive(Copy, Eq)
+pub enum StageVerdict {
+    /// Equity reached the target: plan complete, no exposure increase.
+    Complete,
+    /// Equity below the first band: halt advancement and new entries.
+    HaltBelowFloor,
+    /// Drawdown breach at the bottom tier: halt.
+    HaltBottom,
+    /// Demoted (drawdown breach or equity below the active minimum).
+    Demote { to: u64 },
+    /// Advanced exactly one tier after hysteresis.
+    Advance { to: u64 },
+    Hold,
+}
+
+priv fn drawdown_reaches(delta_micros: u64, high_water_micros: i64, cap_pct: i64) -> bool {
+    if high_water_micros <= 0 { return true }
+    if cap_pct < 0 { return true }
+    wide_ge(delta_micros, 100u64, high_water_micros.cast_unsigned(), cap_pct.to_u64())
+}
+
+priv fn tier_of(stages: [neuratrade.config_schema.HillClimbStage], equity_micros: i64) -> u64 {
+    let t = 0u64
+    for i in 0u64..stages.len() {
+        if equity_micros >= stages[i].min_equity.micros { t = i }
+    }
+    t
+}
+
+/// Validates the stage ladder: a nonempty, ordered, contiguous chain of
+/// `[min, max)` bands covering `[start, target)`.
+pub fn validate_stages(stages: [neuratrade.config_schema.HillClimbStage], start: neuratrade.config_schema.Money, target: neuratrade.config_schema.Money) -> Result<(), str> {
+    if stages.is_empty() { return .Err("stages must be nonempty") }
+    if start.micros >= target.micros { return .Err("start capital must be below target capital") }
+    if stages[0].min_equity.micros != start.micros {
+        return .Err("first stage must start at start_capital")
+    }
+    for i in 0u64..stages.len() {
+        let s = stages[i]
+        if s.min_equity.micros >= s.max_equity.micros {
+            return .Err("stage ${s.name} must have min below max")
+        }
+        if i + 1u64 < stages.len() && stages[i + 1u64].min_equity.micros != s.max_equity.micros {
+            return .Err("stages must be contiguous")
+        }
+    }
+    if stages[stages.len() - 1u64].max_equity.micros != target.micros {
+        return .Err("last stage must end at target_capital")
+    }
+    .Ok(())
+}
+
+/// Evaluates one rebalance checkpoint against the ladder. Drawdown uses the
+/// pinned high-water equity. Advance requires equity in or above the next
+/// band and drawdown strictly below both tiers' effective caps at two
+/// consecutive checkpoints; any failed observation resets the pending step;
+/// at most one tier advances per checkpoint. Demotion on drawdown reaching
+/// the current tier's effective cap blocks entries and steps down at least
+/// one tier, halting at the bottom. Disabled reblocking stops auto-advance
+/// but protective halts still apply.
+pub fn evaluate_checkpoint(stages: [neuratrade.config_schema.HillClimbStage], caps: neuratrade.config_schema.RiskCaps, profile_hints: neuratrade.config_schema.StrategyRisk, target: neuratrade.config_schema.Money, mut state: StageState, equity: neuratrade.config_schema.Money, rebalancing_enabled: bool) -> StageVerdict {
+    let n = stages.len()
+    if n == 0u64 {
+        state.entries_blocked = true
+        return .HaltBottom
+    }
+    if state.tier >= n { state.tier = n - 1u64 }
+    state.high_water_micros = std.num.max(state.high_water_micros, equity.micros)
+    let hw = state.high_water_micros
+    let delta = hw.cast_unsigned().wrapping_sub(equity.micros.cast_unsigned())
+
+    if equity.micros >= target.micros {
+        state.complete = true
+        state.entries_blocked = true
+        state.pending_advance = 0u64
+        return .Complete
+    }
+    if equity.micros < stages[0].min_equity.micros {
+        state.entries_blocked = true
+        state.pending_advance = 0u64
+        return .HaltBelowFloor
+    }
+
+    let current = stages[state.tier]
+    let current_risk = clamp_stage(caps, profile_hints, current)
+    if drawdown_reaches(delta, hw, current_risk.drawdown_pct) {
+        state.entries_blocked = true
+        state.pending_advance = 0u64
+        if state.tier == 0u64 { return .HaltBottom }
+        state.tier -= 1u64
+        return .Demote { to: state.tier }
+    }
+
+    if equity.micros < current.min_equity.micros {
+        let t = tier_of(stages, equity.micros)
+        state.tier = t
+        state.pending_advance = 0u64
+        return .Demote { to: t }
+    }
+
+    if rebalancing_enabled && state.tier + 1u64 < n {
+        let next = stages[state.tier + 1u64]
+        if equity.micros >= next.min_equity.micros {
+            let next_risk = clamp_stage(caps, profile_hints, next)
+            let below_current = !drawdown_reaches(delta, hw, current_risk.drawdown_pct)
+            let below_next = !drawdown_reaches(delta, hw, next_risk.drawdown_pct)
+            if below_current && below_next {
+                state.pending_advance += 1u64
+                if state.pending_advance >= 2u64 {
+                    state.tier += 1u64
+                    state.pending_advance = 0u64
+                    return .Advance { to: state.tier }
+                }
+                return .Hold
+            }
+        }
+        state.pending_advance = 0u64
+        return .Hold
+    }
+    state.pending_advance = 0u64
+    .Hold
+}
+
+// ---------------------------------------------------------------------------
+// Champion promotion
+// ---------------------------------------------------------------------------
+
+/// Research-incumbent summary: retained score and whether it passes keep
+/// guards.
+@derive(Copy)
+pub struct Incumbent {
+    pub score: f64,
+    pub guards_pass: bool,
+}
+
+/// Incumbent replacement rule: non-finite candidate scores fail closed.
+/// After a guard pass, never replace the incumbent with a failing candidate;
+/// while the incumbent fails guards, a guard-failing candidate may still
+/// improve on score.
+pub fn replace_incumbent(incumbent: Option<Incumbent>, candidate_score: f64, candidate_guards_pass: bool) -> bool {
+    if !std.f64.is_finite(candidate_score) { return false }
+    match incumbent {
+        .None => true,
+        .Some(inc) => {
+            if inc.guards_pass && !candidate_guards_pass { return false }
+            candidate_score > inc.score
+        },
+    }
+}
+
+/// Claim evidence across the pinned phases. Every witness must be explicitly
+/// true; missing evidence is a false, never a pass.
+@derive(Copy)
+pub struct ClaimEvidence {
+    pub keep_guards: bool,
+    pub claim_bars: bool,
+    pub walk_forward: bool,
+    pub holdout: bool,
+    pub deflated_sharpe_robust: bool,
+}
+
+pub fn may_claim(e: ClaimEvidence) -> bool {
+    e.keep_guards && e.claim_bars && e.walk_forward && e.holdout && e.deflated_sharpe_robust
+}
+
+/// Advances `lineage_generation` exactly once, guarded by the generation the
+/// writer read: a retry after a committed write sees a stale
+/// `expected_generation` and fails instead of double-incrementing.
+pub fn apply_promotion(mut hc: neuratrade.config_schema.HillClimb, expected_generation: i64) -> Result<(), str> {
+    if hc.lineage_generation != expected_generation {
+        return .Err("lineage_generation advanced concurrently; retry would double-increment")
+    }
+    hc.lineage_generation += 1
+    .Ok(())
+}
+
+/// Invariant check for a champion profile edit: everything outside
+/// `hill_climb.lineage_generation` is bit-identical, and the generation
+/// advanced by exactly one. Connections, risk policy, mode (including live
+/// enablement), capital, strategy params and marketplace data never move.
+pub fn promotion_preserves_profile(before: neuratrade.config_schema.ProfileConfig, after: neuratrade.config_schema.ProfileConfig) -> bool {
+    if before.id != after.id || before.name != after.name
+        || before.profile_version != after.profile_version
+        || before.engine_version != after.engine_version
+        || before.extends != after.extends
+        || before.connection != after.connection
+        || before.risk_policy != after.risk_policy
+        || before.mode != after.mode {
+        return false
+    }
+    if before.capital.allocated.micros != after.capital.allocated.micros
+        || before.capital.rebalance_hours != after.capital.rebalance_hours
+        || before.capital.compound_profits != after.capital.compound_profits {
+        return false
+    }
+    if before.strategy_risk.target_position_size_pct != after.strategy_risk.target_position_size_pct
+        || before.strategy_risk.target_daily_loss_pct != after.strategy_risk.target_daily_loss_pct
+        || before.strategy_risk.target_drawdown_pct != after.strategy_risk.target_drawdown_pct
+        || before.strategy_risk.target_leverage != after.strategy_risk.target_leverage {
+        return false
+    }
+    if std.json.encode(before.universe) != std.json.encode(after.universe)
+        || std.json.encode(before.strategy) != std.json.encode(after.strategy)
+        || std.json.encode(before.marketplace) != std.json.encode(after.marketplace) {
+        return false
+    }
+    let before_some = before.hill_climb.is_some()
+    let after_some = after.hill_climb.is_some()
+    if before_some != after_some { return false }
+    if !before_some { return true }
+    let .Some(b) = before.hill_climb else { return false }
+    let .Some(a) = after.hill_climb else { return false }
+    if a.lineage_generation != b.lineage_generation + 1 { return false }
+    if a.enabled != b.enabled || a.promotion_stage != b.promotion_stage { return false }
+    std.json.encode(a.stages) == std.json.encode(b.stages)
+        && std.json.encode(a.mutable_knobs) == std.json.encode(b.mutable_knobs)
+        && std.json.encode(a.start_capital) == std.json.encode(b.start_capital)
+        && std.json.encode(a.target_capital) == std.json.encode(b.target_capital)
+        && std.json.encode(a.keep_guards) == std.json.encode(b.keep_guards)
+        && std.json.encode(a.claim_bars) == std.json.encode(b.claim_bars)
+        && std.json.encode(a.readiness) == std.json.encode(b.readiness)
+}

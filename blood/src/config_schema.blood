@@ -391,6 +391,39 @@ fn req_money(v: Val, path: str, key: str) -> Money fails { ConfigError } {
     parse_money(text, join_path(path, key))?
 }
 
+fn opt_money(v: Val, path: str, key: str) -> Option<Money> fails { ConfigError } {
+    let .Some(s) = v.get(key) else { return .None }
+    let .Str { v: text } = s else {
+        fail err(.TypeMismatch, join_path(path, key), "money must be a decimal string")
+    }
+    .Some(parse_money(text, join_path(path, key))?)
+}
+
+fn parse_bars(v: Val, path: str, base: HillClimbBars) -> HillClimbBars fails { ConfigError } {
+    HillClimbBars {
+        min_median_log_return_bp: opt_int(v, path, "min_median_log_return_bp", base.min_median_log_return_bp)?,
+        min_win_rate_bp: opt_int(v, path, "min_win_rate_bp", base.min_win_rate_bp)?,
+        max_median_drawdown_bp: opt_int(v, path, "max_median_drawdown_bp", base.max_median_drawdown_bp)?,
+        min_trades_per_sym_month: opt_int(v, path, "min_trades_per_sym_month", base.min_trades_per_sym_month)?,
+        min_expectancy_bp: opt_int(v, path, "min_expectancy_bp", base.min_expectancy_bp)?,
+    }
+}
+
+fn parse_readiness(v: Val, path: str) -> HillClimbReadiness fails { ConfigError } {
+    let base = HillClimbReadiness {}
+    HillClimbReadiness {
+        min_trades_per_month: opt_int(v, path, "min_trades_per_month", base.min_trades_per_month)?,
+        min_oos_trades: opt_int(v, path, "min_oos_trades", base.min_oos_trades)?,
+        min_win_rate_bp: opt_int(v, path, "min_win_rate_bp", base.min_win_rate_bp)?,
+        min_profit_factor_x100: opt_int(v, path, "min_profit_factor_x100", base.min_profit_factor_x100)?,
+        min_oos_return_bp: opt_int(v, path, "min_oos_return_bp", base.min_oos_return_bp)?,
+        max_oos_drawdown_bp: opt_int(v, path, "max_oos_drawdown_bp", base.max_oos_drawdown_bp)?,
+        max_mc_p95_drawdown_bp: opt_int(v, path, "max_mc_p95_drawdown_bp", base.max_mc_p95_drawdown_bp)?,
+        max_mc_ruin_bp: opt_int(v, path, "max_mc_ruin_bp", base.max_mc_ruin_bp)?,
+        max_avg_duration_hours: opt_int(v, path, "max_avg_duration_hours", base.max_avg_duration_hours)?,
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Small validated scalar types
 // ---------------------------------------------------------------------------
@@ -884,6 +917,47 @@ pub struct HillClimbStage {
     pub target_drawdown_pct: i64 = 0,
 }
 
+/// Integer-unit evidence thresholds (basis points and counts) per
+/// docs/specs/strategy-hill-climbing.md. `keep_defaults`/`claim_defaults` are
+/// the ladder template's portable values.
+@derive(Copy, std.Json)
+pub struct HillClimbBars {
+    pub min_median_log_return_bp: i64 = 1,
+    pub min_win_rate_bp: i64 = 5200,
+    pub max_median_drawdown_bp: i64 = 1200,
+    pub min_trades_per_sym_month: i64 = 4,
+    pub min_expectancy_bp: i64 = 2,
+}
+
+pub fn HillClimbBars.keep_defaults() -> HillClimbBars {
+    HillClimbBars {}
+}
+
+pub fn HillClimbBars.claim_defaults() -> HillClimbBars {
+    HillClimbBars {
+        min_median_log_return_bp: 800,
+        min_win_rate_bp: 5500,
+        max_median_drawdown_bp: 1100,
+        min_trades_per_sym_month: 4,
+        min_expectancy_bp: 10,
+    }
+}
+
+/// Deployment gate thresholds (G1-G4). `min_trades_per_month = 0` means the
+/// gate derives its floor from the timeframe (20 at 5m, 10 otherwise).
+@derive(Copy, std.Json)
+pub struct HillClimbReadiness {
+    pub min_trades_per_month: i64 = 0,
+    pub min_oos_trades: i64 = 10,
+    pub min_win_rate_bp: i64 = 5000,
+    pub min_profit_factor_x100: i64 = 130,
+    pub min_oos_return_bp: i64 = 0,
+    pub max_oos_drawdown_bp: i64 = 1500,
+    pub max_mc_p95_drawdown_bp: i64 = 2000,
+    pub max_mc_ruin_bp: i64 = 500,
+    pub max_avg_duration_hours: i64 = 4,
+}
+
 @derive(std.Json)
 pub struct HillClimb {
     pub enabled: bool = false,
@@ -892,6 +966,12 @@ pub struct HillClimb {
     pub stages: Vec<HillClimbStage>,
     /// Validated `{ min, max, step }` mutation bounds per knob.
     pub mutable_knobs: Val,
+    /// Planning endpoints pinned at validation time; never a return promise.
+    pub start_capital: Option<Money> = .None,
+    pub target_capital: Option<Money> = .None,
+    pub keep_guards: HillClimbBars,
+    pub claim_bars: HillClimbBars,
+    pub readiness: HillClimbReadiness,
 }
 
 @derive(std.Json)
@@ -1110,6 +1190,33 @@ pub fn validate_profile(doc: Val) -> ProfileConfig fails { ConfigError } {
                     }
                 }
             }
+            let keep_guards = match opt_tbl(hc, "hill_climb", "keep_guards")? {
+                .Some(t) => parse_bars(t, "hill_climb.keep_guards", HillClimbBars.keep_defaults())?,
+                .None => HillClimbBars.keep_defaults(),
+            }
+            let claim_bars = match opt_tbl(hc, "hill_climb", "claim_bars")? {
+                .Some(t) => parse_bars(t, "hill_climb.claim_bars", HillClimbBars.claim_defaults())?,
+                .None => HillClimbBars.claim_defaults(),
+            }
+            // Claim bars must never loosen the corresponding keep threshold.
+            if claim_bars.min_median_log_return_bp < keep_guards.min_median_log_return_bp
+                || claim_bars.min_win_rate_bp < keep_guards.min_win_rate_bp
+                || claim_bars.max_median_drawdown_bp > keep_guards.max_median_drawdown_bp
+                || claim_bars.min_trades_per_sym_month < keep_guards.min_trades_per_sym_month
+                || claim_bars.min_expectancy_bp < keep_guards.min_expectancy_bp {
+                fail err(.BadValue, "hill_climb.claim_bars", "claim bars must not loosen keep guards")
+            }
+            let readiness = match opt_tbl(hc, "hill_climb", "readiness")? {
+                .Some(t) => parse_readiness(t, "hill_climb.readiness")?,
+                .None => HillClimbReadiness {},
+            }
+            let start_capital = opt_money(hc, "hill_climb", "start_capital_usdt")?
+            let target_capital = opt_money(hc, "hill_climb", "target_capital_usdt")?
+            match (start_capital, target_capital) {
+                (.Some(s), .Some(t)) if s.micros >= t.micros =>
+                    fail err(.BadValue, "hill_climb.target_capital_usdt", "target capital must exceed start capital"),
+                _ => (),
+            }
             scan_no_secrets(hc, "hill_climb")?
             scan_no_executable_modules(hc, "hill_climb")?
             Option.Some(HillClimb {
@@ -1118,6 +1225,11 @@ pub fn validate_profile(doc: Val) -> ProfileConfig fails { ConfigError } {
                 lineage_generation: lineage,
                 stages: stages,
                 mutable_knobs: hc.get("mutable_knobs") ?? Val.Null,
+                start_capital: start_capital,
+                target_capital: target_capital,
+                keep_guards: keep_guards,
+                claim_bars: claim_bars,
+                readiness: readiness,
             })
         },
         .None => Option.None,

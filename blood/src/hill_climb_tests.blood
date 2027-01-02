@@ -1,0 +1,665 @@
+/// Integration tests and fuzz harnesses for nt_hill_climb_core: lattice
+/// mutation invariants, integer comparator boundaries, readiness gates, the
+/// capital-stage ladder, risk clamping and champion promotion. Per the spec,
+/// quality comes from integration + fuzz harnesses, not per-helper unit tests.
+namespace neuratrade.hill_climb_tests
+
+
+fn metrics(log_ret: i64, win: i64, dd: i64, tpm: i64, exp: i64) -> neuratrade.hill_climb_core.PhaseMetrics {
+    neuratrade.hill_climb_core.PhaseMetrics {
+        median_log_return_bp: log_ret,
+        win_rate_bp: win,
+        median_drawdown_bp: dd,
+        trades_per_sym_month: tpm,
+        expectancy_bp: exp,
+    }
+}
+
+fn caps(drawdown_pct: i64) -> neuratrade.config_schema.RiskCaps {
+    neuratrade.config_schema.RiskCaps {
+        min_capital: neuratrade.config_schema.Money { micros: 0 },
+        max_position_size_pct: 10,
+        max_notional_pct: 100,
+        max_daily_loss_pct: 2,
+        max_drawdown_pct: drawdown_pct,
+        max_trades_per_day: 10,
+        max_trades_per_window: 25,
+        max_window_fee_share_bp: 3500,
+        max_leverage: 3,
+        allowed_symbols: [],
+        allowed_product_types: [],
+        kill_switch_scope: "profile",
+    }
+}
+
+fn stage(move name: str, min_usdt: i64, max_usdt: i64, pos_pct: i64, dd_pct: i64) -> neuratrade.config_schema.HillClimbStage {
+    neuratrade.config_schema.HillClimbStage {
+        name: name,
+        min_equity: neuratrade.config_schema.Money { micros: min_usdt * 1_000_000 },
+        max_equity: neuratrade.config_schema.Money { micros: max_usdt * 1_000_000 },
+        target_position_size_pct: pos_pct,
+        target_drawdown_pct: dd_pct,
+    }
+}
+
+fn ladder() -> Vec<neuratrade.config_schema.HillClimbStage> {
+    [stage("seed", 100, 1000, 10, 5), stage("growth", 1000, 10000, 8, 4), stage("scale", 10000, 100000, 5, 3)]
+}
+
+fn usdt(whole: i64) -> neuratrade.config_schema.Money {
+    neuratrade.config_schema.Money { micros: whole * 1_000_000 }
+}
+
+fn passing_evidence() -> neuratrade.hill_climb_core.ReadinessEvidence {
+    neuratrade.hill_climb_core.ReadinessEvidence {
+        timeframe_minutes: 5,
+        main_trades_per_month: 25,
+        oos_trades: 15,
+        win_rate_bp: 5500,
+        gross_profit_micros: 1_300_000,
+        gross_loss_micros: 1_000_000,
+        net_expectancy_bp: 5,
+        oos_net_return_bp: 10,
+        oos_max_drawdown_bp: 1000,
+        mc_p95_max_drawdown_bp: 1500,
+        mc_ruin_probability_bp: 300,
+        avg_duration_minutes: 120,
+    }
+}
+
+test "template ladder: knobs parse, off-lattice seed pinned, mutations on-lattice and deterministic" {
+    provide { std.sys.Host } {
+        let profile = neuratrade.config_io.load_profile("../templates/profiles/default-ladder-hillclimb.toml")?
+        let .Some(hc) = profile.hill_climb else { assert false; return () }
+        // Typed guard/claim/readiness thresholds survived the load.
+        assert hc.keep_guards.min_median_log_return_bp == 1
+        assert hc.keep_guards.min_win_rate_bp == 5200
+        assert hc.keep_guards.max_median_drawdown_bp == 1200
+        assert hc.keep_guards.min_trades_per_sym_month == 4
+        assert hc.keep_guards.min_expectancy_bp == 2
+        assert hc.claim_bars.min_median_log_return_bp == 800
+        assert hc.claim_bars.min_win_rate_bp == 5500
+        assert hc.claim_bars.min_expectancy_bp == 10
+        assert hc.readiness.min_trades_per_month == 20
+        assert hc.readiness.min_profit_factor_x100 == 130
+        let .Some(start) = hc.start_capital else { assert false; return () }
+        let .Some(target) = hc.target_capital else { assert false; return () }
+        assert start.micros == 100_000_000
+        assert target.micros == 100_000_000_000
+        // The template ladder is contiguous coverage of [start, target).
+        assert neuratrade.hill_climb_core.validate_stages(hc.stages, start, target).is_ok()
+
+        let .Ok(space) = neuratrade.hill_climb_core.parse_mutable_knobs(hc.mutable_knobs) else { assert false; return () }
+        assert space.rungs.is_some() && space.chop_gate_adx.is_some()
+        let seed = neuratrade.hill_climb_core.knobs_from_strategy(profile.strategy.spec)
+        assert seed.rungs == 1
+        assert seed.grid_step_bp == 130
+        // The seed is typed, in-bounds, and off-lattice: 195 != 125 + k*25.
+        assert seed.target_ratio_x100 == 195
+        assert !neuratrade.hill_climb_core.on_lattice(195, space.target_ratio_x100.unwrap_or(neuratrade.hill_climb_core.KnobBounds { min: 0, max: 0, step: 1 }))
+        // Unchanged seed values need not be snapped.
+        assert neuratrade.hill_climb_core.validate_candidate(seed, seed, space).is_ok()
+
+        let rng = std.rand.seeded(42u64)
+        let twin = std.rand.seeded(42u64)
+        let changed_once = false
+        for _ in 0..300u64 {
+            let m = neuratrade.hill_climb_core.mutate(mut rng, seed, space)
+            // Every mutation validates: changed values on-lattice, rest pinned.
+            assert neuratrade.hill_climb_core.validate_candidate(seed, m, space).is_ok()
+            let m2 = neuratrade.hill_climb_core.mutate(mut twin, seed, space)
+            assert m == m2
+            if m != seed { changed_once = true }
+        }
+        assert changed_once
+
+        // External off-lattice change is rejected before any backtest.
+        let bad = seed
+        bad.set(5u64, 196)
+        assert neuratrade.hill_climb_core.validate_candidate(seed, bad, space).is_err()
+        let good = seed
+        good.set(5u64, 200)
+        assert neuratrade.hill_climb_core.validate_candidate(seed, good, space).is_ok()
+        // In-bounds but out-of-range change is rejected too.
+        let far = seed
+        far.set(5u64, 10_000)
+        assert neuratrade.hill_climb_core.validate_candidate(seed, far, space).is_err()
+    }
+}
+
+test "guard and claim comparators: exact integer boundary fixtures" {
+    let keep = neuratrade.config_schema.HillClimbBars.keep_defaults()
+    let claim = neuratrade.config_schema.HillClimbBars.claim_defaults()
+    // Exactly at the portable keep minima passes keep, fails claim.
+    assert neuratrade.hill_climb_core.keep_guards_pass(metrics(1, 5200, 1200, 4, 2), keep)
+    assert !neuratrade.hill_climb_core.claim_bars_pass(metrics(1, 5200, 1200, 4, 2), claim)
+    // One unit below each keep minimum fails.
+    assert !neuratrade.hill_climb_core.keep_guards_pass(metrics(0, 5200, 1200, 4, 2), keep)
+    assert !neuratrade.hill_climb_core.keep_guards_pass(metrics(1, 5199, 1200, 4, 2), keep)
+    assert !neuratrade.hill_climb_core.keep_guards_pass(metrics(1, 5200, 1201, 4, 2), keep)
+    assert !neuratrade.hill_climb_core.keep_guards_pass(metrics(1, 5200, 1200, 3, 2), keep)
+    assert !neuratrade.hill_climb_core.keep_guards_pass(metrics(1, 5200, 1200, 4, 1), keep)
+    assert !neuratrade.hill_climb_core.keep_guards_pass(metrics(1, 5200, 1200, 4, 0), keep)
+    // Strict positivity: positive minima are not enough at zero.
+    let zero_floor = neuratrade.config_schema.HillClimbBars { min_median_log_return_bp: 0, min_win_rate_bp: 0, max_median_drawdown_bp: 10_000, min_trades_per_sym_month: 0, min_expectancy_bp: 0 }
+    assert !neuratrade.hill_climb_core.keep_guards_pass(metrics(0, 6000, 100, 10, 5), zero_floor)
+    assert !neuratrade.hill_climb_core.keep_guards_pass(metrics(5, 6000, 100, 10, 0), zero_floor)
+    // Exactly at claim minima passes claim (inclusive) and keep.
+    assert neuratrade.hill_climb_core.claim_bars_pass(metrics(800, 5500, 1100, 4, 10), claim)
+    assert neuratrade.hill_climb_core.keep_guards_pass(metrics(800, 5500, 1100, 4, 10), keep)
+    assert !neuratrade.hill_climb_core.claim_bars_pass(metrics(799, 5500, 1100, 4, 10), claim)
+    assert !neuratrade.hill_climb_core.claim_bars_pass(metrics(800, 5500, 1101, 4, 10), claim)
+    // Claim configurations must not loosen keep thresholds.
+    assert neuratrade.hill_climb_core.claim_config_valid(keep, claim)
+    let loose = neuratrade.config_schema.HillClimbBars { min_median_log_return_bp: 0, min_win_rate_bp: 5500, max_median_drawdown_bp: 1100, min_trades_per_sym_month: 4, min_expectancy_bp: 10 }
+    assert !neuratrade.hill_climb_core.claim_config_valid(keep, loose)
+    let loose_dd = neuratrade.config_schema.HillClimbBars { min_median_log_return_bp: 800, min_win_rate_bp: 5500, max_median_drawdown_bp: 1300, min_trades_per_sym_month: 4, min_expectancy_bp: 10 }
+    assert !neuratrade.hill_climb_core.claim_config_valid(keep, loose_dd)
+    // The schema rejects such profiles at validation time.
+    let doc = "schema_version = 1\nid = \"aa\"\nname = \"x\"\nprofile_version = \"0.1.0\"\nengine_version = \">=0.1.0\"\nconnection = \"simulated\"\nmode = \"paper\"\n[capital]\nallocated_usdt = \"1.0\"\nrebalance_hours = 0\ncompound_profits = false\n[universe]\nsymbols = [\"BTC/USDT:USDT\"]\nproduct_type = \"X\"\ntimeframe = \"5m\"\n[strategy]\nfamily = \"ladder\"\n[hill_climb]\nenabled = true\n[hill_climb.claim_bars]\nmin_median_log_return_bp = 0\n"
+    let r = try neuratrade.config_schema.validate_profile(neuratrade.config_schema.parse_toml(doc)?)
+    let .Some(e) = r.err() else { assert false; return () }
+    assert e.kind == neuratrade.config_schema.ErrorKind.BadValue
+}
+
+test "screen and confirm comparators: finite-only, tolerance and tie-breaks" {
+    // Screen: finite score required; tolerance is exclusive at the boundary.
+    assert neuratrade.hill_climb_core.screen_passes(0.5, .None)
+    assert !neuratrade.hill_climb_core.screen_passes(std.f64.NAN, .None)
+    assert !neuratrade.hill_climb_core.screen_passes(std.f64.INFINITY, .None)
+    assert neuratrade.hill_climb_core.screen_passes(1.0, .Some(1.0024))
+    assert !neuratrade.hill_climb_core.screen_passes(1.0, .Some(1.0026))
+    assert !neuratrade.hill_climb_core.screen_passes(std.f64.NAN, .Some(0.5))
+    // Confirm: strictly better score wins; within 1e-9 lower drawdown wins.
+    let cand = metrics(100, 6000, 500, 8, 20)
+    let inc = metrics(100, 6000, 700, 8, 30)
+    assert neuratrade.hill_climb_core.confirm_better(0.1 + 2e-9, cand, 0.1, inc)
+    assert !neuratrade.hill_climb_core.confirm_better(0.1 - 2e-9, cand, 0.1, inc)
+    assert neuratrade.hill_climb_core.confirm_better(0.1 + 5e-10, cand, 0.1, inc)
+    // Equal drawdown: higher expectancy wins.
+    let inc_exp = metrics(100, 6000, 500, 8, 10)
+    assert neuratrade.hill_climb_core.confirm_better(0.1, cand, 0.1, inc_exp)
+    assert !neuratrade.hill_climb_core.confirm_better(0.1, inc_exp, 0.1, cand)
+    // Fully tied evidence does not replace.
+    assert !neuratrade.hill_climb_core.confirm_better(0.1, cand, 0.1, cand)
+    // Non-finite candidate scores fail closed; finite beats non-finite.
+    assert !neuratrade.hill_climb_core.confirm_better(std.f64.NAN, cand, 0.1, inc)
+    assert neuratrade.hill_climb_core.confirm_better(0.1, cand, std.f64.INFINITY, inc)
+}
+
+test "readiness gates: each gate fails independently and evidence fails closed" {
+    let cfg = neuratrade.config_schema.HillClimbReadiness {}
+    assert neuratrade.hill_climb_core.evaluate_readiness(passing_evidence(), cfg).is_empty()
+    // G1a: configured floor (template default 0 derives 20 at 5m).
+    let e1 = passing_evidence()
+    e1.main_trades_per_month = 19
+    let f1 = neuratrade.hill_climb_core.evaluate_readiness(e1, cfg)
+    assert f1.contains("G1a") && f1.len() == 1u64
+    let e1b = passing_evidence()
+    e1b.timeframe_minutes = 15
+    e1b.main_trades_per_month = 10
+    assert neuratrade.hill_climb_core.evaluate_readiness(e1b, cfg).is_empty()
+    let configured = neuratrade.config_schema.HillClimbReadiness { min_trades_per_month: 30 }
+    let e1c = passing_evidence()
+    e1c.main_trades_per_month = 25
+    assert neuratrade.hill_climb_core.evaluate_readiness(e1c, configured).contains("G1a")
+    // G1b OOS trades.
+    let e2 = passing_evidence()
+    e2.oos_trades = 9
+    assert neuratrade.hill_climb_core.evaluate_readiness(e2, cfg).contains("G1b")
+    // G2a win rate.
+    let e3 = passing_evidence()
+    e3.win_rate_bp = 4999
+    assert neuratrade.hill_climb_core.evaluate_readiness(e3, cfg).contains("G2a")
+    // G2b profit factor: 130 x100 boundary cross-multiplied, never rounded.
+    let e4 = passing_evidence()
+    e4.gross_profit_micros = 129_999_999
+    e4.gross_loss_micros = 100_000_000
+    assert neuratrade.hill_climb_core.evaluate_readiness(e4, cfg).contains("G2b")
+    let e4b = passing_evidence()
+    e4b.gross_profit_micros = 130_000_000
+    e4b.gross_loss_micros = 100_000_000
+    assert !neuratrade.hill_climb_core.evaluate_readiness(e4b, cfg).contains("G2b")
+    // Positive profit with no losses is +inf and passes.
+    let e5 = passing_evidence()
+    e5.gross_profit_micros = 1
+    e5.gross_loss_micros = 0
+    assert !neuratrade.hill_climb_core.evaluate_readiness(e5, cfg).contains("G2b")
+    // Zero/zero is missing evidence, not +inf.
+    let e6 = passing_evidence()
+    e6.gross_profit_micros = 0
+    e6.gross_loss_micros = 0
+    assert neuratrade.hill_climb_core.evaluate_readiness(e6, cfg).contains("G2b")
+    // Negative magnitudes are invalid evidence.
+    let e6b = passing_evidence()
+    e6b.gross_loss_micros = -1
+    assert neuratrade.hill_climb_core.evaluate_readiness(e6b, cfg).contains("G2b")
+    // G2c: net expectancy strictly positive even though the template omits the floor.
+    let e7 = passing_evidence()
+    e7.net_expectancy_bp = 0
+    assert neuratrade.hill_climb_core.evaluate_readiness(e7, cfg).contains("G2c")
+    // G3a/b, G3c/d, G4.
+    let e8 = passing_evidence()
+    e8.oos_net_return_bp = -1
+    assert neuratrade.hill_climb_core.evaluate_readiness(e8, cfg).contains("G3a")
+    let e9 = passing_evidence()
+    e9.oos_max_drawdown_bp = 1501
+    assert neuratrade.hill_climb_core.evaluate_readiness(e9, cfg).contains("G3b")
+    let e10 = passing_evidence()
+    e10.mc_p95_max_drawdown_bp = 2001
+    assert neuratrade.hill_climb_core.evaluate_readiness(e10, cfg).contains("G3c")
+    let e11 = passing_evidence()
+    e11.mc_ruin_probability_bp = 501
+    assert neuratrade.hill_climb_core.evaluate_readiness(e11, cfg).contains("G3d")
+    let e12 = passing_evidence()
+    e12.avg_duration_minutes = 241
+    assert neuratrade.hill_climb_core.evaluate_readiness(e12, cfg).contains("G4")
+    let e12b = passing_evidence()
+    e12b.avg_duration_minutes = 240
+    assert !neuratrade.hill_climb_core.evaluate_readiness(e12b, cfg).contains("G4")
+}
+
+test "stage ladder: boundaries, hysteresis, demotion, halt and completion" {
+    let stages = ladder()
+    let risk_caps = caps(5)
+    let hints = neuratrade.config_schema.StrategyRisk {}
+    let target = usdt(100_000)
+
+    // A shared boundary belongs to the higher tier: equity exactly at the
+    // growth band minimum qualifies the advance check.
+    let s = neuratrade.hill_climb_core.StageState {}
+    let v1 = neuratrade.hill_climb_core.evaluate_checkpoint(stages, risk_caps, hints, target, mut s, usdt(1000), true)
+    assert v1 == neuratrade.hill_climb_core.StageVerdict.Hold
+    assert s.pending_advance == 1u64
+    let v2 = neuratrade.hill_climb_core.evaluate_checkpoint(stages, risk_caps, hints, target, mut s, usdt(1000), true)
+    assert v2 == neuratrade.hill_climb_core.StageVerdict.Advance { to: 1u64 }
+    assert s.tier == 1u64 && s.pending_advance == 0u64
+
+    // A failed observation resets the pending step: dip back below the band.
+    let s2 = neuratrade.hill_climb_core.StageState {}
+    neuratrade.hill_climb_core.evaluate_checkpoint(stages, risk_caps, hints, target, mut s2, usdt(1000), true)
+    neuratrade.hill_climb_core.evaluate_checkpoint(stages, risk_caps, hints, target, mut s2, usdt(500), true)
+    assert s2.pending_advance == 0u64
+    let v3 = neuratrade.hill_climb_core.evaluate_checkpoint(stages, risk_caps, hints, target, mut s2, usdt(1000), true)
+    assert v3 == neuratrade.hill_climb_core.StageVerdict.Hold
+    assert s2.pending_advance == 1u64
+
+    // Drawdown reaching the current tier's cap demotes one tier and blocks entries.
+    let s3 = neuratrade.hill_climb_core.StageState {}
+    neuratrade.hill_climb_core.evaluate_checkpoint(stages, risk_caps, hints, target, mut s3, usdt(2000), true)
+    neuratrade.hill_climb_core.evaluate_checkpoint(stages, risk_caps, hints, target, mut s3, usdt(2000), true)
+    assert s3.tier == 1u64
+    // high-water 2000; drop 4% (growth cap) -> demote to seed.
+    let v4 = neuratrade.hill_climb_core.evaluate_checkpoint(stages, risk_caps, hints, target, mut s3, usdt(1920), true)
+    assert v4 == neuratrade.hill_climb_core.StageVerdict.Demote { to: 0u64 }
+    assert s3.entries_blocked
+    // The pinned high-water is not reset by demotion.
+    assert s3.high_water_micros == 2_000_000_000
+
+    // Halt at the bottom tier on another drawdown breach.
+    let v5 = neuratrade.hill_climb_core.evaluate_checkpoint(stages, risk_caps, hints, target, mut s3, usdt(1890), true)
+    assert v5 == neuratrade.hill_climb_core.StageVerdict.HaltBottom
+    assert s3.entries_blocked
+
+    // Equity below the first band halts advancement and new entries.
+    let s4 = neuratrade.hill_climb_core.StageState {}
+    let v6 = neuratrade.hill_climb_core.evaluate_checkpoint(stages, risk_caps, hints, target, mut s4, usdt(99), true)
+    assert v6 == neuratrade.hill_climb_core.StageVerdict.HaltBelowFloor
+    assert s4.entries_blocked
+
+    // Reaching the target completes the plan without increasing exposure.
+    let s5 = neuratrade.hill_climb_core.StageState {}
+    let v7 = neuratrade.hill_climb_core.evaluate_checkpoint(stages, risk_caps, hints, target, mut s5, usdt(100_000), true)
+    assert v7 == neuratrade.hill_climb_core.StageVerdict.Complete
+    assert s5.complete && s5.entries_blocked
+
+    // Disabled rebalancing: no auto-advance, protective halts still apply.
+    let s6 = neuratrade.hill_climb_core.StageState {}
+    neuratrade.hill_climb_core.evaluate_checkpoint(stages, risk_caps, hints, target, mut s6, usdt(1000), false)
+    neuratrade.hill_climb_core.evaluate_checkpoint(stages, risk_caps, hints, target, mut s6, usdt(1000), false)
+    assert s6.tier == 0u64
+    let v8 = neuratrade.hill_climb_core.evaluate_checkpoint(stages, risk_caps, hints, target, mut s6, usdt(50), false)
+    assert v8 == neuratrade.hill_climb_core.StageVerdict.HaltBelowFloor
+
+    // Equity below the active minimum steps down to the eligible tier.
+    let s7 = neuratrade.hill_climb_core.StageState {}
+    neuratrade.hill_climb_core.evaluate_checkpoint(stages, risk_caps, hints, target, mut s7, usdt(1000), true)
+    neuratrade.hill_climb_core.evaluate_checkpoint(stages, risk_caps, hints, target, mut s7, usdt(1000), true)
+    assert s7.tier == 1u64
+    let v9 = neuratrade.hill_climb_core.evaluate_checkpoint(stages, risk_caps, hints, target, mut s7, usdt(999), true)
+    assert v9 == neuratrade.hill_climb_core.StageVerdict.Demote { to: 0u64 }
+
+    // Ladder validation rejects broken coverage.
+    assert neuratrade.hill_climb_core.validate_stages(ladder(), usdt(100), usdt(100_000)).is_ok()
+    assert neuratrade.hill_climb_core.validate_stages(ladder(), usdt(101), usdt(100_000)).is_err()
+    assert neuratrade.hill_climb_core.validate_stages(ladder(), usdt(100), usdt(99_999)).is_err()
+    assert neuratrade.hill_climb_core.validate_stages([], usdt(100), usdt(100_000)).is_err()
+    let gap = [stage("seed", 100, 1000, 10, 5), stage("growth", 2000, 100000, 8, 4)]
+    assert neuratrade.hill_climb_core.validate_stages(gap, usdt(100), usdt(100_000)).is_err()
+}
+
+test "risk clamping: stage hints clamp to effective limits and never exceed caps" {
+    let risk_caps = caps(5)
+    let profile_hints = neuratrade.config_schema.StrategyRisk { target_position_size_pct: 10, target_drawdown_pct: 5 }
+    // Stage hint below the effective limit tightens.
+    let tight = neuratrade.hill_climb_core.clamp_stage(risk_caps, profile_hints, stage("x", 0, 1, 4, 2))
+    assert tight.position_size_pct == 4 && tight.drawdown_pct == 2
+    // Stage hint above the effective limit clamps down.
+    let loose = neuratrade.hill_climb_core.clamp_stage(risk_caps, profile_hints, stage("x", 0, 1, 90, 90))
+    assert loose.position_size_pct == 10 && loose.drawdown_pct == 5
+    // Absent hints inherit the effective limit.
+    let absent = neuratrade.hill_climb_core.clamp_stage(risk_caps, profile_hints, stage("x", 0, 1, 0, 0))
+    assert absent.position_size_pct == 10 && absent.drawdown_pct == 5
+    // Local caps clamp the profile hints themselves.
+    let tight_caps = caps(2)
+    let clamped = neuratrade.hill_climb_core.clamp_stage(tight_caps, profile_hints, stage("x", 0, 1, 0, 0))
+    assert clamped.drawdown_pct == 2
+}
+
+test "champion promotion: replacement rules, single lineage bump, profile invariants" {
+    // Non-finite candidate scores never replace.
+    assert !neuratrade.hill_climb_core.replace_incumbent(.None, std.f64.NAN, true)
+    assert neuratrade.hill_climb_core.replace_incumbent(.None, 0.5, false)
+    // After a guard pass, a failing candidate never replaces the incumbent.
+    let passing = neuratrade.hill_climb_core.Incumbent { score: 0.1, guards_pass: true }
+    assert !neuratrade.hill_climb_core.replace_incumbent(.Some(passing), 9.9, false)
+    assert neuratrade.hill_climb_core.replace_incumbent(.Some(passing), 0.2, true)
+    assert !neuratrade.hill_climb_core.replace_incumbent(.Some(passing), 0.05, true)
+    // While the incumbent fails guards, a failing candidate may improve on score.
+    let failing = neuratrade.hill_climb_core.Incumbent { score: 0.1, guards_pass: false }
+    assert neuratrade.hill_climb_core.replace_incumbent(.Some(failing), 0.2, false)
+    assert !neuratrade.hill_climb_core.replace_incumbent(.Some(failing), 0.05, false)
+
+    // Claim evidence must be complete: every witness explicitly true.
+    let full = neuratrade.hill_climb_core.ClaimEvidence { keep_guards: true, claim_bars: true, walk_forward: true, holdout: true, deflated_sharpe_robust: true }
+    assert neuratrade.hill_climb_core.may_claim(full)
+    assert !neuratrade.hill_climb_core.may_claim(neuratrade.hill_climb_core.ClaimEvidence { keep_guards: true, claim_bars: true, walk_forward: true, holdout: true, deflated_sharpe_robust: false })
+    assert !neuratrade.hill_climb_core.may_claim(neuratrade.hill_climb_core.ClaimEvidence { keep_guards: false, claim_bars: true, walk_forward: true, holdout: true, deflated_sharpe_robust: true })
+
+    // Lineage generation bumps exactly once; a retried write fails instead of
+    // double-incrementing.
+    let hc = neuratrade.config_schema.HillClimb {
+        enabled: true,
+        promotion_stage: "paper",
+        lineage_generation: 3,
+        stages: [],
+        mutable_knobs: neuratrade.config_schema.Val.Null,
+        start_capital: .None,
+        target_capital: .None,
+        keep_guards: neuratrade.config_schema.HillClimbBars.keep_defaults(),
+        claim_bars: neuratrade.config_schema.HillClimbBars.claim_defaults(),
+        readiness: neuratrade.config_schema.HillClimbReadiness {},
+    }
+    assert neuratrade.hill_climb_core.apply_promotion(mut hc, 3).is_ok()
+    assert hc.lineage_generation == 4
+    assert neuratrade.hill_climb_core.apply_promotion(mut hc, 3).is_err()
+    assert hc.lineage_generation == 4
+    assert neuratrade.hill_climb_core.apply_promotion(mut hc, 4).is_ok()
+    assert hc.lineage_generation == 5
+
+    // The promotion edit invariant on full profiles.
+    let before = mk_profile_with_hill(3)
+    let after = mk_profile_with_hill(4)
+    assert neuratrade.hill_climb_core.promotion_preserves_profile(before, after)
+    let wrong_gen = mk_profile_with_hill(5)
+    assert !neuratrade.hill_climb_core.promotion_preserves_profile(before, wrong_gen)
+    let tampered = mk_profile_with_hill(4)
+    tampered.connection = "other-connection"
+    assert !neuratrade.hill_climb_core.promotion_preserves_profile(before, tampered)
+    let live_mode = mk_profile_with_hill(4)
+    live_mode.mode = "live"
+    assert !neuratrade.hill_climb_core.promotion_preserves_profile(before, live_mode)
+    let risk_touched = mk_profile_with_hill(4)
+    risk_touched.strategy_risk.target_position_size_pct = 99
+    assert !neuratrade.hill_climb_core.promotion_preserves_profile(before, risk_touched)
+    let capital_touched = mk_profile_with_hill(4)
+    capital_touched.capital.allocated = neuratrade.config_schema.Money { micros: 1 }
+    assert !neuratrade.hill_climb_core.promotion_preserves_profile(before, capital_touched)
+}
+
+fn mk_profile_with_hill(generation: i64) -> neuratrade.config_schema.ProfileConfig {
+    neuratrade.config_schema.ProfileConfig {
+        id: "aa",
+        name: "p",
+        profile_version: "0.1.0",
+        engine_version: ">=0.1.0",
+        connection: "bitget-futures-default",
+        risk_policy: "default-local-risk",
+        mode: "paper",
+        capital: neuratrade.config_schema.ProfileCapital {
+            allocated: neuratrade.config_schema.Money { micros: 100_000_000 },
+            rebalance_hours: 24,
+            compound_profits: true,
+        },
+        universe: neuratrade.config_schema.Universe {
+            symbols: ["BTC/USDT:USDT"],
+            product_type: "USDT-FUTURES",
+            timeframe: "5m",
+            spec: neuratrade.config_schema.Val.Null,
+        },
+        strategy_risk: neuratrade.config_schema.StrategyRisk {},
+        strategy: neuratrade.config_schema.StrategySpec { family: "ladder", template: "gridScalp", spec: neuratrade.config_schema.Val.Null },
+        hill_climb: .Some(neuratrade.config_schema.HillClimb {
+            enabled: true,
+            promotion_stage: "paper",
+            lineage_generation: generation,
+            stages: [],
+            mutable_knobs: neuratrade.config_schema.Val.Null,
+            start_capital: .None,
+            target_capital: .None,
+            keep_guards: neuratrade.config_schema.HillClimbBars.keep_defaults(),
+            claim_bars: neuratrade.config_schema.HillClimbBars.claim_defaults(),
+            readiness: neuratrade.config_schema.HillClimbReadiness {},
+        }),
+        marketplace: .None,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Fuzz harnesses: invariants over seeded arbitrary inputs
+// ---------------------------------------------------------------------------
+
+fn fuzz_bounds(mut t: std.Tape) -> neuratrade.hill_climb_core.KnobBounds {
+    let lo = (t.draw<u64>() % 20u64).to_i64()
+    let span = (t.draw<u64>() % 40u64).to_i64()
+    let step = 1 + (t.draw<u64>() % 5u64).to_i64()
+    neuratrade.hill_climb_core.KnobBounds { min: lo, max: lo + span, step: step }
+}
+
+fn fuzz_space(mut t: std.Tape) -> neuratrade.hill_climb_core.MutableKnobs {
+    let space = neuratrade.hill_climb_core.MutableKnobs {}
+    for i in 0..neuratrade.hill_climb_core.KNOB_COUNT {
+        if t.bool() {
+            let b = fuzz_bounds(mut t)
+            space.set(i, b)
+        }
+    }
+    space
+}
+
+test "fuzz harness: mutations stay on-lattice, in-bounds, pinned and deterministic" (seed: u64, mut t: std.Tape) {
+    let space = fuzz_space(mut t)
+    let seed_knobs = neuratrade.hill_climb_core.LadderKnobs {}
+    for i in 0..neuratrade.hill_climb_core.KNOB_COUNT {
+        seed_knobs.set(i, (t.draw<u64>() % 30u64).to_i64())
+    }
+    let rng = std.rand.seeded(seed)
+    let twin = std.rand.seeded(seed)
+    let cur = seed_knobs
+    let cur2 = seed_knobs
+    for _ in 0..64u64 {
+        cur = neuratrade.hill_climb_core.mutate(mut rng, cur, space)
+        cur2 = neuratrade.hill_climb_core.mutate(mut twin, cur2, space)
+        // Deterministic for the same seed.
+        assert cur == cur2
+        // Every value is either the seed value or snapped onto its lattice.
+        for i in 0..neuratrade.hill_climb_core.KNOB_COUNT {
+            let v = cur.get(i)
+            if space.bounds(i) is .Some(b) {
+                if v != seed_knobs.get(i) {
+                    assert neuratrade.hill_climb_core.on_lattice(v, b)
+                }
+            } else {
+                assert v == seed_knobs.get(i)
+            }
+        }
+    }
+}
+
+test "fuzz harness: snap is idempotent on-lattice and tie-breaks downward" (seed: u64, mut t: std.Tape) {
+    let b = fuzz_bounds(mut t)
+    let v = (t.draw<i64>() % 200i64) - 100i64
+    let snapped = neuratrade.hill_climb_core.snap(v, b)
+    assert neuratrade.hill_climb_core.on_lattice(snapped, b)
+    assert neuratrade.hill_climb_core.snap(snapped, b) == snapped
+    assert snapped >= b.min && snapped <= b.max
+    // Equal-distance ties resolve to the lower lattice point: with step 2
+    // starting at 0, value 3 is equidistant to 2 and 4 and must snap to 2.
+    let tie = neuratrade.hill_climb_core.KnobBounds { min: 0, max: 10, step: 2 }
+    assert neuratrade.hill_climb_core.snap(3, tie) == 2
+    assert neuratrade.hill_climb_core.snap(5, tie) == 4
+}
+
+test "fuzz harness: comparators never trap and loosened bars keep passes" (seed: u64, mut t: std.Tape) {
+    let m = metrics(t.draw<i64>(), t.draw<i64>(), t.draw<i64>(), t.draw<i64>(), t.draw<i64>())
+    let bars = neuratrade.config_schema.HillClimbBars {
+        min_median_log_return_bp: t.draw<i64>() % 10_000,
+        min_win_rate_bp: t.draw<i64>() % 10_000,
+        max_median_drawdown_bp: t.draw<i64>() % 10_000,
+        min_trades_per_sym_month: t.draw<i64>() % 100,
+        min_expectancy_bp: t.draw<i64>() % 10_000,
+    }
+    let keep_pass = neuratrade.hill_climb_core.keep_guards_pass(m, bars)
+    let _ = neuratrade.hill_climb_core.claim_bars_pass(m, bars)
+    let _ = neuratrade.hill_climb_core.claim_config_valid(bars, bars)
+    // Loosening every threshold cannot turn a pass into a fail.
+    let loosened = neuratrade.config_schema.HillClimbBars {
+        min_median_log_return_bp: bars.min_median_log_return_bp.saturating_sub(1),
+        min_win_rate_bp: bars.min_win_rate_bp.saturating_sub(1),
+        max_median_drawdown_bp: bars.max_median_drawdown_bp.saturating_add(1),
+        min_trades_per_sym_month: bars.min_trades_per_sym_month.saturating_sub(1),
+        min_expectancy_bp: bars.min_expectancy_bp.saturating_sub(1),
+    }
+    assert !keep_pass || neuratrade.hill_climb_core.keep_guards_pass(m, loosened)
+    // Readiness evaluation never traps on arbitrary evidence.
+    let ev = neuratrade.hill_climb_core.ReadinessEvidence {
+        timeframe_minutes: t.draw<i64>() % 60,
+        main_trades_per_month: t.draw<i64>() % 100,
+        oos_trades: t.draw<i64>() % 100,
+        win_rate_bp: t.draw<i64>() % 10_000,
+        gross_profit_micros: t.draw<i64>() % 1_000_000,
+        gross_loss_micros: t.draw<i64>() % 1_000_000,
+        net_expectancy_bp: t.draw<i64>() % 1_000,
+        oos_net_return_bp: t.draw<i64>() % 1_000,
+        oos_max_drawdown_bp: t.draw<i64>() % 10_000,
+        mc_p95_max_drawdown_bp: t.draw<i64>() % 10_000,
+        mc_ruin_probability_bp: t.draw<i64>() % 10_000,
+        avg_duration_minutes: t.draw<i64>() % 10_000,
+    }
+    let _ = neuratrade.hill_climb_core.evaluate_readiness(ev, neuratrade.config_schema.HillClimbReadiness {})
+}
+
+test "fuzz harness: checkpoints never trap, tiers stay valid, advance is single-step" (seed: u64, mut t: std.Tape) {
+    // Build a contiguous ladder of 1-5 bands over positive widths.
+    let n_bands = 1u64 + t.pick(5u64)
+    let stages: Vec<neuratrade.config_schema.HillClimbStage> = Vec.new()
+    let lo = 100i64
+    for i in 0..n_bands {
+        let width = 1i64 + (t.draw<u64>() % 500u64).to_i64()
+        stages.push(stage("s$i", lo, lo + width, (t.draw<u64>() % 100u64).to_i64(), (t.draw<u64>() % 100u64).to_i64()))
+        lo += width
+    }
+    let target = usdt(lo)
+    let risk_caps = neuratrade.config_schema.RiskCaps {
+        min_capital: neuratrade.config_schema.Money { micros: 0 },
+        max_position_size_pct: t.draw<i64>() % 100,
+        max_notional_pct: 100,
+        max_daily_loss_pct: t.draw<i64>() % 100,
+        max_drawdown_pct: t.draw<i64>() % 100,
+        max_trades_per_day: 10,
+        max_trades_per_window: 25,
+        max_window_fee_share_bp: 3500,
+        max_leverage: 3,
+        allowed_symbols: [],
+        allowed_product_types: [],
+        kill_switch_scope: "profile",
+    }
+    let hints = neuratrade.config_schema.StrategyRisk {
+        target_position_size_pct: t.draw<i64>() % 100,
+        target_drawdown_pct: t.draw<i64>() % 100,
+    }
+    let state = neuratrade.hill_climb_core.StageState {}
+    let rng = std.rand.seeded(seed)
+    for _ in 0..16u64 {
+        let equity = neuratrade.config_schema.Money { micros: (rng.next() % 200_000u64).to_i64() * 1_000_000 }
+        let before_tier = state.tier
+        let verdict = neuratrade.hill_climb_core.evaluate_checkpoint(stages, risk_caps, hints, target, mut state, equity, t.bool())
+        match verdict {
+            .Advance { to } => {
+                assert to < n_bands
+                assert to == before_tier + 1u64
+            },
+            .Demote { to } => assert to < n_bands,
+            _ => (),
+        }
+        assert state.tier < n_bands
+    }
+    assert neuratrade.hill_climb_core.validate_stages(stages, usdt(100), target).is_ok()
+}
+
+test "fuzz harness: stage clamping is monotone against caps" (seed: u64, mut t: std.Tape) {
+    let risk_caps = neuratrade.config_schema.RiskCaps {
+        min_capital: neuratrade.config_schema.Money { micros: 0 },
+        max_position_size_pct: t.draw<i64>(),
+        max_notional_pct: 100,
+        max_daily_loss_pct: t.draw<i64>(),
+        max_drawdown_pct: t.draw<i64>(),
+        max_trades_per_day: 10,
+        max_trades_per_window: 25,
+        max_window_fee_share_bp: 3500,
+        max_leverage: t.draw<i64>(),
+        allowed_symbols: [],
+        allowed_product_types: [],
+        kill_switch_scope: "profile",
+    }
+    let hints = neuratrade.config_schema.StrategyRisk {
+        target_position_size_pct: t.draw<i64>(),
+        target_drawdown_pct: t.draw<i64>(),
+    }
+    let st = stage("x", 0, 1, t.draw<i64>() % 200, t.draw<i64>() % 200)
+    let clamped = neuratrade.hill_climb_core.clamp_stage(risk_caps, hints, st)
+    let effective = neuratrade.config_schema.clamp_risk(risk_caps, hints)
+    assert clamped.position_size_pct <= effective.position_size_pct
+    assert clamped.drawdown_pct <= effective.drawdown_pct
+}
+
+test "fuzz harness: promotion invariants hold for arbitrary generations" (seed: u64, mut t: std.Tape) {
+    let generation = t.draw<i64>() % 1_000_000
+    let hc = neuratrade.config_schema.HillClimb {
+        enabled: t.bool(),
+        promotion_stage: "paper",
+        lineage_generation: generation,
+        stages: [],
+        mutable_knobs: neuratrade.config_schema.Val.Null,
+        start_capital: .None,
+        target_capital: .None,
+        keep_guards: neuratrade.config_schema.HillClimbBars.keep_defaults(),
+        claim_bars: neuratrade.config_schema.HillClimbBars.claim_defaults(),
+        readiness: neuratrade.config_schema.HillClimbReadiness {},
+    }
+    // Exactly one increment per matching expected generation.
+    assert neuratrade.hill_climb_core.apply_promotion(mut hc, generation).is_ok()
+    assert hc.lineage_generation == generation + 1
+    assert neuratrade.hill_climb_core.apply_promotion(mut hc, generation).is_err()
+    assert hc.lineage_generation == generation + 1
+    // Evidence combinations: only the complete set may claim.
+    let bits = t.draw<u64>()
+    let ev = neuratrade.hill_climb_core.ClaimEvidence {
+        keep_guards: bits & 1u64 != 0u64,
+        claim_bars: bits & 2u64 != 0u64,
+        walk_forward: bits & 4u64 != 0u64,
+        holdout: bits & 8u64 != 0u64,
+        deflated_sharpe_robust: bits & 16u64 != 0u64,
+    }
+    assert neuratrade.hill_climb_core.may_claim(ev) == (bits & 31u64 == 31u64)
+}
