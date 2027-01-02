@@ -1304,7 +1304,8 @@ function runBloodParity(cases: BloodCase[], tolerance: number): string[] {
         env: {
           ...process.env,
           BLOOD_CC:
-            process.env.BLOOD_CC ?? join(root, "scripts", "zig", "blood-cc-zig.sh"),
+            process.env.BLOOD_CC ??
+            join(root, "scripts", "zig", "blood-cc-zig.sh"),
         },
         stdout: "inherit",
         stderr: "inherit",

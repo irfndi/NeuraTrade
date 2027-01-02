@@ -619,7 +619,9 @@ try {
       cwd: join(root, "blood"),
       env: {
         ...process.env,
-        BLOOD_CC: process.env.BLOOD_CC ?? join(root, "scripts", "zig", "blood-cc-zig.sh"),
+        BLOOD_CC:
+          process.env.BLOOD_CC ??
+          join(root, "scripts", "zig", "blood-cc-zig.sh"),
       },
       stdout: "inherit",
       stderr: "inherit",
