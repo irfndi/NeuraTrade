@@ -112,7 +112,7 @@ pub fn parse(move args: Vec<str>) -> ParseOutcome {
                 let parsed = std.num.parse_u64(value) catch {
                     _ => return .Invalid { message: "--limit must be between 1 and 200" },
                 }
-                if parsed == 0u64 || parsed > 200u64 { return .Invalid { message: "--limit must be between 1 and 200" } }
+                if parsed < neuratrade.ops.MARKET_LIMIT_MIN || parsed > neuratrade.ops.MARKET_LIMIT_MAX { return .Invalid { message: "--limit must be between 1 and 200" } }
                 request.limit = parsed
             },
             "--input" => request.input = .Some(move value),

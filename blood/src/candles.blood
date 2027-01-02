@@ -34,8 +34,21 @@ pub fn Panel.closes(panel: Panel) -> Vec<decimal.Decimal> {
     closes
 }
 
+/// Legacy TypeScript candle conversion oracle. Its input envelope is exact
+/// decimal prices that are representable in integer micro-USDT; other exact
+/// venue prices return None here rather than pretending to be legacy micros.
+/// The integer micros are converted to binary64 before division, matching the
+/// lossy `Number(micros) / 1_000_000` oracle bit-for-bit above 2^53.
 pub fn ts_roundtrip_micros(value: decimal.Decimal) -> Option<decimal.Decimal> {
-    let price = value.to_f64()
+    let micros = try {
+        let micro_value = decimal.Decimal.rescale_exact(value, 6u8)?
+        let scaled = micro_value.checked_mul(decimal.Decimal.from_i64(neuratrade.money.MICROS_PER_USDT))?
+        let whole = decimal.Decimal.rescale_exact(scaled, 0u8)?
+        whole.to_i64_trunc()?
+    } catch {
+        _ => return .None,
+    }
+    let price = micros.to_f64() / 1_000_000.0
     let rounded = (price * 1_000_000.0).round()
     let limit = 9_223_372_036_854_775_808.0
     if rounded < -limit || rounded >= limit { return .None }

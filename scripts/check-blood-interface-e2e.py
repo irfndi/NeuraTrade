@@ -107,6 +107,29 @@ def main():
             '["1798851300000","0.0000034406","0.0000034512","0.0000034399","0.0000034451",'
             '"123456789.123456789","425.318"]]}'
         )
+    unordered_candles_file = os.path.join(fixtures, "unordered-candles.json")
+    with open(unordered_candles_file, "w") as fh:
+        fh.write(
+            '{"code":"00000","msg":"success","data":['
+            '["1798851300000","100","101","99","100.5","10","1000"],'
+            '["1798851000000","200","201","199","200.5","20","4000"]]}'
+        )
+    overflow_candles_file = os.path.join(fixtures, "overflow-candles.json")
+    with open(overflow_candles_file, "w") as fh:
+        fh.write(
+            '{"code":"00000","msg":"success","data":[['
+            '"1798851300000","79228162514264337593543950335","79228162514264337593543950335",'
+            '"-79228162514264337593543950335","-79228162514264337593543950335","1","1"]]}'
+        )
+    complete_state_file = os.path.join(fixtures, "complete-state.json")
+    with open(complete_state_file, "w") as fh:
+        fh.write('{"positions":[{"symbol":"BTCUSDT","quantity":"0.001","avg_entry":"46000","mark":"47000"}]}')
+    overflow_state_file = os.path.join(fixtures, "overflow-state.json")
+    with open(overflow_state_file, "w") as fh:
+        fh.write(
+            '{"positions":[{"symbol":"AUSDT","quantity":"4611686018427","avg_entry":"1","mark":"2.000000"},'
+            '{"symbol":"BUSDT","quantity":"4611686018427","avg_entry":"1","mark":"2.000000"}]}'
+        )
     state_file = os.path.join(fixtures, "state.json")
     with open(state_file, "w") as fh:
         fh.write(
@@ -179,10 +202,62 @@ def main():
         and snapshot.get("low") == "0.0000034399",
         json.dumps(snapshot),
     )
+    proc = cli(["market", "candles", "--symbol", "BTCUSDT", "--input", candles_file, "--timeframe", "å", "--json"])
+    env = envelope_of(proc)
+    record(
+        "cli non-ASCII timeframe is typed usage",
+        proc.returncode == 2
+        and env.get("ok") is False
+        and (env.get("error") or {}).get("category") == "usage"
+        and "trap" not in proc.stderr.lower(),
+        f"exit={proc.returncode} stderr={proc.stderr[:100]}",
+    )
+
+    proc = cli(["market", "candles", "--symbol", "BTCUSDT", "--input", unordered_candles_file, "--limit", "1", "--json"])
+    env = envelope_of(proc)
+    rows = ((env.get("result") or {}).get("candles")) or []
+    record(
+        "cli unordered candles cap after chronological sort",
+        proc.returncode == 0 and len(rows) == 1 and rows[0].get("open_ts_ms") == 1798851300000 and rows[0].get("close") == "100.5",
+        json.dumps(rows),
+    )
+
+    proc = cli(["market", "snapshot", "--symbol", "BTCUSDT", "--input", overflow_candles_file, "--json"])
+    env = envelope_of(proc)
+    snapshot = env.get("result") or {}
+    record(
+        "cli snapshot arithmetic overflow nulls change percent",
+        proc.returncode == 0 and env.get("ok") is True and snapshot.get("change_pct") is None and snapshot.get("latest_close") is not None,
+        json.dumps({"change_pct": snapshot.get("change_pct"), "latest_close": snapshot.get("latest_close")}),
+    )
+
+    proc = cli(["trade", "portfolio", "--state", complete_state_file, "--json"])
+    env = envelope_of(proc)
+    complete_port = env.get("result") or {}
+    record(
+        "cli complete portfolio exposes numeric total",
+        proc.returncode == 0
+        and complete_port.get("positions_value") == "47.000000"
+        and complete_port.get("positions_value_complete") is True
+        and complete_port.get("unvalued_position_count") == 0,
+        json.dumps({k: complete_port.get(k) for k in ("positions_value", "positions_value_complete", "unvalued_position_count")}),
+    )
+
+    proc = cli(["trade", "portfolio", "--state", overflow_state_file, "--json"])
+    env = envelope_of(proc)
+    err = env.get("error") or {}
+    record(
+        "cli overflowing portfolio total fails closed",
+        proc.returncode == 2 and env.get("ok") is False and err.get("category") == "state" and err.get("code") == "state_out_of_range",
+        f"exit={proc.returncode} code={err.get('code')} category={err.get('category')}",
+    )
+
     port = (cli_envelopes.get("trade.portfolio.summary", {}).get("result") or {})
     record(
         "cli portfolio fixed-point value",
-        port.get("positions_value") == "47.000000"
+        port.get("positions_value") is None
+        and port.get("positions_value_complete") is False
+        and port.get("unvalued_position_count") == 2
         and port.get("positions", [{}, {}])[1].get("value") is None
         and port.get("positions", [{}, {}, {}])[2].get("quantity") == "123456.123456789"
         and port.get("positions", [{}, {}, {}])[2].get("avg_entry") == "0.0000034406"
@@ -265,10 +340,16 @@ def main():
         fh.write('{"positions":[{"symbol":"XUSDT","quantity":"0.000001","avg_entry":"0.000001","mark":"0.000001"}]}')
     proc = cli(["trade", "portfolio", "--state", dust_file, "--json"])
     env = envelope_of(proc)
-    positions = ((env.get("result") or {}).get("positions")) or [{}]
+    dust = env.get("result") or {}
+    positions = (dust.get("positions")) or [{}]
     record(
-        "cli sub-micro position value nulls instead of aborting",
-        proc.returncode == 0 and env.get("ok") is True and positions[0].get("value") is None,
+        "cli sub-micro position marks aggregate incomplete",
+        proc.returncode == 0
+        and env.get("ok") is True
+        and positions[0].get("value") is None
+        and dust.get("positions_value") is None
+        and dust.get("positions_value_complete") is False
+        and dust.get("unvalued_position_count") == 1,
         f"exit={proc.returncode}",
     )
 
@@ -371,6 +452,10 @@ def main():
     names = sorted(t.get("name") for t in tools)
     want_tools = sorted(["nt_system_status", "nt_market_snapshot", "nt_market_candles", "nt_portfolio_summary", "nt_risk_status", "nt_readiness_check"])
     record("mcp tools/list six read-only tools", names == want_tools and all((t.get("annotations") or {}).get("readOnlyHint") for t in tools), json.dumps(names))
+    by_name = {t.get("name"): t for t in tools}
+    market_open_world = all(((by_name.get(name) or {}).get("annotations") or {}).get("openWorldHint") is True for name in ("nt_market_snapshot", "nt_market_candles"))
+    local_closed_world = all(((by_name.get(name) or {}).get("annotations") or {}).get("openWorldHint") is False for name in ("nt_system_status", "nt_portfolio_summary", "nt_risk_status", "nt_readiness_check"))
+    record("mcp market tools declare open-world access", market_open_world and local_closed_world, json.dumps({name: ((tool.get("annotations") or {}).get("openWorldHint")) for name, tool in by_name.items()}))
 
     # garbage frames must not wedge the server
     send("this is not json")
@@ -393,7 +478,19 @@ def main():
     send_rpc(90, "tools/call", {"name": "nt_market_candles", "arguments": {}})
     # unknown tool
     send_rpc(91, "tools/call", {"name": "nt_nope", "arguments": {}})
-    drain_until(set(range(10, 16)) | {90, 91})
+    schema_probe_defs = [
+        (92, "limit zero", "nt_market_candles", {"symbol": "BTCUSDT", "input": candles_file, "limit": 0}),
+        (93, "limit above maximum", "nt_market_candles", {"symbol": "BTCUSDT", "input": candles_file, "limit": 201}),
+        (94, "market additional property", "nt_market_candles", {"symbol": "BTCUSDT", "input": candles_file, "extra": 1}),
+        (95, "state additional property", "nt_portfolio_summary", {"state": state_file, "extra": 1}),
+        (96, "empty-tool additional property", "nt_system_status", {"extra": 1}),
+        (97, "null optional input", "nt_market_candles", {"symbol": "BTCUSDT", "input": None}),
+    ]
+    for probe_id, _label, tool, tool_args in schema_probe_defs:
+        send_rpc(probe_id, "tools/call", {"name": tool, "arguments": tool_args})
+    send_rpc(98, "tools/call", {"name": "nt_market_candles", "arguments": {"symbol": "BTCUSDT", "input": candles_file, "timeframe": "å"}})
+    send_rpc(99, "tools/call", {"name": "nt_system_status", "arguments": {}})
+    drain_until(set(range(10, 16)) | {90, 91, 92, 93, 94, 95, 96, 97, 98, 99})
 
     parity_ok = True
     for i, (tool, _args, op) in enumerate(mcp_ops):
@@ -436,6 +533,53 @@ def main():
     unknown_result = unknown_frame.get("result") or {}
     unknown_rejected = unknown_frame.get("error") is not None or unknown_result.get("isError") is True
     record("mcp unknown tool rejected", unknown_rejected, json.dumps(unknown_frame)[:160])
+
+    def response_envelope(frame):
+        try:
+            return json.loads(((frame.get("result") or {}).get("content") or [{}])[0].get("text", ""))
+        except Exception:  # noqa: BLE001
+            return {}
+
+    schema_ok = True
+    schema_details = []
+    for probe_id, label, _tool, _args in schema_probe_defs:
+        frame = responses.get(probe_id, {})
+        result = frame.get("result") or {}
+        env = response_envelope(frame)
+        ok = result.get("isError") is True and env.get("ok") is False and (env.get("error") or {}).get("category") == "usage"
+        if not ok:
+            schema_ok = False
+            schema_details.append(f"{label}: isError={result.get('isError')} env={json.dumps(env)[:100]}")
+    record("mcp schema bounds and additional properties enforced", schema_ok, "; ".join(schema_details))
+
+    utf8_frame = responses.get(98, {})
+    utf8_result = utf8_frame.get("result") or {}
+    utf8_env = response_envelope(utf8_frame)
+    survivor_frame = responses.get(99, {})
+    survivor_env = response_envelope(survivor_frame)
+    record(
+        "mcp non-ASCII timeframe typed usage and server survives",
+        utf8_result.get("isError") is True
+        and utf8_env.get("ok") is False
+        and (utf8_env.get("error") or {}).get("category") == "usage"
+        and survivor_env.get("ok") is True,
+        f"utf8={'error' in utf8_frame or utf8_result.get('isError')} survivor={survivor_env.get('ok')}",
+    )
+
+    risk_gate_frames = []
+    for probe_id in (14, 15):
+        frame = responses.get(probe_id, {})
+        risk_gate_frames.append(((frame.get("result") or {}).get("isError"), response_envelope(frame)))
+    record(
+        "mcp closed gates set isError with typed payload",
+        all(
+            is_error is True
+            and env.get("ok") is True
+            and isinstance(env.get("result"), dict)
+            for is_error, env in risk_gate_frames
+        ) and len(risk_gate_frames) == 2,
+        json.dumps([(is_error, (env.get("result") or {}).get("gate_open"), (env.get("result") or {}).get("ready")) for is_error, env in risk_gate_frames]),
+    )
 
     proc.stdin.close()
     try:

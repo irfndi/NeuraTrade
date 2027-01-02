@@ -63,6 +63,10 @@ priv fn market_candles(request: OpRequest) -> Result<Vec<neuratrade.candles.Cand
     if request.venue != "bitget" {
         return .Err(neuratrade.contract.usage_error("unsupported venue '${request.venue}'; Phase 1 supports bitget"))
     }
+    if request.limit < neuratrade.ops.MARKET_LIMIT_MIN || request.limit > neuratrade.ops.MARKET_LIMIT_MAX {
+        return .Err(neuratrade.contract.usage_error("--limit must be between 1 and 200"))
+    }
+    let _ = neuratrade.ops.bitget_granularity(request.timeframe)?
     match request.symbol {
         .Some(symbol) if !symbol.is_empty() => {
             match request.input {
@@ -77,7 +81,8 @@ priv fn market_candles(request: OpRequest) -> Result<Vec<neuratrade.candles.Cand
     }
 }
 
-priv fn cap_candles(move candles: Vec<neuratrade.candles.Candle>, limit: u64) -> Vec<neuratrade.candles.Candle> {
+priv fn sort_and_cap_candles(move candles: Vec<neuratrade.candles.Candle>, limit: u64) -> Vec<neuratrade.candles.Candle> {
+    std.sort.sort_by_key(mut candles.items.slice_mut(0u64, candles.len()), { c => c.open_ts_ms })
     if candles.len() <= limit { return move candles }
     let start = candles.len() - limit
     let out = Vec.new<neuratrade.candles.Candle>()
@@ -131,7 +136,7 @@ pub fn execute(request: OpRequest) -> OpOutcome needs { std.sys.Env, std.sys.Fs,
     if op == "market.candles.fetch" || op == "market.snapshot" {
         return match market_candles(request) {
             .Ok(raw) => {
-                let panel = neuratrade.candles.Panel.new(cap_candles(move raw, request.limit))
+                let panel = neuratrade.candles.Panel.new(sort_and_cap_candles(move raw, request.limit))
                 if op == "market.snapshot" {
                     let result = neuratrade.ops.snapshot_result(request.venue.clone(), request.symbol.clone() ?? "", request.timeframe.clone(), panel, now.clone())
                     let latest = result.latest_close.clone() ?? "none"
@@ -230,7 +235,7 @@ pub fn execute(request: OpRequest) -> OpOutcome needs { std.sys.Env, std.sys.Fs,
                 match neuratrade.ops.portfolio_summary(loaded.file, loaded.source.clone(), now.clone()) {
                     .Ok(result) => {
                         let count = result.position_count
-                        let value = result.positions_value.clone()
+                        let value = result.positions_value.clone() ?? "incomplete"
                         let equity = result.equity.clone() ?? "unknown"
                         let envelope = neuratrade.contract.Envelope.ok(op.clone(), mode.clone(), move result)
                         OpOutcome {

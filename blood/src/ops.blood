@@ -14,6 +14,9 @@ pub const OP_RISK_STATUS: str = "risk.guards.status"
 pub const OP_RISK_READINESS: str = "risk.readiness.check"
 pub const OP_TRADE_PORTFOLIO: str = "trade.portfolio.summary"
 
+pub const MARKET_LIMIT_MIN: u64 = 1u64
+pub const MARKET_LIMIT_MAX: u64 = 200u64
+
 pub fn operation_names() -> Vec<str> {
     [OP_SYSTEM_STATUS, OP_MARKET_CANDLES, OP_MARKET_SNAPSHOT, OP_RISK_STATUS, OP_RISK_READINESS, OP_TRADE_PORTFOLIO]
 }
@@ -117,9 +120,9 @@ pub fn snapshot_result(move venue: str, move symbol: str, move timeframe: str, p
     let change_pct: Option<str> = if first_open.is_zero() {
         .None
     } else {
-        let delta = last_close.checked_add(first_open.neg()) ?? decimal.Decimal.ZERO
-        let scaled = delta.checked_mul(decimal.Decimal.ONE_HUNDRED) ?? decimal.Decimal.ZERO
         let pct_text = try {
+            let delta = last_close.checked_add(first_open.neg())?
+            let scaled = delta.checked_mul(decimal.Decimal.ONE_HUNDRED)?
             let pct = scaled.div_rounded(first_open, 4u8, .HalfAwayFromZero)?
             neuratrade.contract.decimal_text(pct, 4u8)?
         } catch {
@@ -199,23 +202,43 @@ pub fn parse_bitget_candles(text: str) -> Result<Vec<neuratrade.candles.Candle>,
     .Ok(move candles)
 }
 
-/// Bitget wants minute granularities lowercase (5m) but hour/day/week uppercase
-/// (1H, 1D, 1W); CLI callers spell everything lowercase, so map the suffix.
-pub fn bitget_granularity(timeframe: str) -> str {
-    if timeframe.len() < 2u64 { return timeframe.clone() }
-    let stem = timeframe[0u64..timeframe.len() - 1u64]
-    if timeframe.ends_with("h") { return "${stem}H" }
-    if timeframe.ends_with("d") { return "${stem}D" }
-    if timeframe.ends_with("w") { return "${stem}W" }
-    timeframe.clone()
+priv fn supported_bitget_granularity(value: str) -> bool {
+    value == "1m" || value == "3m" || value == "5m" || value == "15m" || value == "30m" ||
+        value == "1H" || value == "4H" || value == "6H" || value == "12H" ||
+        value == "1D" || value == "3D" || value == "1W" || value == "1M" ||
+        value == "6Hutc" || value == "12Hutc" || value == "1Dutc" || value == "3Dutc" ||
+        value == "1Wutc" || value == "1Mutc"
 }
 
-pub fn bitget_candles_url(symbol: str, timeframe: str, limit: u64) -> str {
-    "https://api.bitget.com/api/v2/mix/market/candles?symbol=$symbol&productType=USDT-FUTURES&granularity=${bitget_granularity(timeframe)}&limit=$limit"
+/// Bitget wants minute granularities lowercase (5m) but hour/day/week uppercase
+/// (1H, 1D, 1W). Exact-match validation avoids byte slicing entirely, so
+/// non-ASCII input is rejected as typed usage rather than panicking.
+pub fn bitget_granularity(timeframe: str) -> Result<str, neuratrade.contract.OpError> {
+    let wire = match timeframe {
+        "1h" => "1H",
+        "4h" => "4H",
+        "6h" => "6H",
+        "12h" => "12H",
+        "1d" => "1D",
+        "3d" => "3D",
+        "1w" => "1W",
+        _ => timeframe.clone(),
+    }
+    if supported_bitget_granularity(wire) {
+        .Ok(wire)
+    } else {
+        .Err(neuratrade.contract.usage_error("unsupported timeframe '$timeframe' for bitget candles"))
+    }
+}
+
+pub fn bitget_candles_url(symbol: str, timeframe: str, limit: u64) -> Result<str, neuratrade.contract.OpError> {
+    let granularity = bitget_granularity(timeframe)?
+    .Ok("https://api.bitget.com/api/v2/mix/market/candles?symbol=$symbol&productType=USDT-FUTURES&granularity=$granularity&limit=$limit")
 }
 
 pub fn fetch_bitget_candles(symbol: str, timeframe: str, limit: u64) -> Result<Vec<neuratrade.candles.Candle>, neuratrade.contract.OpError> needs { http.Client } {
-    let response = match try http.Client.get(bitget_candles_url(symbol, timeframe, limit)) {
+    let url = bitget_candles_url(symbol, timeframe, limit)?
+    let response = match try http.Client.get(url) {
         .Ok(r) => r,
         .Err(e) => return .Err(neuratrade.contract.OpError.retryable(neuratrade.contract.OpError.new(.Venue, "venue_unreachable", e.describe()), true)),
     }
@@ -390,17 +413,50 @@ pub struct PortfolioResult {
     generated_at: str,
     equity: Option<str>,
     position_count: u64,
-    positions_value: str,
+    positions_value: Option<str>,
+    positions_value_complete: bool,
+    unvalued_position_count: u64,
     positions: Vec<PositionOut>,
 }
 
-/// Portfolio summary with exact decimal inputs and fixed-point USDT output;
-/// positions without a mark price, or whose exact value falls outside micro
-/// precision, contribute no value and carry value null. Aggregate integer
-/// overflow fails closed rather than saturating the total.
+priv enum PositionValue {
+    Exact { micros: i64 },
+    MissingMark,
+    SubMicro,
+}
+
+priv fn position_value(symbol: str, quantity: decimal.Decimal, mark: Option<decimal.Decimal>) -> Result<PositionValue, neuratrade.contract.OpError> {
+    let m = match mark {
+        .Some(mark) => mark,
+        .None => return .Ok(.MissingMark),
+    }
+    let scaled = neuratrade.money.mul_exact(quantity, m) catch {
+        _ => return .Err(neuratrade.contract.OpError.new(.State, "state_out_of_range", "position $symbol exact value cannot be represented exactly")),
+    }
+    let money_value = decimal.Decimal.rescale_exact(scaled, 6u8) catch {
+        decimal.Inexact { .. } => return .Ok(.SubMicro),
+        _ => return .Err(neuratrade.contract.OpError.new(.State, "state_out_of_range", "position $symbol value overflows exact decimal representation")),
+    }
+    let micros_decimal = money_value.checked_mul(decimal.Decimal.from_i64(neuratrade.money.MICROS_PER_USDT)) catch {
+        _ => return .Err(neuratrade.contract.OpError.new(.State, "state_out_of_range", "position $symbol micro-USDT value overflows exact decimal representation")),
+    }
+    let whole = decimal.Decimal.rescale_exact(micros_decimal, 0u8) catch {
+        _ => return .Err(neuratrade.contract.OpError.new(.State, "state_out_of_range", "position $symbol micro-USDT value is not integral")),
+    }
+    let micros = whole.to_i64_trunc() catch {
+        _ => return .Err(neuratrade.contract.OpError.new(.State, "state_out_of_range", "position $symbol value exceeds integer micro-USDT range")),
+    }
+    .Ok(.Exact { micros })
+}
+
+/// Portfolio summary with exact decimal inputs and fixed-point USDT output.
+/// Missing marks and exact sub-micro values make the aggregate explicitly
+/// incomplete; arithmetic representation failures and aggregate overflow fail
+/// closed as typed state errors.
 pub fn portfolio_summary(state: neuratrade.state.StateFile, move source: str, move generated_at: str) -> Result<PortfolioResult, neuratrade.contract.OpError> {
     let positions = Vec.new<PositionOut>()
     let total_micros: i64 = 0
+    let unvalued_position_count: u64 = 0
     for position in state.positions {
         let parsed = try {
             let quantity = neuratrade.money.exact_decimal(position.quantity)?
@@ -409,42 +465,33 @@ pub fn portfolio_summary(state: neuratrade.state.StateFile, move source: str, mo
                 .Some(text) => .Some(neuratrade.money.exact_decimal(text)?),
                 .None => .None,
             }
-            let value: Option<i64> = match mark {
-                .Some(m) => {
-                    try {
-                        let scaled = neuratrade.money.mul_exact(quantity, m)?
-                        let money_value = decimal.Decimal.rescale_exact(scaled, 6u8)?
-                        let micros_decimal = money_value.checked_mul(decimal.Decimal.from_i64(neuratrade.money.MICROS_PER_USDT))?
-                        let whole = decimal.Decimal.rescale_exact(micros_decimal, 0u8)?
-                        .Some(whole.to_i64_trunc()?)
-                    } catch {
-                        _ => .None,
-                    }
-                },
-                .None => .None,
-            }
-            (quantity, avg_entry, mark, value)
+            (quantity, avg_entry, mark)
         } catch {
             _ => return .Err(neuratrade.contract.OpError.new(.State, "state_malformed", "position ${position.symbol} holds a non-decimal or out-of-range amount")),
         }
-        let (quantity, avg_entry, mark, value) = parsed
-        match value {
-            .Some(v) => {
+        let (quantity, avg_entry, mark) = parsed
+        let value = position_value(position.symbol, quantity, mark)?
+        let micros_value: Option<i64> = match value {
+            .Exact { micros } => {
                 let next_total = try {
-                    total_micros.checked_add(v)?
+                    total_micros.checked_add(micros)?
                 } catch {
                     _ => return .Err(neuratrade.contract.OpError.new(.State, "state_out_of_range", "portfolio value total exceeds integer micro-USDT range")),
                 }
                 total_micros = next_total
+                .Some(micros)
             },
-            .None => (),
+            .MissingMark | .SubMicro => {
+                unvalued_position_count += 1u64
+                .None
+            },
         }
         positions.push(PositionOut {
             symbol: position.symbol.clone(),
             quantity: quantity.to_str(),
             avg_entry: avg_entry.to_str(),
             mark: match mark { .Some(m) => .Some(m.to_str()), .None => .None },
-            value: match value { .Some(v) => .Some(neuratrade.contract.money_text(neuratrade.money.Money { micros: v })), .None => .None },
+            value: match micros_value { .Some(v) => .Some(neuratrade.contract.money_text(neuratrade.money.Money { micros: v })), .None => .None },
         })
     }
     let equity: Option<str> = match state.equity {
@@ -464,7 +511,9 @@ pub fn portfolio_summary(state: neuratrade.state.StateFile, move source: str, mo
         generated_at: move generated_at,
         equity,
         position_count: positions.len(),
-        positions_value: neuratrade.contract.money_text(neuratrade.money.Money { micros: total_micros }),
+        positions_value: if unvalued_position_count == 0u64 { .Some(neuratrade.contract.money_text(neuratrade.money.Money { micros: total_micros })) } else { .None },
+        positions_value_complete: unvalued_position_count == 0u64,
+        unvalued_position_count,
         positions: move positions,
     })
 }
@@ -481,6 +530,11 @@ test "bitget payload parsing fails closed on bad shapes" {
     assert parse_bitget_candles("{\"code\":\"40053\",\"msg\":\"parameter error\"}") is .Err(_)
     assert parse_bitget_candles("{\"code\":\"00000\",\"data\":[[\"1\",\"abc\",\"2\",\"3\",\"4\",\"5\"]]}") is .Err(_)
     assert parse_bitget_candles("{\"code\":\"00000\",\"data\":{}}") is .Err(_)
+    assert bitget_granularity("4h")? == "4H"
+    assert bitget_granularity("1M")? == "1M"
+    assert bitget_granularity("6Hutc")? == "6Hutc"
+    assert bitget_granularity("å") is .Err(_)
+    assert bitget_granularity("2h") is .Err(_)
 }
 
 test "portfolio values preserve exact inputs and use exact fixed-point multiplication" {
@@ -492,13 +546,22 @@ test "portfolio values preserve exact inputs and use exact fixed-point multiplic
         ],
     }
     let summary = portfolio_summary(state, "fixture", "2027-01-02T00:00:00Z")?
-    assert summary.positions_value == "47.000000"
+    assert summary.positions_value is .None
+    assert !summary.positions_value_complete
+    assert summary.unvalued_position_count == 2u64
     assert summary.positions[0u64].value is .Some("47.000000")
     assert summary.positions[1u64].value is .None
     assert summary.positions[2u64].quantity == "123456.123456789"
     assert summary.positions[2u64].avg_entry == "0.0000034406"
     assert summary.positions[2u64].mark is .Some("0.0000034451")
     assert summary.positions[2u64].value is .None
+    let complete = neuratrade.state.StateFile {
+        positions: [neuratrade.state.PositionState { symbol: "BTCUSDT", quantity: "0.001", avg_entry: "46000", mark: .Some("47000") }],
+    }
+    let complete_summary = portfolio_summary(complete, "fixture", "2027-01-02T00:00:00Z")?
+    assert complete_summary.positions_value is .Some("47.000000")
+    assert complete_summary.positions_value_complete
+    assert complete_summary.unvalued_position_count == 0u64
     let one_point_zero = neuratrade.money.exact_decimal("1.0")?
     let two = neuratrade.money.exact_decimal("2")?
     assert neuratrade.money.mul_exact(one_point_zero, two)?.cmp(two) == .Equal
@@ -509,6 +572,10 @@ test "portfolio values preserve exact inputs and use exact fixed-point multiplic
     } catch {
         _ => true,
     }
+    let exact_failure = neuratrade.state.StateFile {
+        positions: [neuratrade.state.PositionState { symbol: "TINY", quantity: "0.0000000000000000000000000001", avg_entry: "1", mark: .Some("0.0000000000000000000000000001") }],
+    }
+    assert portfolio_summary(exact_failure, "fixture", "2027-01-02T00:00:00Z") is .Err(_)
     let overflow = neuratrade.state.StateFile {
         positions: [
             neuratrade.state.PositionState { symbol: "A", quantity: "4611686018427", avg_entry: "1", mark: .Some("2.000000") },
