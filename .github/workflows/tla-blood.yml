@@ -13,6 +13,8 @@ on:
       - 'services/neuratrade-cli-ts/src/paper-trading/grid-engine.ts'
       - 'services/neuratrade-cli-ts/src/paper-trading/repository.ts'
       - 'services/neuratrade-cli-ts/src/cli/scalp/paper.ts'
+      - 'blood/src/hill_climb_core.blood'
+      - 'docs/specs/strategy-hill-climbing.md'
   push:
     branches: [main]
     paths: *tla-model-paths
@@ -110,3 +112,26 @@ jobs:
           }
           check_counterexample PaperLedgerWriterBrokenOwnership SingleWriter
           check_counterexample PaperLedgerWriterBrokenReplay NoDuplicateFill
+
+      - name: Check hill-climb promotion model
+        run: |
+          ./tla-blood/tla-blood verification/tla/HillClimbPromotion.tla
+          echo "HillClimbPromotion exited 0"
+
+      - name: Check deliberately broken hill-climb promotion configurations
+        run: |
+          check_counterexample() {
+            local config="$1" invariant="$2"
+            local output="$RUNNER_TEMP/$config.log"
+            local -a statuses=(0 0)
+            ./tla-blood/tla-blood verification/tla/HillClimbPromotion.tla \
+              --cfg "verification/tla/$config.cfg" 2>&1 \
+              | tee "$output" || statuses=("${PIPESTATUS[@]}")
+            echo "$config exited ${statuses[0]} (expected 12)"
+            test "${statuses[0]}" -eq 12
+            test "${statuses[1]}" -eq 0
+            grep -Fq "Invariant $invariant is violated" "$output"
+          }
+          check_counterexample HillClimbPromotionBrokenWrite PromotionNeverEnablesLive
+          check_counterexample HillClimbPromotionBrokenRetry NoDoubleIncrement
+          check_counterexample HillClimbPromotionBrokenHysteresis HysteresisTwoPasses
