@@ -33,24 +33,24 @@ function encodeLevels(levels: readonly PriceLevel[]): string {
     .join(",");
 }
 
-function payloadHasWireTimestamp(payloadText: string, venue: Venue): boolean {
+function wireTimestamp(payloadText: string, venue: Venue): unknown {
+  if (venue === "binance") return undefined;
   try {
     const parsed: unknown = JSON.parse(payloadText);
-    if (parsed === null) return false;
+    if (parsed === null) return undefined;
     const container =
-      venue === "binance"
-        ? parsed
-        : venue === "bybit-futures"
-          ? (parsed as { result?: unknown }).result
-          : (parsed as { data?: unknown }).data;
-    return (
-      container !== null &&
-      container !== undefined &&
-      Object.prototype.hasOwnProperty.call(container, "ts")
-    );
+      venue === "bybit-futures"
+        ? (parsed as { result?: unknown }).result
+        : (parsed as { data?: unknown }).data;
+    if (container === null || container === undefined) return undefined;
+    return (container as { ts?: unknown }).ts;
   } catch {
-    return false;
+    return undefined;
   }
+}
+
+function payloadUsesWireTimestamp(payloadText: string, venue: Venue): boolean {
+  return Boolean(wireTimestamp(payloadText, venue));
 }
 
 function encodeSuccess(book: OrderBook, hasWireTimestamp: boolean): string {
@@ -88,7 +88,7 @@ async function runCase(testCase: OracleCase): Promise<string> {
     if (result._tag === "Failure") return "err";
     return encodeSuccess(
       result.success,
-      payloadHasWireTimestamp(testCase.payload_text, testCase.venue),
+      payloadUsesWireTimestamp(testCase.payload_text, testCase.venue),
     );
   } catch {
     return "err";

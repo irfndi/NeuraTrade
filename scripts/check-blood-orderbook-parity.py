@@ -4,6 +4,7 @@
 import argparse
 import copy
 import json
+import os
 import random
 import subprocess
 import sys
@@ -48,20 +49,27 @@ def run_oracle(input_lines: list[str]) -> list[str]:
         capture_output=True,
         cwd=CLI,
         check=False,
+        shell=False,
     )
     return process_lines(result, "TS oracle")
 
 
 def run_blood(binary: Path, input_lines: list[str]) -> list[str]:
-    if binary.name != "orderbook-parity":
-        raise ValueError("--blood-bin must name an orderbook-parity binary")
+    blood_bin = binary.expanduser().resolve(strict=True)
+    if (
+        blood_bin.name != "orderbook-parity"
+        or not blood_bin.is_file()
+        or not os.access(blood_bin, os.X_OK)
+    ):
+        raise ValueError("--blood-bin must name an executable orderbook-parity binary")
     result = subprocess.run(
         ["./orderbook-parity"],
         input="\n".join(input_lines) + "\n",
         text=True,
         capture_output=True,
-        cwd=binary.parent,
+        cwd=blood_bin.parent,
         check=False,
+        shell=False,
     )
     return process_lines(result, "Blood parity runner")
 
@@ -149,8 +157,6 @@ def mutate_payload(case: dict[str, Any], mutation: str) -> tuple[Any, str | None
         container[bids_key][0][1] = None
     elif mutation == "volume-object":
         container[bids_key][0][1] = {}
-    elif mutation == "timestamp-empty":
-        container["ts"] = ""
     elif mutation == "timestamp-nonnumeric":
         container["ts"] = "not-a-timestamp"
     else:
@@ -180,7 +186,6 @@ MUTATIONS = [
     "volume-nonnumeric",
     "volume-null",
     "volume-object",
-    "timestamp-empty",
     "timestamp-nonnumeric",
 ]
 
@@ -192,8 +197,11 @@ def fuzz_cases(cases: list[dict[str, Any]], seed: int, count: int) -> tuple[list
     lines: list[str] = []
     labels: list[str] = []
     for index in range(count):
-        base = copy.deepcopy(rng.choice(cases))
         mutation = order[index % len(order)]
+        candidates = cases
+        if mutation == "timestamp-nonnumeric":
+            candidates = [case for case in cases if case["venue"] != "binance"]
+        base = copy.deepcopy(rng.choice(candidates))
         payload, raw_text = mutate_payload(base, mutation)
         base["payload"] = payload
         base["id"] = f"{base['id']}:{mutation}:{index}"
@@ -219,12 +227,22 @@ def validate_fixture(fixture: dict[str, Any]) -> list[dict[str, Any]]:
     return cases
 
 
+def positive_int(value: str) -> int:
+    try:
+        parsed = int(value)
+    except ValueError:
+        raise argparse.ArgumentTypeError("must be a positive integer") from None
+    if parsed <= 0:
+        raise argparse.ArgumentTypeError("must be a positive integer")
+    return parsed
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("fixtures", type=Path)
     parser.add_argument("--blood-bin", type=Path, required=True)
     parser.add_argument("--seed", type=int)
-    parser.add_argument("--fuzz-cases", type=int, default=128)
+    parser.add_argument("--fuzz-cases", type=positive_int, default=128)
     args = parser.parse_args()
 
     try:

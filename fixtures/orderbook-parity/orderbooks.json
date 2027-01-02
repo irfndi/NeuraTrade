@@ -26,6 +26,29 @@
       "ts_expected": "ok|binance|BTC/USDT|generated|4679339930957119488:4609434218613702656|4679341305346654208:4602678819172646912"
     },
     {
+      "id": "binance-root-ts-ignored",
+      "venue": "binance",
+      "symbol": "BTC/USDT",
+      "source": "services/neuratrade-cli-ts/src/market-data/gateways/binance.test.ts fetchOrderBook parses depth; root ts added to pin gateway-generated time",
+      "payload": {
+        "lastUpdateId": 1,
+        "bids": [
+          [
+            "66990",
+            "1.5"
+          ]
+        ],
+        "asks": [
+          [
+            "67010",
+            "0.5"
+          ]
+        ],
+        "ts": 1704067200000
+      },
+      "ts_expected": "ok|binance|BTC/USDT|generated|4679339930957119488:4609434218613702656|4679341305346654208:4602678819172646912"
+    },
+    {
       "id": "bitget-spot-btc-depth",
       "venue": "bitget",
       "symbol": "BTC/USDT",
@@ -59,6 +82,76 @@
         }
       },
       "ts_expected": "ok|bitget|BTC/USDT|1704067200000|4679339930957119488:4609434218613702656,4679339243762352128:4611686018427387904|4679341305346654208:4602678819172646912,4679341992541421568:4607182418800017408"
+    },
+    {
+      "id": "bitget-zero-timestamp-generated",
+      "venue": "bitget",
+      "symbol": "BTC/USDT",
+      "source": "services/neuratrade-cli-ts/tests/fixtures/bitget/orderbook.json; numeric zero ts added to pin gateway-generated time",
+      "payload": {
+        "code": "00000",
+        "msg": "success",
+        "requestTime": 1704067200000,
+        "data": {
+          "bids": [
+            [
+              "66990",
+              "1.5"
+            ],
+            [
+              "66980",
+              "2.0"
+            ]
+          ],
+          "asks": [
+            [
+              "67010",
+              "0.5"
+            ],
+            [
+              "67020",
+              "1.0"
+            ]
+          ],
+          "ts": 0
+        }
+      },
+      "ts_expected": "ok|bitget|BTC/USDT|generated|4679339930957119488:4609434218613702656,4679339243762352128:4611686018427387904|4679341305346654208:4602678819172646912,4679341992541421568:4607182418800017408"
+    },
+    {
+      "id": "bitget-empty-timestamp-generated",
+      "venue": "bitget",
+      "symbol": "BTC/USDT",
+      "source": "services/neuratrade-cli-ts/tests/fixtures/bitget/orderbook.json; empty ts added to pin gateway-generated time",
+      "payload": {
+        "code": "00000",
+        "msg": "success",
+        "requestTime": 1704067200000,
+        "data": {
+          "bids": [
+            [
+              "66990",
+              "1.5"
+            ],
+            [
+              "66980",
+              "2.0"
+            ]
+          ],
+          "asks": [
+            [
+              "67010",
+              "0.5"
+            ],
+            [
+              "67020",
+              "1.0"
+            ]
+          ],
+          "ts": ""
+        }
+      },
+      "ts_expected": "ok|bitget|BTC/USDT|generated|4679339930957119488:4609434218613702656,4679339243762352128:4611686018427387904|4679341305346654208:4602678819172646912,4679341992541421568:4607182418800017408"
     },
     {
       "id": "bitget-futures-btc-depth",
@@ -129,6 +222,111 @@
         }
       },
       "ts_expected": "ok|bybit-futures|BTC/USDT|1704067200000|4679339930957119488:4609434218613702656,4679339243762352128:4611686018427387904|4679341305346654208:4602678819172646912,4679341992541421568:4607182418800017408"
+    },
+    {
+      "id": "bybit-zero-timestamp-generated",
+      "venue": "bybit-futures",
+      "symbol": "BTC/USDT",
+      "source": "services/neuratrade-cli-ts/src/market-data/gateways/bybit.test.ts orderbookFixture; numeric zero ts added to pin gateway-generated time",
+      "payload": {
+        "retCode": 0,
+        "retMsg": "OK",
+        "result": {
+          "s": "BTCUSDT",
+          "b": [
+            [
+              "66990",
+              "1.5"
+            ],
+            [
+              "66980",
+              "2"
+            ]
+          ],
+          "a": [
+            [
+              "67010",
+              "0.5"
+            ],
+            [
+              "67020",
+              "1"
+            ]
+          ],
+          "ts": 0
+        }
+      },
+      "ts_expected": "ok|bybit-futures|BTC/USDT|generated|4679339930957119488:4609434218613702656,4679339243762352128:4611686018427387904|4679341305346654208:4602678819172646912,4679341992541421568:4607182418800017408"
+    },
+    {
+      "id": "bybit-empty-timestamp-generated",
+      "venue": "bybit-futures",
+      "symbol": "BTC/USDT",
+      "source": "services/neuratrade-cli-ts/src/market-data/gateways/bybit.test.ts orderbookFixture; empty ts added to pin gateway-generated time",
+      "payload": {
+        "retCode": 0,
+        "retMsg": "OK",
+        "result": {
+          "s": "BTCUSDT",
+          "b": [
+            [
+              "66990",
+              "1.5"
+            ],
+            [
+              "66980",
+              "2"
+            ]
+          ],
+          "a": [
+            [
+              "67010",
+              "0.5"
+            ],
+            [
+              "67020",
+              "1"
+            ]
+          ],
+          "ts": ""
+        }
+      },
+      "ts_expected": "ok|bybit-futures|BTC/USDT|generated|4679339930957119488:4609434218613702656,4679339243762352128:4611686018427387904|4679341305346654208:4602678819172646912,4679341992541421568:4607182418800017408"
+    },
+    {
+      "id": "bybit-string-zero-timestamp",
+      "venue": "bybit-futures",
+      "symbol": "BTC/USDT",
+      "source": "services/neuratrade-cli-ts/src/market-data/gateways/bybit.test.ts orderbookFixture; string zero ts added to pin JavaScript truthiness",
+      "payload": {
+        "retCode": 0,
+        "retMsg": "OK",
+        "result": {
+          "s": "BTCUSDT",
+          "b": [
+            [
+              "66990",
+              "1.5"
+            ],
+            [
+              "66980",
+              "2"
+            ]
+          ],
+          "a": [
+            [
+              "67010",
+              "0.5"
+            ],
+            [
+              "67020",
+              "1"
+            ]
+          ],
+          "ts": "0"
+        }
+      },
+      "ts_expected": "ok|bybit-futures|BTC/USDT|0|4679339930957119488:4609434218613702656,4679339243762352128:4611686018427387904|4679341305346654208:4602678819172646912,4679341992541421568:4607182418800017408"
     }
   ]
 }

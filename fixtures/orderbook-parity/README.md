@@ -8,7 +8,7 @@ Canonical output is one pipe-delimited line:
 ok|exchange|symbol|timestamp|bids|asks
 ```
 
-`timestamp` is the wire `ts` in milliseconds when the venue payload carries one, otherwise `generated` because the TypeScript gateway uses wall-clock time. Price and volume are encoded as decimal IEEE-754 binary64 bits (`price_bits:volume_bits`), comma-separated in wire order. Rejection is `err`.
+`timestamp` is the wire `ts` in milliseconds only when the gateway uses one. Binance depth ignores root-level `ts` and always generates time. Bitget/Bybit use `ts` only when it is JavaScript-truthy; absent, numeric-zero, and empty-string timestamps are `generated` because those gateways use wall-clock time. Canonicalization writes `generated` rather than the nondeterministic wall-clock value. A nonempty string such as `"0"` is truthy and remains a wire timestamp. Price and volume are encoded as decimal IEEE-754 binary64 bits (`price_bits:volume_bits`), comma-separated in wire order. Rejection is `err`.
 
 The frozen cases come from:
 

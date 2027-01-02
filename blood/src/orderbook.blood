@@ -84,37 +84,48 @@ priv fn parse_levels(mut node: std.json.Cursor) -> Vec<PriceLevel> fails { Order
     levels
 }
 
+priv fn valid_timestamp(value: f64) -> i64 fails { OrderbookError } {
+    if !std.f64.is_finite(value) || value < 0.0 || value > 8_640_000_000_000_000.0 || value.trunc() != value {
+        fail bad_shape()
+    }
+    value.to_i64()
+}
+
 priv fn parse_timestamp(node: std.json.Cursor) -> Option<i64> fails { OrderbookError, std.json.Bad } {
     match node.get_field("ts")? {
         .Some(ts) => {
-            let value = match ts.kind()? {
-                .Number => ts.as_f64()?,
+            match ts.kind()? {
+                .Number => {
+                    let value = ts.as_f64()?
+                    if value == 0.0 { .None } else { .Some(valid_timestamp(value)?) }
+                },
                 .Str => {
                     let text = ts.as_str()?
-                    if text.trim().is_empty() { fail bad_shape() }
-                    number_from_string(text)
+                    if text.is_empty() { .None } else { .Some(valid_timestamp(number_from_string(text))?) }
+                },
+                .Null => .None,
+                .Bool => {
+                    if ts.as_bool()? { fail bad_shape() }
+                    .None
                 },
                 _ => fail bad_shape(),
             }
-            if !std.f64.is_finite(value) || value < 0.0 || value > 8_640_000_000_000_000.0 || value.trunc() != value {
-                fail bad_shape()
-            }
-            .Some(value.to_i64())
         }
         .None => .None,
     }
 }
 
-priv fn parse_book(node: std.json.Cursor, venue: Venue, symbol: str, bid_key: str, ask_key: str) -> OrderBook fails { OrderbookError, std.json.Bad } {
+priv fn parse_book(node: std.json.Cursor, venue: Venue, symbol: str, bid_key: str, ask_key: str, use_wire_timestamp: bool) -> OrderBook fails { OrderbookError, std.json.Bad } {
     if node.kind()? != .Object { fail bad_shape() }
     let bids_node = node.field(bid_key)?
     let asks_node = node.field(ask_key)?
+    let timestamp: Option<i64> = if use_wire_timestamp { parse_timestamp(node)? } else { .None }
     OrderBook {
         venue: venue,
         symbol: symbol.clone(),
         bids: parse_levels(mut bids_node)?,
         asks: parse_levels(mut asks_node)?,
-        timestamp_ms: parse_timestamp(node)?,
+        timestamp_ms: timestamp,
     }
 }
 
@@ -131,19 +142,19 @@ priv fn bitget_code_accepted(root: std.json.Cursor) -> bool fails { std.json.Bad
 }
 
 priv fn parse_binance(root: std.json.Cursor, symbol: str) -> OrderBook fails { OrderbookError, std.json.Bad } {
-    parse_book(root, .Binance, symbol, "bids", "asks")?
+    parse_book(root, .Binance, symbol, "bids", "asks", false)?
 }
 
 priv fn parse_bitget(root: std.json.Cursor, venue: Venue, symbol: str) -> OrderBook fails { OrderbookError, std.json.Bad } {
     if root.kind()? != .Object || !bitget_code_accepted(root)? { fail bad_shape() }
-    parse_book(root.field("data")?, venue, symbol, "bids", "asks")?
+    parse_book(root.field("data")?, venue, symbol, "bids", "asks", true)?
 }
 
 priv fn parse_bybit(root: std.json.Cursor, symbol: str) -> OrderBook fails { OrderbookError, std.json.Bad } {
     if root.kind()? != .Object { fail bad_shape() }
     let code = root.field("retCode")?
     if code.kind()? != .Number || code.as_f64()? != 0.0 { fail bad_shape() }
-    parse_book(root.field("result")?, .BybitFutures, symbol, "b", "a")?
+    parse_book(root.field("result")?, .BybitFutures, symbol, "b", "a", true)?
 }
 
 pub fn parse_payload(payload: str, venue: Venue, symbol: str) -> OrderBook fails { OrderbookError, std.json.Bad } {
