@@ -1,0 +1,15 @@
+namespace neuratrade
+
+priv fn smoke_message() -> str {
+    "NeuraTrade Blood scaffold OK"
+}
+
+pub fn main() -> u8 needs { std.sys.Stdio } {
+    let message = smoke_message()
+    std.sys.Stdio.write_out("$message\n") ?? ()
+    0
+}
+
+test "scaffold exposes the smoke message" {
+    assert smoke_message() == "NeuraTrade Blood scaffold OK"
+}
