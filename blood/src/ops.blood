@@ -282,7 +282,8 @@ pub struct RiskStatusResult {
 pub fn risk_status(state: neuratrade.state.StateFile, move source: str, move generated_at: str) -> Result<RiskStatusResult, neuratrade.contract.OpError> {
     let window = neuratrade.state.equity_window(state)?
     let limits = neuratrade.state.risk_limits(state)?
-    let intent = neuratrade.risk.TradeIntent { position_value: neuratrade.money.Money.ZERO, is_live: false, symbol: "PROBE" }
+    let probe_symbol = if limits.allowed_symbols.is_empty() { "PROBE".clone() } else { limits.allowed_symbols[0u64].clone() }
+    let intent = neuratrade.risk.TradeIntent { position_value: neuratrade.money.Money.ZERO, is_live: false, symbol: move probe_symbol }
     let (approved, violations) = match neuratrade.risk.approve(window, intent, limits) {
         .Ok(_) => (true, Vec.new<str>()),
         .Err(details) => (false, move details),
@@ -334,7 +335,8 @@ pub fn risk_readiness(state: neuratrade.state.StateFile, move generated_at: str)
         passed: capital_ok,
         detail: "equity ${neuratrade.contract.money_text(window.current)} vs minimum ${neuratrade.contract.money_text(limits.min_capital)}",
     })
-    let intent = neuratrade.risk.TradeIntent { position_value: neuratrade.money.Money.ZERO, is_live: false, symbol: "PROBE" }
+    let probe_symbol = if limits.allowed_symbols.is_empty() { "PROBE".clone() } else { limits.allowed_symbols[0u64].clone() }
+    let intent = neuratrade.risk.TradeIntent { position_value: neuratrade.money.Money.ZERO, is_live: false, symbol: move probe_symbol }
     let guard_details = match neuratrade.risk.approve(window, intent, limits) {
         .Ok(_) => Vec.new<str>(),
         .Err(details) => move details,
