@@ -29,6 +29,8 @@ on:
       - "services/neuratrade-cli-ts/tsconfig.json"
       - "services/neuratrade-cli-ts/src/blood/**"
       - "services/neuratrade-cli-ts/src/scalping/indicators.ts"
+      - "services/neuratrade-cli-ts/src/scalping/deflated-sharpe.ts"
+      - "services/neuratrade-cli-ts/src/scalping/performance-metrics.ts"
       - "services/neuratrade-cli-ts/tests/integration/blood-bridge.test.ts"
   push:
     branches: [main]

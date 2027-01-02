@@ -13,6 +13,85 @@ const bloodFfiSymbols = {
     args: [FFIType.ptr, FFIType.u64, FFIType.u64, FFIType.ptr, FFIType.u64],
     returns: FFIType.i64,
   },
+  neuratrade_blood_inverse_normal_cdf: {
+    args: [FFIType.double, FFIType.ptr, FFIType.u64],
+    returns: FFIType.i64,
+  },
+  neuratrade_blood_normal_cdf: {
+    args: [FFIType.double, FFIType.ptr, FFIType.u64],
+    returns: FFIType.i64,
+  },
+  neuratrade_blood_sharpe_from_returns: {
+    args: [FFIType.ptr, FFIType.u64, FFIType.ptr, FFIType.u64],
+    returns: FFIType.i64,
+  },
+  neuratrade_blood_return_moments: {
+    args: [FFIType.ptr, FFIType.u64, FFIType.ptr, FFIType.u64],
+    returns: FFIType.i64,
+  },
+  neuratrade_blood_expected_max_sharpe: {
+    args: [FFIType.double, FFIType.double, FFIType.ptr, FFIType.u64],
+    returns: FFIType.i64,
+  },
+  neuratrade_blood_probabilistic_sharpe: {
+    args: [
+      FFIType.double,
+      FFIType.double,
+      FFIType.double,
+      FFIType.double,
+      FFIType.double,
+      FFIType.ptr,
+      FFIType.u64,
+    ],
+    returns: FFIType.i64,
+  },
+  neuratrade_blood_deflated_sharpe: {
+    args: [
+      FFIType.double,
+      FFIType.double,
+      FFIType.double,
+      FFIType.double,
+      FFIType.double,
+      FFIType.u64,
+      FFIType.double,
+      FFIType.ptr,
+      FFIType.u64,
+      FFIType.ptr,
+      FFIType.u64,
+    ],
+    returns: FFIType.i64,
+  },
+  neuratrade_blood_classify_deflated_sharpe: {
+    args: [FFIType.double],
+    returns: FFIType.i64,
+  },
+  neuratrade_blood_compute_performance_metrics: {
+    args: [
+      FFIType.ptr,
+      FFIType.u64,
+      FFIType.double,
+      FFIType.double,
+      FFIType.double,
+      FFIType.double,
+      FFIType.double,
+      FFIType.ptr,
+      FFIType.u64,
+    ],
+    returns: FFIType.i64,
+  },
+  neuratrade_blood_robustness_score: {
+    args: [
+      FFIType.double,
+      FFIType.double,
+      FFIType.double,
+      FFIType.double,
+      FFIType.double,
+      FFIType.double,
+      FFIType.ptr,
+      FFIType.u64,
+    ],
+    returns: FFIType.i64,
+  },
   blood_thread_enter: { args: [], returns: FFIType.i32 },
   blood_last_trap_code: { args: [], returns: FFIType.i32 },
 } as const;
@@ -24,7 +103,6 @@ function loadBloodLibrary(libraryPath: string) {
 type BloodLibrary = ReturnType<typeof loadBloodLibrary>;
 
 export type BloodBridgeErrorCode =
-  | "bridge_disabled"
   | "load_failed"
   | "runtime_registration_failed"
   | "unsupported_abi"
@@ -90,7 +168,7 @@ function requireFloat64Array<T extends object>(
   if (!isFloat64Array(value)) {
     throw new BloodBridgeError(
       "invalid_request",
-      `Blood SMA ${label} must be a Float64Array`,
+      `Blood ${label} must be a Float64Array`,
     );
   }
 }
@@ -118,19 +196,19 @@ function validateBufferContract(
   if (usesSharedOrResizableStorage(input)) {
     throw new BloodBridgeError(
       "invalid_request",
-      "Blood SMA input must use fixed, non-shared backing storage",
+      "Blood input must use fixed, non-shared backing storage",
     );
   }
   if (usesSharedOrResizableStorage(output)) {
     throw new BloodBridgeError(
       "invalid_request",
-      "Blood SMA output must use fixed, non-shared backing storage",
+      "Blood output must use fixed, non-shared backing storage",
     );
   }
   if (input.buffer === output.buffer) {
     throw new BloodBridgeError(
       "invalid_request",
-      "Blood SMA input and output must use separate backing storage",
+      "Blood input and output must use separate backing storage",
     );
   }
 }
@@ -139,6 +217,14 @@ function bloodErrorName(code: bigint): string {
   switch (code) {
     case -1n:
       return "output buffer too small";
+    case -10n:
+      return "invalid probability";
+    case -11n:
+      return "invalid effective trial count";
+    case -12n:
+      return "effective trial count exceeds observed trials";
+    case -13n:
+      return "malformed flattened trade input";
     default:
       return `unknown error ${code}`;
   }
@@ -149,12 +235,6 @@ export class BloodBridge {
   private failure: BloodBridgeError | undefined;
 
   constructor(libraryPath?: string) {
-    if (process.env.NEURATRADE_BLOOD_BRIDGE_ENABLE !== "1") {
-      throw new BloodBridgeError(
-        "bridge_disabled",
-        "Blood bridge is disabled; set NEURATRADE_BLOOD_BRIDGE_ENABLE=1 only for test-only bridge proof execution",
-      );
-    }
     const resolvedLibraryPath = libraryPath ?? resolveBloodLibraryPath();
     try {
       this.library = loadBloodLibrary(resolvedLibraryPath);
@@ -254,6 +334,268 @@ export class BloodBridge {
       );
     }
     return Number(written);
+  }
+
+  private runArrayCall(
+    label: string,
+    output: Float64Array,
+    allowedCounts: readonly bigint[],
+    invoke: () => bigint,
+  ): number {
+    if (this.failure) throw this.failure;
+    requireFloat64Array(output, `${label} output`);
+    if (usesSharedOrResizableStorage(output)) {
+      throw new BloodBridgeError(
+        "invalid_request",
+        `Blood ${label} output must use fixed, non-shared backing storage`,
+      );
+    }
+    const minimumCount = allowedCounts.reduce(
+      (minimum, count) => (count < minimum ? count : minimum),
+      allowedCounts[0] ?? 0n,
+    );
+    if (BigInt(output.length) < minimumCount) {
+      throw new BloodBridgeError(
+        "invalid_request",
+        `Blood ${label} output buffer has ${output.length} values; expected at least ${minimumCount}`,
+      );
+    }
+
+    let written: bigint;
+    try {
+      written = invoke();
+    } catch (cause) {
+      throw this.poison(
+        "ffi_call_failed",
+        `Blood ${label} invocation failed at the C ABI boundary`,
+        cause,
+      );
+    }
+    if (written === 0n) {
+      const trap = this.library.symbols.blood_last_trap_code();
+      if (trap !== 0) {
+        throw this.poison(
+          "blood_trap",
+          `Blood bridge trapped with code ${trap}`,
+        );
+      }
+    }
+    if (written < 0n) {
+      throw this.poison(
+        "blood_error",
+        `Blood bridge rejected the ${label} invocation: ${bloodErrorName(written)}`,
+      );
+    }
+    if (written > BigInt(output.length)) {
+      throw this.poison(
+        "invalid_response",
+        `Blood bridge reported ${written} ${label} values in a ${output.length}-value buffer`,
+      );
+    }
+    if (!allowedCounts.includes(written)) {
+      throw this.poison(
+        "invalid_response",
+        `Blood bridge returned ${written} ${label} values; expected one of ${allowedCounts.join(", ")}`,
+      );
+    }
+    return Number(written);
+  }
+
+  private validateArrayInput(
+    label: string,
+    input: Float64Array,
+    output: Float64Array,
+  ): void {
+    requireFloat64Array(input, `${label} input`);
+    requireFloat64Array(output, `${label} output`);
+    validateBufferContract(input, output);
+  }
+
+  inverseNormalCdf(p: number, output: Float64Array): number {
+    return this.runArrayCall("inverse normal CDF", output, [1n], () =>
+      this.library.symbols.neuratrade_blood_inverse_normal_cdf(
+        p,
+        f64Pointer(output),
+        BigInt(output.length),
+      ),
+    );
+  }
+
+  normalCdf(z: number, output: Float64Array): number {
+    return this.runArrayCall("normal CDF", output, [1n], () =>
+      this.library.symbols.neuratrade_blood_normal_cdf(
+        z,
+        f64Pointer(output),
+        BigInt(output.length),
+      ),
+    );
+  }
+
+  sharpeFromReturns(input: Float64Array, output: Float64Array): number {
+    this.validateArrayInput("Sharpe calculation", input, output);
+    return this.runArrayCall("Sharpe calculation", output, [0n, 1n], () =>
+      this.library.symbols.neuratrade_blood_sharpe_from_returns(
+        f64Pointer(input),
+        BigInt(input.length),
+        f64Pointer(output),
+        BigInt(output.length),
+      ),
+    );
+  }
+
+  returnMoments(input: Float64Array, output: Float64Array): number {
+    this.validateArrayInput("return moments", input, output);
+    return this.runArrayCall("return moments", output, [2n], () =>
+      this.library.symbols.neuratrade_blood_return_moments(
+        f64Pointer(input),
+        BigInt(input.length),
+        f64Pointer(output),
+        BigInt(output.length),
+      ),
+    );
+  }
+
+  expectedMaxSharpe(
+    srStd: number,
+    nTrials: number,
+    output: Float64Array,
+  ): number {
+    return this.runArrayCall("expected maximum Sharpe", output, [1n], () =>
+      this.library.symbols.neuratrade_blood_expected_max_sharpe(
+        srStd,
+        nTrials,
+        f64Pointer(output),
+        BigInt(output.length),
+      ),
+    );
+  }
+
+  probabilisticSharpe(
+    observedSharpe: number,
+    nObs: number,
+    skewness: number,
+    kurtosis: number,
+    benchmarkSharpe: number,
+    output: Float64Array,
+  ): number {
+    return this.runArrayCall("probabilistic Sharpe", output, [1n], () =>
+      this.library.symbols.neuratrade_blood_probabilistic_sharpe(
+        observedSharpe,
+        nObs,
+        skewness,
+        kurtosis,
+        benchmarkSharpe,
+        f64Pointer(output),
+        BigInt(output.length),
+      ),
+    );
+  }
+
+  deflatedSharpe(
+    observedSharpe: number,
+    nObs: number,
+    skewness: number,
+    kurtosis: number,
+    benchmarkSharpe: number,
+    effectiveTrials: number | undefined,
+    trialSharpes: Float64Array,
+    output: Float64Array,
+  ): number {
+    this.validateArrayInput("deflated Sharpe", trialSharpes, output);
+    return this.runArrayCall("deflated Sharpe", output, [1n], () =>
+      this.library.symbols.neuratrade_blood_deflated_sharpe(
+        observedSharpe,
+        nObs,
+        skewness,
+        kurtosis,
+        benchmarkSharpe,
+        effectiveTrials === undefined ? 0n : 1n,
+        effectiveTrials ?? 0,
+        f64Pointer(trialSharpes),
+        BigInt(trialSharpes.length),
+        f64Pointer(output),
+        BigInt(output.length),
+      ),
+    );
+  }
+
+  classifyDeflatedSharpe(dsr: number): number {
+    if (this.failure) throw this.failure;
+    let verdict: bigint;
+    try {
+      verdict =
+        this.library.symbols.neuratrade_blood_classify_deflated_sharpe(dsr);
+    } catch (cause) {
+      throw this.poison(
+        "ffi_call_failed",
+        "Blood deflated Sharpe classification failed at the C ABI boundary",
+        cause,
+      );
+    }
+    if (verdict === 0n) {
+      const trap = this.library.symbols.blood_last_trap_code();
+      if (trap !== 0) {
+        throw this.poison(
+          "blood_trap",
+          `Blood bridge trapped with code ${trap}`,
+        );
+      }
+    }
+    if (verdict < 0n || verdict > 2n) {
+      throw this.poison(
+        "invalid_response",
+        `Blood bridge returned invalid deflated Sharpe verdict ${verdict}`,
+      );
+    }
+    return Number(verdict);
+  }
+
+  computePerformanceMetrics(
+    flattenedTrades: Float64Array,
+    initialCapital: number,
+    maxDrawdownPct: number,
+    totalReturnPct: number,
+    candleSpanMs: number,
+    riskFreeRate: number,
+    output: Float64Array,
+  ): number {
+    this.validateArrayInput("performance metrics", flattenedTrades, output);
+    return this.runArrayCall("performance metrics", output, [8n], () =>
+      this.library.symbols.neuratrade_blood_compute_performance_metrics(
+        f64Pointer(flattenedTrades),
+        BigInt(flattenedTrades.length),
+        initialCapital,
+        maxDrawdownPct,
+        totalReturnPct,
+        candleSpanMs,
+        riskFreeRate,
+        f64Pointer(output),
+        BigInt(output.length),
+      ),
+    );
+  }
+
+  robustnessScore(
+    totalReturnPct: number,
+    drawdownPct: number,
+    sharpeRatio: number,
+    trades: number,
+    profitFactor: number,
+    expectancy: number,
+    output: Float64Array,
+  ): number {
+    return this.runArrayCall("robustness score", output, [1n], () =>
+      this.library.symbols.neuratrade_blood_robustness_score(
+        totalReturnPct,
+        drawdownPct,
+        sharpeRatio,
+        trades,
+        profitFactor,
+        expectancy,
+        f64Pointer(output),
+        BigInt(output.length),
+      ),
+    );
   }
 
   private poison(

@@ -19,5 +19,18 @@ Package {
         Grant { via: ["http.tls", "tls.io"], source: .Blood, caps: [.Fs, .Net] }
     ]
     toolchain: "0.0.30"
-    ffi: Ffi { symbols: ["neuratrade_blood_abi_version", "neuratrade_blood_calculate_sma"] }
+    ffi: Ffi { symbols: [
+        "neuratrade_blood_abi_version",
+        "neuratrade_blood_calculate_sma",
+        "neuratrade_blood_inverse_normal_cdf",
+        "neuratrade_blood_normal_cdf",
+        "neuratrade_blood_sharpe_from_returns",
+        "neuratrade_blood_return_moments",
+        "neuratrade_blood_expected_max_sharpe",
+        "neuratrade_blood_probabilistic_sharpe",
+        "neuratrade_blood_deflated_sharpe",
+        "neuratrade_blood_classify_deflated_sharpe",
+        "neuratrade_blood_compute_performance_metrics",
+        "neuratrade_blood_robustness_score",
+    ] }
 }

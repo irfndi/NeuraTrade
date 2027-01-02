@@ -31,5 +31,8 @@ jobs:
           # directory regardless of any earlier cd's exit status.
           (cd services/neuratrade-cli-ts && bun install --frozen-lockfile)
           (cd services/telegram-service && bun install --frozen-lockfile)
+      - name: Install pinned Blood
+        run: scripts/install-blood-toolchain.sh
+
       - name: Run native tests
         run: make test

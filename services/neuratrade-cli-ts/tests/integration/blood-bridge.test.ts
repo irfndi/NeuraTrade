@@ -58,29 +58,12 @@ describe.skipIf(process.env.NEURATRADE_BLOOD_BRIDGE_INTEGRATION !== "1")(
       }
     });
 
-    it("requires explicit test-only enablement before loading the bridge", () => {
-      const original = process.env.NEURATRADE_BLOOD_BRIDGE_ENABLE;
-      delete process.env.NEURATRADE_BLOOD_BRIDGE_ENABLE;
-      try {
-        let failure: unknown;
-        try {
-          new BloodBridge();
-        } catch (error) {
-          failure = error;
-        }
-        if (!(failure instanceof BloodBridgeError)) {
-          throw new Error(
-            `Expected a Blood bridge error, got ${String(failure)}`,
-          );
-        }
-        expect(failure.code).toBe("bridge_disabled");
-      } finally {
-        if (original === undefined) {
-          delete process.env.NEURATRADE_BLOOD_BRIDGE_ENABLE;
-        } else {
-          process.env.NEURATRADE_BLOOD_BRIDGE_ENABLE = original;
-        }
-      }
+    it("loads the production bridge without explicit enablement", () => {
+      const bridge = new BloodBridge();
+      const output = new Float64Array(3);
+      expect(bridge.calculateSma(new Float64Array([1, 2, 3]), 2, output)).toBe(
+        3,
+      );
     });
 
     it("rejects shared, resizable, and backing-aliased FFI buffers", () => {

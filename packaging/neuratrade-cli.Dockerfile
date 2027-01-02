@@ -6,15 +6,14 @@ RUN groupadd --system neuratrade \
     && useradd --system --gid neuratrade --create-home --home /home/neuratrade --shell /usr/sbin/nologin neuratrade
 
 COPY --chmod=0755 bin/neuratrade-ts /opt/neuratrade/neuratrade-ts
+COPY --chmod=0644 bin/libneuratrade-blood.so /opt/neuratrade/libneuratrade-blood.so
 
 USER neuratrade
 
 FROM runtime-base AS bridge-smoke
 
-COPY --chmod=0755 blood/libneuratrade-blood.so /opt/neuratrade/libneuratrade-blood.so
 COPY --chmod=0755 bin/neuratrade-blood-bridge-check /opt/neuratrade/neuratrade-blood-bridge-check
 ENV NEURATRADE_BLOOD_LIBRARY=/opt/neuratrade/libneuratrade-blood.so
-ENV NEURATRADE_BLOOD_BRIDGE_ENABLE=1
 ENTRYPOINT ["/opt/neuratrade/neuratrade-blood-bridge-check"]
 
 FROM runtime-base AS runtime

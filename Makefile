@@ -53,7 +53,7 @@ cli-ts-setup: ## Install TypeScript CLI dependencies
 services-setup: telegram-setup cli-ts-setup ## Install service dependencies
 	@echo "$(GREEN)Service dependencies ready$(NC)"
 
-build-ts: cli-ts-setup ## Type-check and compile the TypeScript CLI
+build-ts: cli-ts-setup blood-bridge-build ## Type-check and compile the TypeScript CLI plus its Blood library
 	@echo "$(GREEN)Building $(APP_NAME) TypeScript CLI...$(NC)"
 	@mkdir -p bin
 	@if [ ! -d "services/neuratrade-cli-ts" ]; then echo "$(RED)missing services/neuratrade-cli-ts$(NC)" >&2; exit 1; fi
@@ -64,6 +64,7 @@ build-ts: cli-ts-setup ## Type-check and compile the TypeScript CLI
 		echo "$(YELLOW)Skipping TypeScript CLI build - bun not found (no build performed)$(NC)"; \
 	else \
 		cd services/neuratrade-cli-ts && bunx tsc --noEmit && bun build index.ts --compile --outfile ../../bin/neuratrade-ts || exit $$?; \
+		cp ../../blood/libneuratrade-blood.so ../../bin/libneuratrade-blood.so || exit $$?; \
 		if [ -x ../../bin/neuratrade-ts ]; then echo "$(GREEN)Build complete: bin/neuratrade-ts$(NC)"; \
 		else echo "$(RED)Build did not produce bin/neuratrade-ts$(NC)" >&2; exit 1; fi; \
 	fi
@@ -126,7 +127,7 @@ typecheck: ## Run TypeScript type checks
 
 test: test-cli-ts test-frontend ## Run default tests
 
-test-cli-ts: ## Run TypeScript CLI tests
+test-cli-ts: blood-bridge-build ## Run TypeScript CLI tests
 	@if [ ! -d "services/neuratrade-cli-ts" ]; then echo "$(RED)missing services/neuratrade-cli-ts$(NC)" >&2; exit 1; fi; \
 	if command -v bun >/dev/null 2>&1; then \
 		echo "$(GREEN)Running TypeScript CLI tests...$(NC)"; \
@@ -277,27 +278,27 @@ blood-bridge-check-binary: ## Compile the standalone Blood bridge parity checker
 	@mkdir -p bin
 	@bun build scripts/check-blood-bridge-parity.ts --compile --outfile bin/neuratrade-blood-bridge-check
 
-blood-bridge-import-boundary: ## Check that production runtime modules do not import the test-only Blood bridge
+blood-bridge-import-boundary: ## Check that only explicitly cut-over production adapters import the Blood bridge
 	@python3 scripts/check-blood-import-boundary.py
 
 blood-bridge-parity: blood-bridge-build blood-bridge-import-boundary ## Run the TypeScript-to-Blood bridge parity, integration, and fail-closed checks
-	@NEURATRADE_BLOOD_BRIDGE_ENABLE=1 bun scripts/check-blood-bridge-parity.ts
-	@cd services/neuratrade-cli-ts && NEURATRADE_BLOOD_BRIDGE_ENABLE=1 NEURATRADE_BLOOD_BRIDGE_INTEGRATION=1 bun test tests/integration/blood-bridge.test.ts
+	@bun scripts/check-blood-bridge-parity.ts
+	@cd services/neuratrade-cli-ts && NEURATRADE_BLOOD_BRIDGE_INTEGRATION=1 bun test tests/integration/blood-bridge.test.ts
 
 blood-bridge-bench: blood-bridge-build blood-bridge-subprocess-build ## Measure bun:ffi versus long-lived subprocess bridge latency
-	@NEURATRADE_BLOOD_BRIDGE_ENABLE=1 bun scripts/bench-blood-bridge.ts
+	@bun scripts/bench-blood-bridge.ts
 
 blood-bridge-package: blood-bridge-build build-ts blood-bridge-check-binary ## Build the CLI Docker image and run the bridge smoke image
 	@docker build -f packaging/neuratrade-cli.Dockerfile --target runtime -t neuratrade-cli:local .
-	@docker run --rm --entrypoint /bin/sh neuratrade-cli:local -c 'test ! -e /opt/neuratrade/libneuratrade-blood.so && test -z "$$NEURATRADE_BLOOD_LIBRARY" && test -z "$$NEURATRADE_BLOOD_BRIDGE_ENABLE"'
-	@echo "production runtime image: no Blood library or bridge environment"
+	@docker run --rm --entrypoint /bin/sh neuratrade-cli:local -c 'test -s /opt/neuratrade/libneuratrade-blood.so && test -z "$$NEURATRADE_BLOOD_LIBRARY"'
+	@echo "production runtime image: Blood library present, bridge environment unset"
 	@docker build -f packaging/neuratrade-cli.Dockerfile --target bridge-smoke -t neuratrade-cli:bridge-smoke .
 	@docker run --rm neuratrade-cli:bridge-smoke
 
 migration-status: ## Measure progress against the frozen Blood migration baseline
 	@python3 scripts/blood-migration-counter.py
 
-blood-indicators-parity: zig-toolchain ## Check isolated Blood indicator/statistic arithmetic against TypeScript
+blood-indicators-parity: zig-toolchain blood-bridge-build ## Check Blood indicator/statistic arithmetic against the TypeScript-facing bridge adapters
 	@bun scripts/blood-indicators-parity.ts
 
 parity-typecheck: ## Strictly typecheck the root Blood parity harnesses
