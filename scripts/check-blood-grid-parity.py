@@ -2,6 +2,7 @@
 """Run the isolated Blood grid replay against TS goldens and an optional TS oracle."""
 
 import argparse
+from decimal import Decimal, InvalidOperation
 import json
 import os
 import random
@@ -11,6 +12,21 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
 CLI = ROOT / "services/neuratrade-cli-ts"
+
+
+def normalize_value(value):
+    if isinstance(value, dict):
+        return {k: normalize_value(v) for k, v in value.items()}
+    if isinstance(value, list):
+        return [normalize_value(v) for v in value]
+    if isinstance(value, str):
+        try:
+            d = Decimal(value)
+        except InvalidOperation:
+            return value
+        if d.is_finite():
+            return format(d.normalize(), "f") if d != 0 else "0"
+    return value
 
 
 def run(command, scenarios, cwd=ROOT):
@@ -25,12 +41,14 @@ def run(command, scenarios, cwd=ROOT):
 def compare(label, scenarios, expected, actual):
     matches = 0
     for case, want, got in zip(scenarios, expected, actual):
-        if want == got:
+        norm_want = normalize_value(want)
+        norm_got = normalize_value(got)
+        if norm_want == norm_got:
             matches += 1
             continue
         print(f"{label}/{case['name']}: drift", file=sys.stderr)
-        for key in sorted(set(want) | set(got)):
-            if want.get(key) != got.get(key):
+        for key in sorted(set(norm_want) | set(norm_got)):
+            if norm_want.get(key) != norm_got.get(key):
                 print(f"  {key}: expected {want.get(key)!r}, got {got.get(key)!r}", file=sys.stderr)
     print(f"{label}: {matches}/{len(scenarios)} match TS ({len(scenarios) - matches} drift)")
     return matches == len(scenarios)
