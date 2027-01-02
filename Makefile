@@ -283,7 +283,7 @@ blood-bridge-import-boundary: ## Check that only explicitly cut-over production 
 
 blood-bridge-parity: blood-bridge-build blood-bridge-import-boundary ## Run the TypeScript-to-Blood bridge parity, integration, and fail-closed checks
 	@bun scripts/check-blood-bridge-parity.ts
-	@cd services/neuratrade-cli-ts && NEURATRADE_BLOOD_BRIDGE_INTEGRATION=1 bun test tests/integration/blood-bridge.test.ts
+	@cd services/neuratrade-cli-ts && bun test tests/integration/blood-bridge.test.ts
 
 blood-bridge-bench: blood-bridge-build blood-bridge-subprocess-build ## Measure bun:ffi versus long-lived subprocess bridge latency
 	@bun scripts/bench-blood-bridge.ts
