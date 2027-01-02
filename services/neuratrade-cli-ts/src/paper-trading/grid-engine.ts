@@ -896,12 +896,14 @@ function gridIdentityHash(parts: readonly string[]): string {
 /** Deterministic venue client order id for one logical grid entry plan. */
 function gridEntryClientOid(
   options: GridPaperTradingOptions,
+  generation: number,
   current: Candle,
   side: GridPaperPositionSide,
   entryLevelPrice: Decimal,
   size: Decimal,
 ): string {
   return `grid-e-${gridIdentityHash([
+    `gen:${generation}`,
     options.exchange,
     options.symbol,
     options.timeframe,
@@ -917,12 +919,14 @@ function gridEntryClientOid(
 /** Deterministic venue client order id for one logical grid close. */
 function gridCloseClientOid(
   options: GridPaperTradingOptions,
+  generation: number,
   timestamp: Date,
   side: GridPaperPositionSide,
   exitReason: GridPaperTrade["exitReason"],
   size: Decimal,
 ): string {
   return `grid-x-${gridIdentityHash([
+    `gen:${generation}`,
     options.exchange,
     options.symbol,
     options.timeframe,
@@ -1179,8 +1183,35 @@ function replayGridConfirmedEntryRecoveries(
       options.timeframe,
     );
     let booked = 0;
-    for (const recovery of recoveries) {
-      const journal = parseGridEntryJournal(recovery.payload);
+    const parsed = recoveries.map((recovery) => ({
+      recovery,
+      journal: parseGridEntryJournal(recovery.payload),
+    }));
+    // Full recovery rows supersede write-ahead intents for the same entry:
+    // process them first and drop any intent they cover, so replay books the
+    // known opened state instead of adopting a bare venue position.
+    const recoveredOids = new Set(
+      parsed
+        .filter((entry) => entry.journal?.kind === "grid-entry-recovery")
+        .map((entry) => entry.journal?.clientOid ?? ""),
+    );
+    const ordered = [
+      ...parsed.filter(
+        (entry) => entry.journal?.kind === "grid-entry-recovery",
+      ),
+      ...parsed.filter(
+        (entry) => entry.journal?.kind !== "grid-entry-recovery",
+      ),
+    ];
+    for (const { recovery, journal } of ordered) {
+      if (
+        journal?.kind === "grid-entry-intent" &&
+        journal.clientOid !== undefined &&
+        recoveredOids.has(journal.clientOid)
+      ) {
+        yield* deleteGridEntryJournal(repo, recovery.id);
+        continue;
+      }
       const outcome =
         journal === null
           ? ({
@@ -1210,13 +1241,14 @@ function applyGridEntryRecovery(
   repo: PaperTradingRepositoryService,
   adapter: FuturesExchangeAdapterService,
   options: GridPaperTradingOptions,
+  killSwitch: KillSwitchService,
   state: GridPaperState,
 ): Effect.Effect<
   {
     readonly state: GridPaperState;
     readonly earlyResult?: GridPaperTradingIterationResult;
   },
-  PaperTradingRepositoryError
+  PaperTradingRepositoryError | KillSwitchError
 > {
   return Effect.gen(function* () {
     const entryRecovery = yield* replayGridConfirmedEntryRecoveries(
@@ -1234,6 +1266,9 @@ function applyGridEntryRecovery(
       };
     }
     if (entryRecovery.failureNote !== undefined) {
+      // An entry journal that cannot be booked leaves a confirmed venue
+      // entry unmanaged: latch the kill switch instead of holding silently.
+      yield* killSwitch.engage(entryRecovery.failureNote);
       return {
         state,
         earlyResult: gridHoldResult(state, entryRecovery.failureNote),
@@ -1457,6 +1492,8 @@ export interface GridCloseTradeInput {
   readonly openedAt: Date;
   /** Triggering candle timestamp. A confirmed live close uses its fill time. */
   readonly closedAt: Date;
+  /** Wall-clock booking instant for day-scoped risk reads (see GridPaperTrade). */
+  readonly bookedAt?: Date;
   readonly entryEvidence: GridFillEvidence | null;
   readonly exitFill: FuturesOrderFill | null;
   readonly fee: number;
@@ -1600,6 +1637,7 @@ export function buildGridCloseTrade(
     exitReason: input.exitReason,
     openedAt,
     closedAt,
+    bookedAt: input.bookedAt,
     fillSource: liveAccounting !== null ? "live" : "simulated",
     entryOrderId: input.entryEvidence?.orderId,
     entryClientOid: input.entryEvidence?.clientOid,
@@ -1631,6 +1669,7 @@ interface GridClosePositionInput {
   readonly exitReason: GridPaperTrade["exitReason"];
   readonly theoreticalExitPrice: Decimal;
   readonly closedAt: Date;
+  readonly bookedAt?: Date;
   readonly isLive: boolean;
   readonly productType: FuturesProductType;
   readonly marginMode: FuturesMarginMode;
@@ -1732,6 +1771,7 @@ function closeGridPosition(
       exitReason,
       theoreticalExitPrice,
       closedAt,
+      bookedAt,
       isLive,
       productType,
       marginMode,
@@ -1770,6 +1810,7 @@ function closeGridPosition(
           price: closePrice,
           clientOid: gridCloseClientOid(
             options,
+            generation,
             closedAt,
             side,
             exitReason,
@@ -1829,6 +1870,7 @@ function closeGridPosition(
       leverage: state.leverage,
       openedAt: state.entryOpenedAt ?? closedAt,
       closedAt,
+      bookedAt: input.bookedAt,
       entryEvidence: gridEntryEvidence(state),
       exitFill,
       fee,
@@ -1857,6 +1899,8 @@ interface GridEntryInput {
   readonly todayPnl: Decimal;
   readonly startOfDayCapital: Decimal;
   readonly services: GridIterationServices;
+  /** Durable reset generation (namespaces venue client order ids). */
+  readonly generation: number;
 }
 
 function gridMinimumOrderableNotional(
@@ -1949,6 +1993,7 @@ function executeLiveGridEntry(
     }
     const clientOid = gridEntryClientOid(
       options,
+      input.generation,
       current,
       setup.side,
       setup.entryLevelPrice,
@@ -2113,11 +2158,22 @@ function persistGridEntryRecovery(
   state: GridPaperState,
   orderReference: string,
 ): Effect.Effect<boolean, never> {
-  return journalGridEntry(repo, gridEntryRecoveryId(clientOid), options, {
-    kind: "grid-entry-recovery",
-    clientOid,
-    orderReference,
-    state: serializeGridState(state),
+  return Effect.gen(function* () {
+    // Supersede the write-ahead intent: the full opened state is now known,
+    // so replay must book THIS row rather than adopt the venue position from
+    // the intent (which would lose the order id and entry fee).
+    yield* deleteGridEntryJournal(repo, gridEntryIntentId(clientOid));
+    return yield* journalGridEntry(
+      repo,
+      gridEntryRecoveryId(clientOid),
+      options,
+      {
+        kind: "grid-entry-recovery",
+        clientOid,
+        orderReference,
+        state: serializeGridState(state),
+      },
+    );
   });
 }
 
@@ -2221,6 +2277,7 @@ interface GridFlatBarInput {
   readonly todayPnl: Decimal;
   readonly startOfDayCapital: Decimal;
   readonly services: GridIterationServices;
+  readonly generation: number;
 }
 
 function processFlatGridBar(
@@ -2245,6 +2302,7 @@ function processFlatGridBar(
       todayPnl,
       startOfDayCapital,
       services,
+      generation,
     } = input;
     const chopNote = gridChopGateNote(candles, index, options);
     if (chopNote !== null) {
@@ -2283,6 +2341,7 @@ function processFlatGridBar(
         todayPnl,
         startOfDayCapital,
         services,
+        generation,
       },
       setup.theoreticalEntryPrice,
     );
@@ -2671,6 +2730,7 @@ interface GridTradeJson {
   readonly exitReason: GridPaperTrade["exitReason"];
   readonly openedAt: string;
   readonly closedAt: string;
+  readonly bookedAt?: string;
   readonly fillSource?: string;
   readonly entryOrderId?: string;
   readonly entryClientOid?: string;
@@ -2742,6 +2802,7 @@ function serializeGridTrade(trade: GridPaperTrade): GridTradeJson {
     exitReason: trade.exitReason,
     openedAt: trade.openedAt.toISOString(),
     closedAt: trade.closedAt.toISOString(),
+    bookedAt: trade.bookedAt?.toISOString(),
     fillSource: trade.fillSource,
     entryOrderId: trade.entryOrderId,
     entryClientOid: trade.entryClientOid,
@@ -2820,6 +2881,7 @@ function deserializeGridTrade(json: GridTradeJson): GridPaperTrade {
     exitReason: json.exitReason,
     openedAt: new Date(json.openedAt),
     closedAt: new Date(json.closedAt),
+    bookedAt: date(json.bookedAt),
     fillSource: json.fillSource as GridPaperTrade["fillSource"],
     entryOrderId: json.entryOrderId,
     entryClientOid: json.entryClientOid,
@@ -3090,6 +3152,7 @@ export function runGridPaperTradingIteration(
       repo,
       services.adapter,
       options,
+      killSwitch,
       loadedState.state,
     );
     if (entryRecovered.earlyResult) return entryRecovered.earlyResult;
@@ -3320,6 +3383,7 @@ function processGridBar(
           exitReason,
           theoreticalExitPrice,
           closedAt: current.timestamp,
+          bookedAt: new Date(),
           isLive,
           productType,
           marginMode,
@@ -3464,6 +3528,7 @@ function processGridBar(
         todayPnl,
         startOfDayCapital,
         services,
+        generation,
       });
       state = flatResult.state;
       if (flatResult.note !== undefined) note = flatResult.note;

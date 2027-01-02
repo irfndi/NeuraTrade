@@ -370,6 +370,158 @@ describe("paper ledger writer integration", () => {
     }
   });
 
+  it("books a full entry recovery row over its write-ahead intent", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "neura-paper-ledger-entry-"));
+    const dbPath = join(dir, "paper-ledger.sqlite");
+    const dbs: Database[] = [];
+    const openDb = (create = false) => {
+      const db = new Database(dbPath, create ? { create: true } : undefined);
+      dbs.push(db);
+      return db;
+    };
+    try {
+      const writer = new PaperTradingRepositorySQLite(openDb(true), {
+        writerLeaseMs: 60_000,
+        writerToken: "writer-entry",
+      });
+      await Effect.runPromise(writer.ensureTables());
+      const flat = {
+        ...openGridState(),
+        side: null,
+        entryPrice: money(0),
+        lastTimestamp: openedAt,
+        updatedAt: openedAt,
+      };
+      await Effect.runPromise(writer.saveGridState(flat));
+      const flatJson = {
+        exchange,
+        symbol,
+        timeframe,
+        initialCapital: 1000,
+        capital: "1000",
+        peakCapital: "1000",
+        paused: 0,
+        side: null,
+        entryPrice: "0",
+        gridStepPct: 1,
+        gridMaxGrids: 1,
+        gridPauseAfterLossBars: 0,
+        feePct: 0.02,
+        slippageBps: 1,
+        trendFilterPeriod: 1,
+        maxPositionPct: 100,
+        maxDrawdownPct: 100,
+        leverage: 1,
+        killed: false,
+        lastTimestamp: openedAt.toISOString(),
+        updatedAt: openedAt.toISOString(),
+      };
+      const openedJson = {
+        ...flatJson,
+        side: "long",
+        entryPrice: "100",
+        entryOrderId: "ord-1",
+        entryClientOid: "grid-e-oid-x",
+        entryFilledQty: "1",
+        entryFee: "0.5",
+        entryFillSource: "live",
+        entryOpenedAt: openedAt.toISOString(),
+        candidateLockAt: openedAt.toISOString(),
+        datasetCutoffAt: openedAt.toISOString(),
+      };
+      const clientOid = "grid-e-oid-x";
+      await Effect.runPromise(
+        writer.saveConfirmedCloseRecovery({
+          id: `grid-entry-intent:${clientOid}`,
+          engine: "grid-entry",
+          exchange,
+          symbol,
+          payload: JSON.stringify({
+            kind: "grid-entry-intent",
+            clientOid,
+            state: flatJson,
+          }),
+          createdAt: "2026-08-01T00:00:00.000Z",
+        }),
+      );
+      await Effect.runPromise(
+        writer.saveConfirmedCloseRecovery({
+          id: `grid-entry-recovery:${clientOid}`,
+          engine: "grid-entry",
+          exchange,
+          symbol,
+          payload: JSON.stringify({
+            kind: "grid-entry-recovery",
+            clientOid,
+            state: openedJson,
+          }),
+          createdAt: "2026-08-01T00:00:01.000Z",
+        }),
+      );
+
+      const quietGateway: MarketDataGatewayService = {
+        ...gateway(),
+        fetchOHLCV: () =>
+          Effect.succeed([
+            {
+              exchange,
+              symbol,
+              timeframe,
+              open: 100,
+              high: 100.4,
+              low: 99.6,
+              close: 100,
+              volume: 10,
+              timestamp: openedAt,
+            },
+            {
+              exchange,
+              symbol,
+              timeframe,
+              open: 100,
+              high: 100.4,
+              low: 99.6,
+              close: 100,
+              volume: 10,
+              timestamp: closedAt,
+            },
+          ]),
+      };
+      const layers = Layer.mergeAll(
+        Layer.succeed(MarketDataGateway, quietGateway),
+        Layer.succeed(FuturesExchangeAdapter, adapter()),
+        Layer.succeed(RiskGuard, riskGuard),
+        Layer.succeed(KillSwitch, killSwitch),
+        Layer.succeed(CircuitBreaker, circuitBreaker),
+      );
+      await Effect.runPromise(
+        runGridPaperTradingIteration(options).pipe(
+          Effect.provideService(PaperTradingRepository, writer),
+          Effect.provide(layers),
+        ),
+      );
+      const state = await Effect.runPromise(
+        writer.getGridState(exchange, symbol, timeframe),
+      );
+      expect(state?.side).toBe("long");
+      expect(state?.entryOrderId).toBe("ord-1");
+      expect(state?.entryFee?.toString()).toBe("0.5");
+      const leftovers = dbs[0]
+        ?.query("SELECT COUNT(*) AS n FROM confirmed_close_recovery")
+        .get() as { n: number } | null;
+      expect(leftovers?.n).toBe(0);
+    } finally {
+      for (const db of dbs) {
+        try {
+          db.close();
+        } catch {
+          // already closed
+        }
+      }
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
   it("takes over a dead owner's lease, namespaces reset generations, and replays entry journals", async () => {
     const dir = mkdtempSync(join(tmpdir(), "neura-paper-ledger-recovery-"));
     const dbPath = join(dir, "paper-ledger.sqlite");

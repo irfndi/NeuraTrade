@@ -1680,7 +1680,8 @@ CREATE TABLE IF NOT EXISTS grid_paper_trades (
   execution_environment TEXT,
   exit_reason TEXT NOT NULL,
   opened_at DATETIME NOT NULL,
-  closed_at DATETIME NOT NULL
+  closed_at DATETIME NOT NULL,
+  booked_at DATETIME
 );
 
 CREATE INDEX IF NOT EXISTS idx_grid_paper_trades_symbol
@@ -2079,6 +2080,7 @@ export class PaperTradingRepositorySQLite implements PaperTradingRepositoryServi
           "grid_paper_trades cohort_id TEXT",
           "grid_paper_trades candidate_lock_at DATETIME",
           "grid_paper_trades dataset_cutoff_at DATETIME",
+          "grid_paper_trades booked_at DATETIME",
           "grid_paper_trades entry_opened_at DATETIME",
           "grid_paper_trades execution_environment TEXT",
           "ladder_paper_trades strategy_config_fingerprint TEXT",
@@ -2890,8 +2892,15 @@ export class PaperTradingRepositorySQLite implements PaperTradingRepositoryServi
           scoped === undefined
             ? ["paper_trades", "grid_paper_trades", "flow_trades"]
             : [capitalPoolTradeTable(scoped)];
+        // Grid closes carry a wall-clock booking instant (booked_at) separate
+        // from the deterministic fill timestamp (closed_at): replay closes
+        // book "now" while their fill timestamp stays historical.
         const union = tables
-          .map((t) => `SELECT closed_at FROM ${t}`)
+          .map((t) =>
+            t === "grid_paper_trades"
+              ? `SELECT COALESCE(booked_at, closed_at) AS closed_at FROM ${t}`
+              : `SELECT closed_at FROM ${t}`,
+          )
           .join(" UNION ALL ");
         // Half-open UTC day range (review 6309269704 #13): an indexed
         // range on closed_at instead of wrapping the column in date().
@@ -3020,7 +3029,8 @@ export class PaperTradingRepositorySQLite implements PaperTradingRepositoryServi
                  COALESCE(capital_after_decimal, CAST(capital_after AS TEXT)) AS capital_after_value,
                  COALESCE(capital_before_decimal, CAST(capital_before AS TEXT)) AS capital_before_value
                FROM grid_paper_trades
-               WHERE closed_at >= ? AND closed_at < ?`,
+               WHERE COALESCE(booked_at, closed_at) >= ?
+                 AND COALESCE(booked_at, closed_at) < ?`,
         )
         .all(dayStart, nextDayStart) as Array<{
         capital_after_value: string;
@@ -5439,11 +5449,12 @@ export class PaperTradingRepositorySQLite implements PaperTradingRepositoryServi
           entry_fee, entry_fee_decimal, exit_fee, exit_fee_decimal,
           realized_pnl_pct, realized_pnl_pct_decimal,
           strategy_config_fingerprint, cohort_id, candidate_lock_at, dataset_cutoff_at,
-          entry_opened_at, execution_environment, exit_reason, opened_at, closed_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+          entry_opened_at, execution_environment, exit_reason, opened_at, closed_at,
+          booked_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
          ON CONFLICT(id) DO NOTHING`,
       )
-      .run(...gridTradeSqlValues(trade));
+      .run(...gridTradeSqlValues(trade), trade.bookedAt?.toISOString() ?? null);
     return result.changes > 0;
   }
 
@@ -5644,12 +5655,16 @@ export class PaperTradingRepositorySQLite implements PaperTradingRepositoryServi
               this.upsertGridStateRow(state);
             }
             this.deleteRecoveryRowInTx(recoveryId);
-            // Risk/booking day uses the WALL-CLOCK booking instant, not the
-            // trade's deterministic fill timestamp: a replay books historical
-            // candle closes "now", so keying the breaker day off closedAt
-            // would strand every replayed loss outside the live daily-loss
-            // window and the breaker could never halt later replay entries.
-            const dateKey = new Date().toISOString().slice(0, 10);
+            // Risk/booking day uses the booking instant (bookedAt) when the
+            // engine supplied one, not the trade's deterministic fill
+            // timestamp: a replay books historical candle closes "now", so
+            // keying the breaker day off closedAt would strand every replayed
+            // loss outside the live daily-loss window and the breaker could
+            // never halt later replay entries. Direct repository callers that
+            // pass no bookedAt keep the historical closedAt behavior.
+            const dateKey = (trade.bookedAt ?? trade.closedAt)
+              .toISOString()
+              .slice(0, 10);
             this.ensureStartOfDayCapital(dateKey, trade.capitalBefore, "grid");
             // Durably link the breaker accounting to this committed exit
             // (PR #490 finding 1): the pending row lands in the SAME
