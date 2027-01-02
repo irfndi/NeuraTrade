@@ -1,8 +1,8 @@
-name: TLA+ risk model
+name: TLA+ risk and paper ledger models
 
 on:
   pull_request:
-    paths: &risk-model-paths
+    paths: &tla-model-paths
       - '.github/workflows/tla-blood.yml'
       - '.blood-version'
       - '.tla-blood-version'
@@ -11,9 +11,11 @@ on:
       - 'crates/nt-execution/**'
       - 'services/neuratrade-cli-ts/src/risk/**'
       - 'services/neuratrade-cli-ts/src/paper-trading/grid-engine.ts'
+      - 'services/neuratrade-cli-ts/src/paper-trading/repository.ts'
+      - 'services/neuratrade-cli-ts/src/cli/scalp/paper.ts'
   push:
     branches: [main]
-    paths: *risk-model-paths
+    paths: *tla-model-paths
   workflow_dispatch:
 
 permissions:
@@ -86,3 +88,25 @@ jobs:
           test "${statuses[0]}" -eq 12
           test "${statuses[1]}" -eq 0
           grep -Fq 'Invariant NoEntryWithEngagedKillSwitch is violated' "$output"
+
+      - name: Check paper ledger writer model
+        run: |
+          ./tla-blood/tla-blood verification/tla/PaperLedgerWriter.tla
+          echo "PaperLedgerWriter exited 0"
+
+      - name: Check deliberately broken paper ledger writer configurations
+        run: |
+          check_counterexample() {
+            local config="$1" invariant="$2"
+            local output="$RUNNER_TEMP/$config.log"
+            local -a statuses=(0 0)
+            ./tla-blood/tla-blood verification/tla/PaperLedgerWriter.tla \
+              --cfg "verification/tla/$config.cfg" 2>&1 \
+              | tee "$output" || statuses=("${PIPESTATUS[@]}")
+            echo "$config exited ${statuses[0]} (expected 12)"
+            test "${statuses[0]}" -eq 12
+            test "${statuses[1]}" -eq 0
+            grep -Fq "Invariant $invariant is violated" "$output"
+          }
+          check_counterexample PaperLedgerWriterBrokenOwnership SingleWriter
+          check_counterexample PaperLedgerWriterBrokenReplay NoDuplicateFill
