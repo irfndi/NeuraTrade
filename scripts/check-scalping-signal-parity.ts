@@ -1198,7 +1198,7 @@ function fuzzComposerInput(index: number): ComposerInput {
       bollingerEntryMaxPct: index % 5 === 0 ? 0.7 + random() * 0.3 : 0,
       minConfidenceSpread: random() * (permissive ? 0.05 : 0.25),
       regimeMode: (["trend", "reversion", "breakout"] as const)[integer(3)],
-      breakoutLookback: 5 + integer(40),
+      breakoutLookback: index % 7 === 0 ? 0 : 5 + integer(40),
       breakoutVolumeMinRatio: 0.5 + random() * 2,
       breakoutAdxMin: 5 + random() * 35,
       trendFilterFastPeriod: index % 6 === 0 ? 0 : 5 + integer(80),
@@ -1456,6 +1456,45 @@ function targetedComposerInputs(): ComposerInput[] {
     }),
   });
 
+  const zeroLookbackCandles = shapedCandles(breakoutCloses, 3000).map(
+    (row, index, rows): CandleRow =>
+      index === rows.length - 2
+        ? [
+            row[0],
+            row[1],
+            rows[rows.length - 1][4] + 0.1,
+            row[3],
+            row[4],
+            row[5],
+          ]
+        : row,
+  );
+  inputs.push({
+    exchange: "fixture",
+    symbol: "BTC/USDT:USDT",
+    timeframe: "5m",
+    candles: zeroLookbackCandles,
+    orderbook: defaultOrderbook(zeroLookbackCandles),
+    config: expandConfig({
+      weights: {
+        spread: 0,
+        imbalance: 0,
+        volatility: 0,
+        trend: 0,
+        liquidity: 0,
+        rsi: 0,
+        regime: 1,
+      },
+      thresholds: {
+        regimeMode: "breakout",
+        breakoutLookback: 0,
+        breakoutVolumeMinRatio: 1.2,
+        breakoutAdxMin: 5,
+        volumeLookback: 20,
+      },
+    }),
+  });
+
   const fundingCandles = makeCandles({
     seed: 91,
     count: 120,
@@ -1602,8 +1641,11 @@ function main(): void {
     );
     process.exit(1);
   }
-  const emittedComposerSignals = fuzzCases.filter(
-    (entry) => entry.wire.type === "composer" && entry.expected !== null,
+  const composerCases = fuzzCases.filter(
+    (entry) => entry.wire.type === "composer",
+  );
+  const emittedComposerSignals = composerCases.filter(
+    (entry) => entry.expected !== null,
   );
   const componentCoverage = new Set(
     emittedComposerSignals.flatMap((entry) =>
@@ -1613,7 +1655,7 @@ function main(): void {
     ),
   );
   console.log(
-    `scalping signal fixtures: ${fixtures.composer.length} composer + ${fixtures.exit.length} exit golden cases match TypeScript and Blood; ${fuzzCases.length} seeded/targeted fuzz cases match (${emittedComposerSignals.length}/${fuzzRuns} composer signals emitted, ${componentCoverage.size}/11 component kinds: ${[...componentCoverage].sort().join("/")})`,
+    `scalping signal fixtures: ${fixtures.composer.length} composer + ${fixtures.exit.length} exit golden cases match TypeScript and Blood; ${fuzzCases.length} seeded/targeted fuzz cases match (${emittedComposerSignals.length}/${composerCases.length} composer signals emitted, ${componentCoverage.size}/11 component kinds: ${[...componentCoverage].sort().join("/")})`,
   );
 }
 

@@ -749,11 +749,16 @@ priv fn resolve_breakout_regime(candles: Vec<Candle>, adx: f64, allow_long: bool
         return RegimeSignal { signal: Direction.Hold, strength: Strength.Weak, volume_ratio: .None }
     }
     let current = candles[candles.len() - 1]
-    let highest_high = candles[candles.len() - lookback - 1].high
-    let lowest_low = candles[candles.len() - lookback - 1].low
-    for i in (candles.len() - lookback)..(candles.len() - 1) {
-        if candles[i].high > highest_high { highest_high = candles[i].high }
-        if candles[i].low < lowest_low { lowest_low = candles[i].low }
+    // A zero lookback is an empty TypeScript slice: Math.max/min over it are -/+ Infinity.
+    let highest_high = -std.f64.INFINITY
+    let lowest_low = std.f64.INFINITY
+    if lookback > 0 {
+        highest_high = candles[candles.len() - lookback - 1].high
+        lowest_low = candles[candles.len() - lookback - 1].low
+        for i in (candles.len() - lookback)..(candles.len() - 1) {
+            if candles[i].high > highest_high { highest_high = candles[i].high }
+            if candles[i].low < lowest_low { lowest_low = candles[i].low }
+        }
     }
     let volume_ratio = snapshot.volume_ratio
     let strong = adx > thresholds.adx_strong_trend && volume_ratio is .Some(_) && (volume_ratio ?? 0.0) > 1.5
