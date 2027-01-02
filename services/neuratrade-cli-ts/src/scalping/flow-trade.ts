@@ -54,7 +54,7 @@ import type {
   KillSwitchError,
   KillSwitchService,
 } from "../risk/kill-switch.js";
-import type { RiskError, RiskGuardService } from "../risk/guards.js";
+import type { RiskGuardFailure, RiskGuardService } from "../risk/guards.js";
 import {
   ATR_STOP_MULT,
   BREAKEVEN_R,
@@ -167,7 +167,7 @@ export type FlowTradeError =
   | ExchangeError
   | MarketDataError
   | PaperTradingRepositoryError
-  | RiskError
+  | RiskGuardFailure
   | KillSwitchError
   | CircuitBreakerError;
 

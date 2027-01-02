@@ -1,5 +1,20 @@
+/**
+ * Public pre-trade risk guard types and Effect service adapter.
+ *
+ * Blood is authoritative for the guard decision logic. This module preserves
+ * the service contract, mode defaults, and JavaScript/Decimal.js presentation
+ * formatting while `src/blood/risk-guard.ts` marshals exact decimal inputs to
+ * the native implementation. Bridge load/ABI/trap failures are raised as
+ * a typed `BloodBridgeError` failure, distinct from ordinary `RiskError` denials,
+ * and never converted into approval.
+ */
 import { Context, Effect, Layer } from "effect";
 import { Decimal, type Money } from "../utils/money.js";
+import {
+  BloodBridgeError,
+  evaluateRiskThroughBlood,
+  type BloodRiskViolation,
+} from "../blood/risk-guard.js";
 
 /**
  * Error raised when a pre-trade risk guard blocks an order.
@@ -11,6 +26,8 @@ export class RiskError {
     readonly violations: readonly string[],
   ) {}
 }
+
+export type RiskGuardFailure = RiskError | BloodBridgeError;
 
 /**
  * Hard risk limits for the deterministic scalping engine.
@@ -85,7 +102,7 @@ export interface RiskContext {
 export interface RiskGuardService {
   readonly check: (
     context: RiskContext,
-  ) => Effect.Effect<void, RiskError, never>;
+  ) => Effect.Effect<void, RiskGuardFailure, never>;
 }
 
 export const RiskGuard = Context.Service<RiskGuardService>("RiskGuard");
@@ -118,210 +135,71 @@ export function defaultRiskLimits(isLive: boolean): RiskLimits {
   };
 }
 
-/** Exact Decimal for a guard input: the supplied Decimal, else the number's
- *  shortest decimal string (never its binary float expansion). */
-function decimalOf(value: number, decimal?: Money): Decimal {
-  return decimal ?? new Decimal(String(value));
+function exactPercentage(numerator: string, denominator: string): string {
+  return new Decimal(numerator)
+    .div(new Decimal(denominator))
+    .times(100)
+    .toFixed(2);
 }
 
-/**
- * Build a risk guard from explicit limits.
- */
-function basicRiskViolations(
-  context: RiskContext,
-  limits: RiskLimits,
-): string[] {
-  const violations: string[] = [];
-  if (context.isLive && !limits.liveTradingEnabled) {
-    violations.push("live trading is disabled");
-  }
-  if (context.capital < limits.minCapital) {
-    violations.push(
-      `capital ${context.capital.toFixed(2)} is below minimum ${limits.minCapital}`,
-    );
-  }
-  // Percent limits are compared in Decimal BEFORE division (cross-multiplied):
-  // float (-2.26/113)*100 = 1.9999999999999998 misses the inclusive 2% trip.
-  const peakDec = decimalOf(context.peakCapital, context.peakCapitalDecimal);
-  const capitalDec = decimalOf(context.capital, context.capitalDecimal);
-  if (peakDec.greaterThan(0)) {
-    const drawdownAmount = peakDec.minus(capitalDec);
-    if (
-      drawdownAmount
-        .times(100)
-        .greaterThan(new Decimal(String(limits.maxDrawdownPct)).times(peakDec))
-    ) {
-      const drawdownPct = drawdownAmount.div(peakDec).times(100);
-      violations.push(
-        `drawdown ${drawdownPct.toFixed(2)}% exceeds max ${limits.maxDrawdownPct}%`,
-      );
-    }
-  }
-  const startOfDayDec = decimalOf(
-    context.startOfDayCapital,
-    context.startOfDayCapitalDecimal,
-  );
-  if (startOfDayDec.lessThanOrEqualTo(0)) {
-    violations.push(
-      `start-of-day capital ${context.startOfDayCapital.toFixed(2)} is not positive`,
-    );
-  } else {
-    const dailyDec = decimalOf(
-      context.dailyRealizedPnl,
-      context.dailyRealizedPnlDecimal,
-    );
-    // `>=` cross-multiplied in Decimal, matching the circuit breaker's latch
-    // boundary: a day already at exactly the limit is a halted day, not a
-    // licence for one more entry (PR #490 finding 1; exact arithmetic per
-    // re-review finding 13 — 2.25 stays eligible, 2.26/2.27 trip vs 113).
-    // Zero-limit policy (shared with the breaker): only an actual negative
-    // realized PnL can violate. At limit 0 a clean account (0) passes; any
-    // negative loss at limit 0 violates.
-    if (
-      dailyDec.lessThan(0) &&
-      dailyDec
-        .negated()
-        .times(100)
-        .greaterThanOrEqualTo(
-          new Decimal(String(limits.maxDailyLossPct)).times(startOfDayDec),
-        )
-    ) {
-      const dailyLossPct = dailyDec.negated().div(startOfDayDec).times(100);
-      violations.push(
-        `daily loss ${dailyLossPct.toFixed(2)}% reaches or exceeds max ${limits.maxDailyLossPct}%`,
-      );
-    }
-  }
-  if (context.tradesTodayCount >= limits.maxTradesPerDay) {
-    violations.push(
-      `trades today ${context.tradesTodayCount} meets or exceeds max ${limits.maxTradesPerDay}`,
-    );
-  }
-  return violations;
+function unknownViolationMessage(violation: never): string {
+  void violation;
+  return "risk rule violated";
 }
 
-function positionRiskViolations(
-  context: RiskContext,
-  limits: RiskLimits,
-): string[] {
-  const violations: string[] = [];
-  const positionLeverage = Math.max(1, context.leverage ?? 1);
-  const positionSizePct =
-    context.capital > 0
-      ? (context.positionValue / positionLeverage / context.capital) * 100
-      : 0;
-  if (positionSizePct > limits.maxPositionSizePct) {
-    violations.push(
-      `position size ${positionSizePct.toFixed(2)}% exceeds max ${limits.maxPositionSizePct}%`,
-    );
+function formatBloodViolation(violation: BloodRiskViolation): string {
+  switch (violation.kind) {
+    case "live_disabled":
+      return "live trading is disabled";
+    case "capital_below_min":
+      return `capital ${violation.value.toFixed(2)} is below minimum ${violation.limit}`;
+    case "drawdown_exceeds_max":
+      return `drawdown ${exactPercentage(violation.numerator, violation.denominator)}% exceeds max ${violation.limit}%`;
+    case "start_of_day_not_positive":
+      return `start-of-day capital ${violation.value.toFixed(2)} is not positive`;
+    case "daily_loss_exceeds_max":
+      return `daily loss ${exactPercentage(violation.numerator, violation.denominator)}% reaches or exceeds max ${violation.limit}%`;
+    case "trades_today_exceeds_max":
+      return `trades today ${violation.value} meets or exceeds max ${violation.limit}`;
+    case "position_size_exceeds_max":
+      return `position size ${violation.value.toFixed(2)}% exceeds max ${violation.limit}%`;
+    case "notional_size_exceeds_max":
+      return `notional size ${violation.value.toFixed(2)}% exceeds max ${violation.limit}%`;
+    case "minimum_orderable_exceeds_max":
+      return `minimum orderable position ${violation.value.toFixed(2)}% exceeds max ${violation.limit}%`;
+    case "throughput_trades_exceeds_max":
+      return `throughput ${violation.value} trades exceeds max ${violation.limit} per window`;
+    case "fee_share_exceeds_max":
+      return `fee share ${violation.value}bp exceeds max ${violation.limit}bp`;
+    case "symbol_not_allowed":
+      return `symbol ${violation.symbol} is not in the allowed list`;
+    case "product_type_unknown":
+      return "product type unknown is not allowed";
+    case "product_type_not_allowed":
+      return `product type ${violation.product_type} is not allowed`;
+    case "leverage_exceeds_max":
+      return `leverage ${violation.value}x exceeds max ${violation.limit}x`;
+    case "arithmetic_failed":
+      return "risk arithmetic failed";
+    default:
+      return unknownViolationMessage(violation);
   }
-  if (
-    limits.maxNotionalPct !== undefined &&
-    context.notionalValue !== undefined &&
-    context.capital > 0
-  ) {
-    const notionalPct = (context.notionalValue / context.capital) * 100;
-    if (notionalPct > limits.maxNotionalPct) {
-      violations.push(
-        `notional size ${notionalPct.toFixed(2)}% exceeds max ${limits.maxNotionalPct}%`,
-      );
-    }
-  }
-  if (
-    context.minOrderableNotional !== undefined &&
-    context.minOrderableNotional > 0 &&
-    context.capital > 0
-  ) {
-    const minOrderablePct =
-      (context.minOrderableNotional / positionLeverage / context.capital) * 100;
-    if (minOrderablePct > limits.maxPositionSizePct) {
-      violations.push(
-        `minimum orderable position ${minOrderablePct.toFixed(2)}% exceeds max ${limits.maxPositionSizePct}%`,
-      );
-    }
-  }
-  return violations;
 }
 
-/**
- * Revenge-spiral breaker (P2): per-symbol rolling-window halt.
- * Mirrors nt-risk `throughput_violations`: count cap first, then fee-drag
- * share = fees*10000/(|gross|+fees). Gate is off when limits are unset.
- */
-function throughputRiskViolations(
-  context: RiskContext,
-  limits: RiskLimits,
-): string[] {
-  const violations: string[] = [];
-  const windowTrades = context.tradesInWindowCount;
-  if (
-    limits.maxTradesPerWindow !== undefined &&
-    windowTrades !== undefined &&
-    windowTrades > limits.maxTradesPerWindow
-  ) {
-    violations.push(
-      `throughput ${windowTrades} trades exceeds max ${limits.maxTradesPerWindow} per window`,
-    );
-  }
-  const gross = context.windowGrossPnl;
-  const fees = context.windowFeesPaid;
-  if (
-    limits.maxWindowFeeShareBp !== undefined &&
-    gross !== undefined &&
-    fees !== undefined
-  ) {
-    const activity = Math.abs(gross) + fees;
-    // Zero-activity windows bypass the fee-share gate by design: there were
-    // no fills, hence no drag to compare. Any activity > 0 makes the ratio a
-    // well-defined mixed fraction; an inflated share from float noise still
-    // fails closed via the `>` comparison below.
-    if (activity > 0) {
-      const shareBp = Math.floor((fees * 10_000) / activity);
-      if (shareBp > limits.maxWindowFeeShareBp) {
-        violations.push(
-          `fee share ${shareBp}bp exceeds max ${limits.maxWindowFeeShareBp}bp`,
-        );
-      }
-    }
-  }
-  return violations;
-}
-
-function allowlistRiskViolations(
-  context: RiskContext,
-  limits: RiskLimits,
-): string[] {
-  const violations: string[] = [];
-  if (
-    limits.allowedSymbols &&
-    limits.allowedSymbols.length > 0 &&
-    !limits.allowedSymbols.includes(context.symbol)
-  ) {
-    violations.push(`symbol ${context.symbol} is not in the allowed list`);
-  }
-  if (limits.allowedProductTypes && limits.allowedProductTypes.length > 0) {
-    if (context.productType === undefined) {
-      violations.push("product type unknown is not allowed");
-    } else if (!limits.allowedProductTypes.includes(context.productType)) {
-      violations.push(`product type ${context.productType} is not allowed`);
-    }
-  }
-  const leverage = context.leverage ?? 1;
-  if (limits.maxLeverage !== undefined && leverage > limits.maxLeverage) {
-    violations.push(`leverage ${leverage}x exceeds max ${limits.maxLeverage}x`);
-  }
-  return violations;
-}
 export function makeRiskGuard(limits: RiskLimits): RiskGuardService {
   return {
     check: (context) =>
       Effect.gen(function* () {
-        const violations = [
-          ...basicRiskViolations(context, limits),
-          ...positionRiskViolations(context, limits),
-          ...throughputRiskViolations(context, limits),
-          ...allowlistRiskViolations(context, limits),
-        ];
+        let riskViolations: readonly BloodRiskViolation[];
+        try {
+          riskViolations = evaluateRiskThroughBlood(limits, context);
+        } catch (error) {
+          if (error instanceof BloodBridgeError) {
+            return yield* Effect.fail(error);
+          }
+          throw error;
+        }
+        const violations = riskViolations.map(formatBloodViolation);
         if (violations.length > 0) {
           return yield* Effect.fail(
             new RiskError("pre-trade risk check failed", violations),

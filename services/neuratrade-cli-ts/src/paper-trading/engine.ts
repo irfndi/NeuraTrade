@@ -23,7 +23,11 @@ import {
   ExchangeError,
   type ExchangeAdapterService,
 } from "../exchange/adapter.js";
-import { RiskError, RiskGuard, type RiskGuardService } from "../risk/guards.js";
+import {
+  RiskGuard,
+  type RiskGuardFailure,
+  type RiskGuardService,
+} from "../risk/guards.js";
 import {
   KillSwitch,
   KillSwitchError,
@@ -129,7 +133,7 @@ type PaperIterationError =
   | MarketDataError
   | PaperTradingRepositoryError
   | ExchangeError
-  | RiskError
+  | RiskGuardFailure
   | KillSwitchError
   | CircuitBreakerError;
 
@@ -429,6 +433,9 @@ function openPaperEntry(
       })
       .pipe(Effect.result);
     if (riskCheck._tag === "Failure") {
+      if (riskCheck.failure._tag === "BloodBridgeError") {
+        return yield* Effect.fail(riskCheck.failure);
+      }
       yield* services.repo.setPortfolio(state.capital, state.peakCapital);
       return paperHoldResult(
         null,
@@ -590,7 +597,7 @@ export function runPaperTradingIteration(
   | MarketDataError
   | PaperTradingRepositoryError
   | ExchangeError
-  | RiskError
+  | RiskGuardFailure
   | KillSwitchError
   | CircuitBreakerError,
   | MarketDataGatewayService

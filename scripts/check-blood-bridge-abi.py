@@ -23,6 +23,7 @@ HEADER_SIGNATURES = {
     "neuratrade_blood_classify_deflated_sharpe": "extern int64_t neuratrade_blood_classify_deflated_sharpe(double dsr);",
     "neuratrade_blood_compute_performance_metrics": "extern int64_t neuratrade_blood_compute_performance_metrics(const double *trade_input_ptr, size_t trade_input_len, double initial_capital, double max_drawdown_pct, double total_return_pct, double candle_span_ms, double risk_free_rate, double *output_ptr, size_t output_len);",
     "neuratrade_blood_robustness_score": "extern int64_t neuratrade_blood_robustness_score(double total_return_pct, double drawdown_pct, double sharpe_ratio, double trades, double profit_factor, double expectancy, double *output_ptr, size_t output_len);",
+    "neuratrade_blood_evaluate_risk": "extern int64_t neuratrade_blood_evaluate_risk(const uint8_t *input_ptr, size_t input_len, uint8_t *output_ptr, size_t output_len);",
 }
 
 RUNTIME_SIGNATURES = {
@@ -52,6 +53,7 @@ TS_SIGNATURES = {
     "neuratrade_blood_classify_deflated_sharpe": (["double"], "i64"),
     "neuratrade_blood_compute_performance_metrics": (["ptr", "u64", "double", "double", "double", "double", "double", "ptr", "u64"], "i64"),
     "neuratrade_blood_robustness_score": (["double", "double", "double", "double", "double", "double", "ptr", "u64"], "i64"),
+    "neuratrade_blood_evaluate_risk": (["ptr", "u64", "ptr", "u64"], "i64"),
 }
 
 EXPECTED_EXPORTS = set(HEADER_SIGNATURES)

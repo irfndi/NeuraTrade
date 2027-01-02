@@ -273,7 +273,7 @@
     },
     {"path": "services/neuratrade-cli-ts/src/paper-trading/types.ts", "loc": 513, "status": "remaining"},
     {"path": "services/neuratrade-cli-ts/src/risk/circuit-breaker.ts", "loc": 1100, "status": "remaining"},
-    {"path": "services/neuratrade-cli-ts/src/risk/guards.ts", "loc": 335, "status": "shadow-only"},
+    {"path": "services/neuratrade-cli-ts/src/risk/guards.ts", "loc": 335, "status": "retired"},
     {"path": "services/neuratrade-cli-ts/src/risk/kill-switch.ts", "loc": 182, "status": "remaining"},
     {"path": "services/neuratrade-cli-ts/src/rules/attribution.ts", "loc": 137, "status": "remaining"},
     {"path": "services/neuratrade-cli-ts/src/rules/registry.ts", "loc": 262, "status": "remaining"},

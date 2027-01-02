@@ -26,7 +26,11 @@ import {
   type FuturesOrderFill,
   type FuturesProductType,
 } from "../exchange/futures-adapter.js";
-import { RiskError, RiskGuard, type RiskGuardService } from "../risk/guards.js";
+import {
+  RiskGuard,
+  type RiskGuardFailure,
+  type RiskGuardService,
+} from "../risk/guards.js";
 import {
   KillSwitch,
   KillSwitchError,
@@ -151,7 +155,7 @@ type FuturesIterationError =
   | MarketDataError
   | PaperTradingRepositoryError
   | ExchangeError
-  | RiskError
+  | RiskGuardFailure
   | KillSwitchError
   | CircuitBreakerError;
 
@@ -630,6 +634,9 @@ function checkFuturesEntrySafety(
       })
       .pipe(Effect.result);
     if (riskCheck._tag === "Failure") {
+      if (riskCheck.failure._tag === "BloodBridgeError") {
+        return yield* Effect.fail(riskCheck.failure);
+      }
       yield* services.repo.setPortfolio(state.capital, state.peakCapital);
       return futuresHoldResult(
         null,
@@ -884,7 +891,7 @@ export function runFuturesPaperTradingIteration(
   | MarketDataError
   | PaperTradingRepositoryError
   | ExchangeError
-  | RiskError
+  | RiskGuardFailure
   | KillSwitchError
   | CircuitBreakerError,
   | MarketDataGatewayService

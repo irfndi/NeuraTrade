@@ -1,7 +1,19 @@
 import { describe, expect, it } from "bun:test";
-import { BloodBridge, BloodBridgeError } from "../../src/blood/bridge.js";
+import { Effect, Option, Schema as S } from "effect";
+import {
+  BloodBridge,
+  BloodBridgeError,
+  bloodRiskViolationSchema,
+} from "../../src/blood/bridge.js";
 import { calculateSmaThroughBlood } from "../../src/blood/indicators.js";
+import { evaluateRiskThroughBlood } from "../../src/blood/risk-guard.js";
+import {
+  defaultRiskLimits,
+  makeRiskGuard,
+  type RiskContext,
+} from "../../src/risk/guards.js";
 import { calculateSMA } from "../../src/scalping/indicators.js";
+import { money } from "../../src/utils/money.js";
 
 const scratch = new DataView(new ArrayBuffer(8));
 
@@ -189,6 +201,7 @@ describe("Blood bridge integration", () => {
           0,
           new Float64Array(8),
         ),
+      () => bridge.evaluateRiskViolations(new TextEncoder().encode("{}")),
     ]) {
       try {
         invoke();
@@ -197,7 +210,7 @@ describe("Blood bridge integration", () => {
       }
     }
 
-    expect(rejections).toHaveLength(2);
+    expect(rejections).toHaveLength(3);
     for (const rejection of rejections) {
       if (!(rejection instanceof BloodBridgeError)) {
         throw new Error(
@@ -210,6 +223,127 @@ describe("Blood bridge integration", () => {
     const output = new Float64Array(1);
     expect(bridge.normalCdf(0, output)).toBe(1);
     expect(Math.abs(output[0] - 0.5)).toBeLessThan(1e-12);
+  });
+
+  it("evaluates exact pre-trade risk decisions through the native byte ABI", () => {
+    const context: RiskContext = {
+      isLive: true,
+      capital: 80,
+      peakCapital: 100,
+      startOfDayCapital: 113,
+      dailyRealizedPnl: -2.26,
+      capitalDecimal: money("80"),
+      peakCapitalDecimal: money("100"),
+      startOfDayCapitalDecimal: money("113"),
+      dailyRealizedPnlDecimal: money("-2.26"),
+      tradesTodayCount: 10,
+      positionValue: 2_000,
+      notionalValue: 10_001,
+      symbol: "BTC/USDT",
+      side: "buy",
+      leverage: 20,
+      productType: "SPOT",
+      minOrderableNotional: 1_500,
+      tradesInWindowCount: 26,
+      windowGrossPnl: 40,
+      windowFeesPaid: 60,
+    };
+    const violations = evaluateRiskThroughBlood(
+      {
+        ...defaultRiskLimits(true),
+        liveTradingEnabled: false,
+        maxTradesPerWindow: 25,
+        maxWindowFeeShareBp: 5_000,
+      },
+      context,
+    );
+
+    expect(violations.map((violation) => violation.kind)).toEqual([
+      "live_disabled",
+      "capital_below_min",
+      "drawdown_exceeds_max",
+      "daily_loss_exceeds_max",
+      "trades_today_exceeds_max",
+      "position_size_exceeds_max",
+      "notional_size_exceeds_max",
+      "minimum_orderable_exceeds_max",
+      "throughput_trades_exceeds_max",
+      "fee_share_exceeds_max",
+      "product_type_not_allowed",
+      "leverage_exceeds_max",
+    ]);
+    expect(violations[3]).toMatchObject({
+      kind: "daily_loss_exceeds_max",
+      numerator: "2.26",
+      denominator: "113",
+    });
+    expect(
+      violations.map((violation) => Object.keys(violation).sort()),
+    ).toEqual([
+      ["kind"],
+      ["kind", "limit", "value"],
+      ["denominator", "kind", "limit", "numerator"],
+      ["denominator", "kind", "limit", "numerator"],
+      ["kind", "limit", "value"],
+      ["kind", "limit", "value"],
+      ["kind", "limit", "value"],
+      ["kind", "limit", "value"],
+      ["kind", "limit", "value"],
+      ["kind", "limit", "value"],
+      ["kind", "product_type"],
+      ["kind", "limit", "value"],
+    ]);
+    expect(
+      Option.isSome(
+        S.decodeUnknownOption(bloodRiskViolationSchema)(
+          { kind: "live_disabled" },
+          { onExcessProperty: "error" },
+        ),
+      ),
+    ).toBe(true);
+    expect(
+      Option.isSome(
+        S.decodeUnknownOption(bloodRiskViolationSchema)(
+          { kind: "live_disabled", value: 0 },
+          { onExcessProperty: "error" },
+        ),
+      ),
+    ).toBe(false);
+    expect(
+      Option.isSome(
+        S.decodeUnknownOption(bloodRiskViolationSchema)(
+          { kind: "capital_below_min", value: 1 },
+          { onExcessProperty: "error" },
+        ),
+      ),
+    ).toBe(false);
+  });
+
+  it("does not approve a guard check when risk input cannot cross the bridge", async () => {
+    const guard = makeRiskGuard(defaultRiskLimits(true));
+    let approved = false;
+    const context: RiskContext = {
+      isLive: true,
+      capital: Number.NaN,
+      peakCapital: 100,
+      startOfDayCapital: 100,
+      dailyRealizedPnl: 0,
+      tradesTodayCount: 0,
+      positionValue: 1,
+      symbol: "BTC/USDT",
+      side: "buy",
+      productType: "USDT-FUTURES",
+    };
+
+    const failure = await Effect.runPromise(
+      Effect.gen(function* () {
+        yield* guard.check(context);
+        approved = true;
+      }).pipe(Effect.flip),
+    );
+    expect(failure).toBeInstanceOf(BloodBridgeError);
+    expect(failure._tag).toBe("BloodBridgeError");
+    expect(approved).toBe(false);
   });
 
   it("classifies deflated Sharpe values using the exported verdict constants", () => {

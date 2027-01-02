@@ -165,6 +165,36 @@ describe("live execution safety", () => {
     }
   }, 15_000);
 
+  it("fails the live grid entry surface at startup when the Blood bridge cannot load", async () => {
+    const home = await mkdtemp(join(tmpdir(), "neuratrade-live-blood-"));
+    try {
+      const result = await runCli(
+        home,
+        [
+          "scalp",
+          "paper-trade",
+          "--live",
+          "--futures",
+          "--strategy-type",
+          "grid",
+          "--iterations",
+          "1",
+        ],
+        {
+          BITGET_USE_SANDBOX: "true",
+          NEURATRADE_BLOOD_LIBRARY: "/nonexistent/libneuratrade-blood.so",
+        },
+      );
+
+      expect(result.exitCode).toBe(1);
+      expect(result.output).toContain("Blood bridge startup check failed");
+      expect(result.output).toContain("make blood-bridge-build");
+      expect(result.output).not.toContain("RISK BLOCKED");
+    } finally {
+      await rm(home, { recursive: true, force: true });
+    }
+  }, 15_000);
+
   it("fails before loading a watchlist for the disabled live soak surface", async () => {
     const home = await mkdtemp(join(tmpdir(), "neuratrade-live-soak-"));
     try {

@@ -34,7 +34,12 @@ import {
   MarketDataGateway,
   type MarketDataGatewayService,
 } from "../market-data/gateway.js";
-import { RiskError, RiskGuard, type RiskGuardService } from "../risk/guards.js";
+import {
+  RiskError,
+  RiskGuard,
+  type RiskGuardFailure,
+  type RiskGuardService,
+} from "../risk/guards.js";
 import {
   CircuitBreaker,
   CircuitBreakerError,
@@ -2627,7 +2632,7 @@ type LadderOnConfirmedExit = (
   pendingCloseIndexes?: readonly number[],
 ) => Effect.Effect<
   void,
-  ExchangeError | RiskError | PaperTradingRepositoryError,
+  ExchangeError | RiskGuardFailure | PaperTradingRepositoryError,
   never
 >;
 
@@ -2655,7 +2660,10 @@ type LadderOnConfirmedPartialExit = (
   reconciledDelta?: LadderReconciledPartialDelta,
 ) => Effect.Effect<
   void,
-  ExchangeError | RiskError | PaperTradingRepositoryError | KillSwitchError,
+  | ExchangeError
+  | RiskGuardFailure
+  | PaperTradingRepositoryError
+  | KillSwitchError,
   never
 >;
 
@@ -2765,7 +2773,7 @@ function setLadderEntryLeverage(
 function ladderEntrySuppression(
   failure:
     | ExchangeError
-    | RiskError
+    | RiskGuardFailure
     | PaperTradingRepositoryError
     | KillSwitchError,
 ): "guard-denied" | "definite-rejection" | null {
@@ -2878,7 +2886,10 @@ function executeLadderFillLive(
     bracket?: LadderLiveBracket,
   ) => Effect.Effect<
     void,
-    ExchangeError | RiskError | PaperTradingRepositoryError | KillSwitchError,
+    | ExchangeError
+    | RiskGuardFailure
+    | PaperTradingRepositoryError
+    | KillSwitchError,
     never
   >,
   onBracketAttached?: (
@@ -2886,7 +2897,10 @@ function executeLadderFillLive(
     confirmed: FuturesOrderFill,
   ) => Effect.Effect<
     void,
-    ExchangeError | RiskError | PaperTradingRepositoryError | KillSwitchError,
+    | ExchangeError
+    | RiskGuardFailure
+    | PaperTradingRepositoryError
+    | KillSwitchError,
     never
   >,
   pendingConfirmedCloses?: readonly LadderPendingConfirmedClose[],
@@ -2907,7 +2921,10 @@ function executeLadderFillLive(
     readonly bracketPending: boolean;
     readonly bracket?: LadderLiveBracket;
   },
-  ExchangeError | RiskError | PaperTradingRepositoryError | KillSwitchError,
+  | ExchangeError
+  | RiskGuardFailure
+  | PaperTradingRepositoryError
+  | KillSwitchError,
   never
 > {
   return Effect.gen(function* () {
@@ -3173,7 +3190,7 @@ function executeLadderCloseLive(
       readonly fill: FuturesOrderFill;
       readonly requestedQty: Decimal;
     },
-  ExchangeError | RiskError | PaperTradingRepositoryError,
+  ExchangeError | RiskGuardFailure | PaperTradingRepositoryError,
   never
 > {
   return Effect.gen(function* () {
@@ -4789,7 +4806,10 @@ function executeLadderCloseStep(
   pendingSoFar: () => readonly number[] = () => [],
 ): Effect.Effect<
   LadderCloseStepOutcome,
-  ExchangeError | RiskError | PaperTradingRepositoryError | KillSwitchError,
+  | ExchangeError
+  | RiskGuardFailure
+  | PaperTradingRepositoryError
+  | KillSwitchError,
   never
 > {
   return Effect.gen(function* () {
@@ -5212,7 +5232,10 @@ function executeLadderBarLive(
     bracket?: LadderLiveBracket,
   ) => Effect.Effect<
     void,
-    ExchangeError | RiskError | PaperTradingRepositoryError | KillSwitchError,
+    | ExchangeError
+    | RiskGuardFailure
+    | PaperTradingRepositoryError
+    | KillSwitchError,
     never
   >,
   onBracketAttached?: (
@@ -5220,13 +5243,19 @@ function executeLadderBarLive(
     confirmed: FuturesOrderFill,
   ) => Effect.Effect<
     void,
-    ExchangeError | RiskError | PaperTradingRepositoryError | KillSwitchError,
+    | ExchangeError
+    | RiskGuardFailure
+    | PaperTradingRepositoryError
+    | KillSwitchError,
     never
   >,
   processedBarTimestamps?: readonly number[],
 ): Effect.Effect<
   LadderLiveBarFills,
-  ExchangeError | RiskError | PaperTradingRepositoryError | KillSwitchError,
+  | ExchangeError
+  | RiskGuardFailure
+  | PaperTradingRepositoryError
+  | KillSwitchError,
   never
 > {
   return Effect.gen(function* () {
@@ -5452,7 +5481,10 @@ function executeLadderBarLive(
       failedCloseIndex: number | undefined,
     ): Effect.Effect<
       void,
-      ExchangeError | RiskError | PaperTradingRepositoryError | KillSwitchError,
+      | ExchangeError
+      | RiskGuardFailure
+      | PaperTradingRepositoryError
+      | KillSwitchError,
       never
     > =>
       Effect.gen(function* () {
@@ -5469,7 +5501,7 @@ function executeLadderBarLive(
         // verbatim; several combine into one repository error
         // listing each, cause chained to the first.
         const flushFailures: Array<
-          ExchangeError | RiskError | PaperTradingRepositoryError
+          ExchangeError | RiskGuardFailure | PaperTradingRepositoryError
         > = [];
         for (let closeIndex = 0; closeIndex < closes.length; closeIndex++) {
           if (
@@ -5558,12 +5590,15 @@ function executeLadderBarLive(
       failedCloseIndex: number | undefined,
       failure:
         | ExchangeError
-        | RiskError
+        | RiskGuardFailure
         | PaperTradingRepositoryError
         | KillSwitchError,
     ): Effect.Effect<
       never,
-      ExchangeError | RiskError | PaperTradingRepositoryError | KillSwitchError,
+      | ExchangeError
+      | RiskGuardFailure
+      | PaperTradingRepositoryError
+      | KillSwitchError,
       never
     > =>
       Effect.gen(function* () {
@@ -8062,12 +8097,14 @@ function replayLadderConfirmedCloseRecoveries(
 function ladderLiveFailureReason(
   failure:
     | ExchangeError
-    | RiskError
+    | RiskGuardFailure
     | PaperTradingRepositoryError
     | KillSwitchError,
 ): string {
   const violations = "violations" in failure ? failure.violations : [];
-  return `${failure.reason}${violations.length > 0 ? `: ${violations.join("; ")}` : ""}`;
+  const reason =
+    failure._tag === "BloodBridgeError" ? failure.message : failure.reason;
+  return `${reason}${violations.length > 0 ? `: ${violations.join("; ")}` : ""}`;
 }
 
 /** Funding accrued on one close, recomputed from the CLOSE EVENT's own
@@ -9404,7 +9441,7 @@ function ladderRollbackCursorTimestamp(
   hasCloses: boolean,
   failure:
     | ExchangeError
-    | RiskError
+    | RiskGuardFailure
     | PaperTradingRepositoryError
     | KillSwitchError,
   windowTruncated = false,
@@ -9804,7 +9841,7 @@ function executeLadderLiveEvents(
       pendingCloseIndexes: readonly number[] = [],
     ): Effect.Effect<
       void,
-      ExchangeError | RiskError | PaperTradingRepositoryError,
+      ExchangeError | RiskGuardFailure | PaperTradingRepositoryError,
       never
     > =>
       Effect.gen(function* () {
@@ -10046,7 +10083,10 @@ function executeLadderLiveEvents(
       bracket?: LadderLiveBracket,
     ): Effect.Effect<
       void,
-      ExchangeError | RiskError | PaperTradingRepositoryError | KillSwitchError,
+      | ExchangeError
+      | RiskGuardFailure
+      | PaperTradingRepositoryError
+      | KillSwitchError,
       never
     > =>
       Effect.gen(function* () {
@@ -10136,7 +10176,10 @@ function executeLadderLiveEvents(
       confirmed: FuturesOrderFill,
     ): Effect.Effect<
       void,
-      ExchangeError | RiskError | PaperTradingRepositoryError | KillSwitchError,
+      | ExchangeError
+      | RiskGuardFailure
+      | PaperTradingRepositoryError
+      | KillSwitchError,
       never
     > =>
       Effect.gen(function* () {

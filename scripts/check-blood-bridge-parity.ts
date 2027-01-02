@@ -4,6 +4,9 @@ import {
   resolveBloodLibraryPath,
 } from "../services/neuratrade-cli-ts/src/blood/bridge.js";
 import { calculateSmaThroughBlood } from "../services/neuratrade-cli-ts/src/blood/indicators.js";
+import { evaluateRiskThroughBlood } from "../services/neuratrade-cli-ts/src/blood/risk-guard.js";
+import { defaultRiskLimits } from "../services/neuratrade-cli-ts/src/risk/guards.js";
+import { money } from "../services/neuratrade-cli-ts/src/utils/money.js";
 import { calculateSMA } from "../services/neuratrade-cli-ts/src/scalping/indicators.js";
 
 type SmaCase = {
@@ -269,9 +272,53 @@ function expectUndersizedOutputRejectedWithoutPoisoning(): void {
   );
 }
 
+function expectRiskBridgeSmoke(): void {
+  const violations = evaluateRiskThroughBlood(defaultRiskLimits(true), {
+    isLive: true,
+    capital: 80,
+    peakCapital: 100,
+    startOfDayCapital: 113,
+    dailyRealizedPnl: -2.26,
+    capitalDecimal: money("80"),
+    peakCapitalDecimal: money("100"),
+    startOfDayCapitalDecimal: money("113"),
+    dailyRealizedPnlDecimal: money("-2.26"),
+    tradesTodayCount: 0,
+    positionValue: 1,
+    symbol: "BTC/USDT",
+    side: "buy",
+    productType: "USDT-FUTURES",
+  });
+  const kinds = violations.map((violation) => violation.kind);
+  if (
+    kinds.join(",") !==
+    "capital_below_min,drawdown_exceeds_max,daily_loss_exceeds_max"
+  ) {
+    throw new Error(
+      `Blood risk smoke returned unexpected violations: ${kinds.join(",")}`,
+    );
+  }
+  const dailyLoss = violations.find(
+    (violation) => violation.kind === "daily_loss_exceeds_max",
+  );
+  if (
+    dailyLoss === undefined ||
+    dailyLoss.numerator !== "2.26" ||
+    dailyLoss.denominator !== "113"
+  ) {
+    throw new Error(
+      `Blood risk smoke lost exact daily-loss facts: ${JSON.stringify(dailyLoss)}`,
+    );
+  }
+  console.log(
+    "blood bridge risk smoke: exact daily-loss boundary and ordered violations verified through the production facade",
+  );
+}
+
 console.log(`blood bridge library: ${resolveBloodLibraryPath()}`);
 checkParity();
 expectBufferContractRejections();
 expectWrongTypedArrayRejections();
 expectSpoofedTagRejectedWithoutPoisoning();
 expectUndersizedOutputRejectedWithoutPoisoning();
+expectRiskBridgeSmoke();

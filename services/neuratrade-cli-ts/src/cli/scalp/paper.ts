@@ -2455,6 +2455,7 @@ function paperTradeProgram(args: PaperTradeArgs) {
             // are safe to skip and retry on the next cadence.
             if (
               tag === "RiskError" ||
+              tag === "BloodBridgeError" ||
               tag === "KillSwitchError" ||
               tag === "CircuitBreakerError"
             ) {
