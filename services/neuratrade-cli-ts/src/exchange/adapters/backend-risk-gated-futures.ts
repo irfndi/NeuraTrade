@@ -331,6 +331,7 @@ function makeAdapter(
         marginMode: request.marginMode,
         leverage: request.leverage,
         reduceOnly: true,
+        clientOid: request.clientOid,
       }),
     getPosition,
     getBalance: (_marginCoin, _productType) =>

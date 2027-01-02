@@ -1,0 +1,73 @@
+/// nt_combiners: signal-level weighted-vote combiner per
+/// docs/specs/strategy-hill-climbing.md §4. Pure (caps=[]): exact integer
+/// basis-point weights, the greater-positive-total direction rule mirroring
+/// bend/sleeves.bend and nt-grid `sleeves.rs::combine_votes`, and fail-closed
+/// handling of missing or invalid sleeve signals. Vote weights never allocate
+/// capital, and winning a vote never bypasses sizing or execution guards.
+namespace neuratrade.combiners
+
+/// Directional signal produced by one sleeve at the decision bar.
+@derive(Copy, Eq)
+pub enum Vote {
+    Long,
+    Short,
+    /// Abstention adds nothing to either total.
+    Abstain,
+}
+
+/// One sleeve's signal with its declared nonnegative weight in basis points.
+/// A `.None` vote is a missing signal: the combiner fails closed on it.
+@derive(Copy)
+pub struct WeightedSignal {
+    pub weight_bp: i64,
+    pub vote: Option<Vote>,
+}
+
+/// The outcome of combining one bar's sleeve signals.
+@derive(Copy, Eq)
+pub enum VoteVerdict {
+    /// The greater positive total won; carries both integer bp totals.
+    Enter { long_bp: i64, short_bp: i64, is_long: bool },
+    /// Tie or silence: no entry.
+    NoEntry,
+    /// A sleeve signal was missing or invalid: fail closed, no entry.
+    Reject,
+}
+
+/// Weighted vote over one decision bar. Long/Short votes add their weight to
+/// the matching direction total (saturating); abstentions add nothing. The
+/// greater positive total wins; a tie or total silence means no entry. Any
+/// negative weight or missing signal rejects the whole bar fail-closed rather
+/// than dropping the offending sleeve.
+pub fn combine_votes(signals: [WeightedSignal]) -> VoteVerdict {
+    let long: i64 = 0
+    let short: i64 = 0
+    for s in signals {
+        if s.weight_bp < 0 { return .Reject }
+        match s.vote {
+            .None => return .Reject,
+            .Some(v) => match v {
+                .Long => long = long.saturating_add(s.weight_bp),
+                .Short => short = short.saturating_add(s.weight_bp),
+                .Abstain => (),
+            },
+        }
+    }
+    if long > short {
+        .Enter { long_bp: long, short_bp: short, is_long: true }
+    } else if short > long {
+        .Enter { long_bp: long, short_bp: short, is_long: false }
+    } else {
+        .NoEntry
+    }
+}
+
+/// Conviction in bp of the winning spread over total weight, matching nt-grid
+/// `spread * 10000 / total` integer division. Zero when there is no spread.
+pub fn conviction_bp(long_bp: i64, short_bp: i64) -> i64 {
+    if long_bp < 0 || short_bp < 0 { return 0 }
+    let total = long_bp.saturating_add(short_bp)
+    if total <= 0 { return 0 }
+    let spread = if long_bp >= short_bp { long_bp - short_bp } else { short_bp - long_bp }
+    spread.saturating_mul(10_000) / total
+}

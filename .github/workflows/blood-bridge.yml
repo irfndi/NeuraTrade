@@ -1,0 +1,75 @@
+name: Blood bridge
+
+on:
+  pull_request:
+    paths: &blood-bridge-paths
+      - ".blood-version"
+      - ".dockerignore"
+      - ".zig-version"
+      - ".github/workflows/blood-bridge.yml"
+      - "Makefile"
+      - "blood/**"
+      - "packaging/neuratrade-cli.Dockerfile"
+      - "scripts/bench-blood-bridge.ts"
+      - "scripts/build-blood-cdylib.sh"
+      - "scripts/check-blood-bridge-abi.py"
+      - "scripts/check-blood-bridge-parity.ts"
+      - "scripts/check-blood-import-boundary.py"
+      - "scripts/install-blood-toolchain.sh"
+      - "scripts/blood-toolchain-pins.txt"
+      - "scripts/zig/SHA256SUMS"
+      - "scripts/zig/blood-cc-zig.sh"
+      - "scripts/zig/ensure-zig.sh"
+      - "services/neuratrade-cli-ts/alchemy.run.ts"
+      - "services/neuratrade-cli-ts/bun.lock"
+      - "services/neuratrade-cli-ts/bunfig.toml"
+      - "services/neuratrade-cli-ts/index.ts"
+      - "services/neuratrade-cli-ts/package.json"
+      - "services/neuratrade-cli-ts/test-setup.ts"
+      - "services/neuratrade-cli-ts/tsconfig.json"
+      - "services/neuratrade-cli-ts/src/blood/**"
+      - "services/neuratrade-cli-ts/src/scalping/indicators.ts"
+      - "services/neuratrade-cli-ts/tests/integration/blood-bridge.test.ts"
+  push:
+    branches: [main]
+    paths: *blood-bridge-paths
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  BUN_VERSION: "1.4.5"
+
+jobs:
+  parity-and-package:
+    name: Blood bridge parity and Docker smoke
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.2.2
+        with:
+          persist-credentials: false
+
+      - name: Install pinned Blood
+        run: scripts/install-blood-toolchain.sh
+
+      - name: Set up Bun
+        uses: oven-sh/setup-bun@ecf28ddc73e819eb6fa29df6b34ef8921c743461 # v2
+        with:
+          bun-version: ${{ env.BUN_VERSION }}
+
+      - name: Install TypeScript CLI dependencies
+        run: cd services/neuratrade-cli-ts && bun install --frozen-lockfile
+
+      - name: Check Blood package
+        run: make blood-check blood-test
+
+      - name: Run TypeScript-to-Blood parity check
+        run: make blood-bridge-parity
+
+      - name: Measure bridge boundary latency
+        run: make blood-bridge-bench
+
+      - name: Build Docker package and run bridge smoke
+        run: make blood-bridge-package

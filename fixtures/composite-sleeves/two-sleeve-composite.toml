@@ -1,0 +1,42 @@
+# Multi-sleeve composite fixture for nt_composite_sleeves integration tests.
+# Two gated sleeves (70/30) over a simulated paper connection; the harness
+# drives a bar sequence through `when` gates and asserts exact partitions,
+# idle-share conservation and per-sleeve/combined clamping.
+schema_version = 1
+id = "fixture-composite"
+name = "Two-Sleeve Composite Fixture"
+profile_version = "0.1.0"
+engine_version = ">=0.1.0 <1.0.0"
+connection = "simulated"
+risk_policy = "default-local-risk"
+mode = "paper"
+
+[capital]
+allocated_usdt = "1000.00"
+rebalance_hours = 24
+compound_profits = false
+
+[universe]
+symbols = ["BTC/USDT:USDT"]
+product_type = "X"
+timeframe = "15m"
+
+[strategy]
+family = "composite"
+
+[[strategy.steps]]
+name = "fast"
+family = "signal"
+template = "trendFollowing"
+allocation_pct = 70
+
+[[strategy.steps.when]]
+field = "adx"
+op = ">="
+value = 22
+
+[[strategy.steps]]
+name = "slow"
+family = "signal"
+template = "meanReversion"
+allocation_pct = 30

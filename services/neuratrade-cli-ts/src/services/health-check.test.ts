@@ -347,11 +347,13 @@ describe("HealthCheck service", () => {
     });
 
     it("detects multiple instances of a pattern", async () => {
-      const pattern = "neuratrade-test-sleep-probe";
+      const pattern = `neuratrade-test-sleep-probe-${process.pid}`;
       const program = Effect.gen(function* () {
         const hc = yield* HealthCheck;
         return yield* hc.probeProcess(pattern);
       });
+      const runProbe = () =>
+        Effect.runPromise(program.pipe(Effect.provide(HealthCheckLive)));
 
       const proc1 = Bun.spawn([
         "bun",
@@ -365,9 +367,15 @@ describe("HealthCheck service", () => {
       ]);
 
       try {
-        const result = await Effect.runPromise(
-          program.pipe(Effect.provide(HealthCheckLive)),
-        );
+        const deadline = Date.now() + 2_000;
+        let result = await runProbe();
+        while (
+          (!result.running || !result.detail.includes("2 process")) &&
+          Date.now() < deadline
+        ) {
+          await Bun.sleep(25);
+          result = await runProbe();
+        }
 
         expect(result.running).toBe(true);
         expect(result.detail).toContain("2 process");

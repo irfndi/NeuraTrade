@@ -132,8 +132,8 @@ describe("barrierHitRate", () => {
     }
   });
 
-  it("returns a hit rate inside [0,1] for arbitrary input", () => {
-    fc.assert(
+  it("returns a hit rate inside [0,1] for arbitrary input", async () => {
+    await fc.assert(
       fc.property(
         fc.array(fc.double({ min: 0.5, max: 1000, noNaN: true }), {
           minLength: 50,

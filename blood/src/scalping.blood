@@ -1,0 +1,1154 @@
+/// Pure scalping signal composition and exit decisions, ported as a shadow-only
+/// oracle. Indicator series are supplied as an explicit causal snapshot so this
+/// module does not duplicate the separately ported indicator math or perform IO.
+/// Optional TypeScript config knobs are resolved by the parity harness before
+/// they reach this module; the public inputs here are concrete effective values.
+namespace neuratrade.scalping
+
+@derive(Copy, Eq)
+pub enum Direction {
+    Buy
+    Sell
+    Hold
+}
+
+@derive(Copy, Eq)
+pub enum Strength {
+    Weak
+    Medium
+    Strong
+}
+
+@derive(Copy, Eq)
+pub enum PositionSide {
+    Long
+    Short
+}
+
+@derive(Copy, Eq)
+pub enum RegimeMode {
+    Trend
+    Reversion
+    Breakout
+}
+
+@derive(Copy, Eq)
+pub enum TrendSignalStyle {
+    Slope
+    Cross
+}
+
+@derive(Copy)
+pub struct Candle {
+    timestamp_ms: i64
+    open: f64
+    high: f64
+    low: f64
+    close: f64
+    volume: f64
+}
+
+@derive(Copy)
+pub struct OrderBook {
+    spread: f64
+    spread_percent: f64
+    bid_depth: f64
+    ask_depth: f64
+    imbalance: f64
+    mid_price: f64
+    timestamp_ms: i64
+}
+
+@derive(Copy)
+pub struct FundingRate {
+    funding_rate: f64
+    timestamp_ms: i64
+}
+
+pub struct ComposerWeights {
+    spread: f64
+    imbalance: f64
+    volatility: f64
+    trend: f64
+    liquidity: f64
+    rsi: f64
+    rsi_pullback: f64
+    ema_pullback: f64
+    regime: f64
+    funding: f64
+    connors_rsi2: f64
+}
+
+@derive(Copy)
+pub struct ComposerEnabled {
+    spread: bool
+    imbalance: bool
+    volatility: bool
+    trend: bool
+    liquidity: bool
+    rsi: bool
+    rsi_pullback: bool
+    ema_pullback: bool
+    regime: bool
+    funding: bool
+    connors_rsi2: bool
+}
+
+pub struct SymbolStatistics {
+    atr_14_pct: Option<f64>
+    atr_pct_median: Option<f64>
+    atr_pct_20: Option<f64>
+    atr_pct_80: Option<f64>
+    annualized_volatility: f64
+    adx_14: Option<f64>
+    is_trending: bool
+    volume_ratio: Option<f64>
+    sample_size: u64
+}
+
+pub struct ComposerThresholds {
+    spread_tight_pct: f64
+    spread_moderate_pct: f64
+    spread_wide_pct: f64
+    imbalance_weak: f64
+    imbalance_strong: f64
+    volatility_low_pct: f64
+    volatility_moderate_pct: f64
+    volatility_high_pct: f64
+    trend_weak_pct: f64
+    trend_strong_pct: f64
+    liquidity_medium: f64
+    liquidity_strong: f64
+    rsi_period: u64
+    rsi_oversold_strong: f64
+    rsi_oversold_medium: f64
+    rsi_overbought_medium: f64
+    rsi_overbought_strong: f64
+    adx_strong_trend: f64
+    adx_weak_trend: f64
+    adx_min: Option<f64>
+    atr_max_pct_of_price: f64
+    atr_min_pct_of_price: f64
+    bollinger_entry_max_pct: f64
+    bollinger_entry_min_pct: f64
+    min_confidence_spread: f64
+    regime_mode: RegimeMode
+    breakout_lookback: u64
+    breakout_volume_min_ratio: f64
+    breakout_adx_min: f64
+    trend_filter_fast_period: u64
+    trend_filter_slow_period: u64
+    trend_filter_period: u64
+    entry_rsi_long_threshold: f64
+    entry_rsi_short_threshold: f64
+    funding_bias_threshold: f64
+    use_funding: bool
+    volume_min_ratio: f64
+    volume_lookback: u64
+    min_confluence: u64
+    min_category_confluence: u64
+    entry_candle_confirm: bool
+    momentum_confirm_bars: u64
+    directional_only: bool
+    rsi_follow_trend: bool
+    strict_agreement: bool
+    max_spread_pct: f64
+    min_liquidity: f64
+    session_start_minutes: i64
+    session_end_minutes: i64
+    min_efficiency_ratio: f64
+    use_adaptive_market_filters: bool
+    trend_signal_style: TrendSignalStyle
+    trend_fast_period: u64
+    trend_slow_period: u64
+    symbol_stats: Option<SymbolStatistics>
+}
+
+pub struct ComposerConfig {
+    weights: ComposerWeights
+    thresholds: ComposerThresholds
+    enabled: ComposerEnabled
+    has_enabled: bool
+}
+
+@derive(Copy)
+pub struct BollingerPosition {
+    upper: f64
+    middle: f64
+    lower: f64
+    percent_b: f64
+}
+
+@derive(Copy)
+pub struct AdxPoint {
+    adx: f64
+    plus_di: f64
+    minus_di: f64
+}
+
+pub struct IndicatorSnapshot {
+    volatility: Option<f64>
+    trend_fast: Option<f64>
+    trend_slow: Option<f64>
+    trend_fast_prev: Option<f64>
+    trend_slow_prev: Option<f64>
+    rsi: Option<f64>
+    rsi_previous: Vec<f64>
+    rsi2: Option<f64>
+    trend_filter_sma: Option<f64>
+    adx: Option<AdxPoint>
+    atr: Option<f64>
+    bollinger: Option<BollingerPosition>
+    volume_ratio: Option<f64>
+    higher_timeframe: Option<bool>
+}
+
+pub struct SignalComponent {
+    name: str
+    description: str
+    value: f64
+    signal: Direction
+    strength: Strength
+    weight: f64
+}
+
+pub struct Attribution {
+    name: str
+    weight: f64
+}
+
+pub struct SignalDecision {
+    exchange: str
+    symbol: str
+    direction: Direction
+    confidence: f64
+    components: Vec<SignalComponent>
+    attribution: Vec<Attribution>
+    microstructure: OrderBook
+    timeframe: str
+    candle_count: u64
+}
+
+@derive(Copy)
+pub struct ExitLevels {
+    stop_loss: f64
+    take_profit: f64
+    scale_out_price: Option<f64>
+}
+
+pub struct ExitOptions {
+    side: PositionSide
+    entry_price: f64
+    atr: Option<f64>
+    candles: Vec<Candle>
+    use_atr: bool
+    atr_stop_multiplier: f64
+    atr_risk_reward: f64
+    stop_loss_pct: f64
+    take_profit_pct: f64
+    scale_out_atr: f64
+    volatility_lookback: u64
+    volatility_low_pct: f64
+    volatility_high_pct: f64
+    volatility_low_factor: f64
+    volatility_high_factor: f64
+    symbol_stats: Option<SymbolStatistics>
+    use_adaptive_stops: bool
+    adaptive_stop_atr_multiplier: f64
+    adaptive_risk_reward: f64
+}
+
+priv fn option_or(value: Option<f64>, fallback: f64) -> f64 {
+    value ?? fallback
+}
+
+priv fn direction_sign(direction: Direction) -> f64 {
+    match direction {
+        .Buy => 1.0
+        .Sell => -1.0
+        .Hold => 0.0
+    }
+}
+
+priv fn strength_value(strength: Strength) -> f64 {
+    match strength {
+        .Strong => 0.9
+        .Medium => 0.6
+        .Weak => 0.3
+    }
+}
+
+pub fn validate_weights(weights: ComposerWeights) -> bool {
+    let sum = weights.spread + weights.imbalance + weights.volatility + weights.trend + weights.liquidity + weights.rsi + weights.rsi_pullback + weights.ema_pullback + weights.regime + weights.funding + weights.connors_rsi2
+    std.f64.abs(sum - 1.0) <= 0.001
+}
+
+priv fn apply_enabled_weights(config: ComposerConfig) -> ComposerConfig {
+    if !config.has_enabled { return config }
+    let weights = config.weights
+    if !config.enabled.spread { weights.spread = 0.0 }
+    if !config.enabled.imbalance { weights.imbalance = 0.0 }
+    if !config.enabled.volatility { weights.volatility = 0.0 }
+    if !config.enabled.trend { weights.trend = 0.0 }
+    if !config.enabled.liquidity { weights.liquidity = 0.0 }
+    if !config.enabled.rsi { weights.rsi = 0.0 }
+    if !config.enabled.rsi_pullback { weights.rsi_pullback = 0.0 }
+    if !config.enabled.ema_pullback { weights.ema_pullback = 0.0 }
+    if !config.enabled.regime { weights.regime = 0.0 }
+    if !config.enabled.funding { weights.funding = 0.0 }
+    if !config.enabled.connors_rsi2 { weights.connors_rsi2 = 0.0 }
+    let active_sum = weights.spread + weights.imbalance + weights.volatility + weights.trend + weights.liquidity + weights.rsi + weights.rsi_pullback + weights.ema_pullback + weights.regime + weights.funding + weights.connors_rsi2
+    if active_sum > 0.0 {
+        weights.spread /= active_sum
+        weights.imbalance /= active_sum
+        weights.volatility /= active_sum
+        weights.trend /= active_sum
+        weights.liquidity /= active_sum
+        weights.rsi /= active_sum
+        weights.rsi_pullback /= active_sum
+        weights.ema_pullback /= active_sum
+        weights.regime /= active_sum
+        weights.funding /= active_sum
+        weights.connors_rsi2 /= active_sum
+    }
+    ComposerConfig { weights: weights, thresholds: config.thresholds.clone(), enabled: config.enabled, has_enabled: config.has_enabled }
+}
+
+priv fn without_order_book_weights(config: ComposerConfig) -> ComposerConfig {
+    let weights = config.weights
+    weights.spread = 0.0
+    weights.imbalance = 0.0
+    weights.liquidity = 0.0
+    let active_sum = weights.volatility + weights.trend + weights.rsi + weights.connors_rsi2 + weights.rsi_pullback + weights.ema_pullback + weights.regime + weights.funding
+    if active_sum <= 0.0 { return config }
+    weights.volatility /= active_sum
+    weights.trend /= active_sum
+    weights.rsi /= active_sum
+    weights.connors_rsi2 /= active_sum
+    weights.rsi_pullback /= active_sum
+    weights.ema_pullback /= active_sum
+    weights.regime /= active_sum
+    weights.funding /= active_sum
+    let enabled = config.enabled
+    enabled.spread = false
+    enabled.imbalance = false
+    enabled.liquidity = false
+    ComposerConfig { weights: weights, thresholds: config.thresholds.clone(), enabled: enabled, has_enabled: config.has_enabled }
+}
+
+priv fn component_enabled(config: ComposerConfig, name: str) -> bool {
+    if !config.has_enabled { return true }
+    match name {
+        "spread" => config.enabled.spread
+        "imbalance" => config.enabled.imbalance
+        "volatility" => config.enabled.volatility
+        "trend" => config.enabled.trend
+        "liquidity" => config.enabled.liquidity
+        "rsi" => config.enabled.rsi
+        "rsiPullback" => config.enabled.rsi_pullback
+        "emaPullback" => config.enabled.ema_pullback
+        "regime" => config.enabled.regime
+        "funding" => config.enabled.funding
+        "connorsRsi2" => config.enabled.connors_rsi2
+        _ => true
+    }
+}
+
+priv fn make_component(move name: str, move description: str, value: f64, signal: Direction, strength: Strength, weight: f64) -> SignalComponent {
+    SignalComponent { name: name, description: description, value: value, signal: signal, strength: strength, weight: weight }
+}
+
+pub fn build_spread_component(ob: OrderBook, weight: f64, thresholds: ComposerThresholds) -> SignalComponent {
+    let spread_pct = ob.spread_percent
+    let signal = Direction.Hold
+    let strength = Strength.Weak
+    if spread_pct < thresholds.spread_tight_pct {
+        signal = Direction.Buy
+        strength = Strength.Medium
+    } else if spread_pct < thresholds.spread_moderate_pct {
+        signal = Direction.Hold
+        strength = Strength.Weak
+    } else if spread_pct < thresholds.spread_wide_pct {
+        signal = Direction.Hold
+        strength = Strength.Weak
+    } else {
+        signal = Direction.Sell
+        strength = Strength.Weak
+    }
+    make_component("spread", "Bid-ask spread as a percentage of mid price", spread_pct, signal, strength, weight)
+}
+
+pub fn build_imbalance_component(ob: OrderBook, weight: f64, thresholds: ComposerThresholds) -> SignalComponent {
+    let imbalance = ob.imbalance
+    let signal = Direction.Hold
+    let strength = Strength.Weak
+    if imbalance > thresholds.imbalance_strong {
+        signal = Direction.Buy
+        strength = Strength.Strong
+    } else if imbalance > thresholds.imbalance_weak {
+        signal = Direction.Buy
+        strength = Strength.Medium
+    } else if imbalance < -thresholds.imbalance_strong {
+        signal = Direction.Sell
+        strength = Strength.Strong
+    } else if imbalance < -thresholds.imbalance_weak {
+        signal = Direction.Sell
+        strength = Strength.Medium
+    }
+    make_component("imbalance", "Order book bid/ask depth imbalance", imbalance, signal, strength, weight)
+}
+
+pub fn build_volatility_component(snapshot: IndicatorSnapshot, weight: f64, thresholds: ComposerThresholds) -> Option<SignalComponent> {
+    let .Some(volatility) = snapshot.volatility else { return .None }
+    let signal = Direction.Hold
+    let strength = Strength.Weak
+    if volatility < thresholds.volatility_low_pct {
+        signal = Direction.Hold
+        strength = Strength.Weak
+    } else if volatility < thresholds.volatility_moderate_pct {
+        signal = Direction.Buy
+        strength = Strength.Medium
+    } else if volatility < thresholds.volatility_high_pct {
+        signal = Direction.Hold
+        strength = Strength.Medium
+    } else {
+        signal = Direction.Sell
+        strength = Strength.Strong
+    }
+    .Some(make_component("volatility", "Absolute close-to-close price change", volatility, signal, strength, weight))
+}
+
+pub fn passes_volatility_filter(component: SignalComponent, thresholds: ComposerThresholds) -> bool {
+    component.value >= thresholds.volatility_low_pct && component.value <= thresholds.volatility_high_pct
+}
+
+pub fn build_trend_component(candles: Vec<Candle>, snapshot: IndicatorSnapshot, weight: f64, thresholds: ComposerThresholds) -> Option<SignalComponent> {
+    if candles.len() < std.num.max(thresholds.trend_fast_period, thresholds.trend_slow_period) + 2 { return .None }
+    let .Some(last_fast) = snapshot.trend_fast else { return .None }
+    let .Some(last_slow) = snapshot.trend_slow else { return .None }
+    let .Some(prev_fast) = snapshot.trend_fast_prev else { return .None }
+    let .Some(prev_slow) = snapshot.trend_slow_prev else { return .None }
+    if last_slow == 0.0 { return .None }
+    let diff = (last_fast - last_slow) / last_slow
+    let signal = Direction.Hold
+    let strength = Strength.Weak
+    if thresholds.trend_signal_style == .Cross {
+        let was_above = prev_fast > prev_slow
+        let is_above = last_fast > last_slow
+        if !was_above && is_above {
+            signal = Direction.Buy
+            strength = Strength.Strong
+        } else if was_above && !is_above {
+            signal = Direction.Sell
+            strength = Strength.Strong
+        }
+    } else {
+        if diff >= thresholds.trend_strong_pct {
+            signal = Direction.Buy
+            strength = Strength.Strong
+        } else if diff >= thresholds.trend_weak_pct {
+            signal = Direction.Buy
+            strength = Strength.Medium
+        } else if diff <= -thresholds.trend_strong_pct {
+            signal = Direction.Sell
+            strength = Strength.Strong
+        } else if diff <= -thresholds.trend_weak_pct {
+            signal = Direction.Sell
+            strength = Strength.Medium
+        }
+    }
+    let description = if thresholds.trend_signal_style == .Cross {
+        "EMA ${thresholds.trend_fast_period} vs EMA ${thresholds.trend_slow_period} crossover"
+    } else {
+        "EMA ${thresholds.trend_fast_period} vs EMA ${thresholds.trend_slow_period} slope"
+    }
+    .Some(make_component("trend", description, diff, signal, strength, weight))
+}
+
+pub fn build_liquidity_component(ob: OrderBook, weight: f64, thresholds: ComposerThresholds) -> SignalComponent {
+    let liquidity = ob.bid_depth + ob.ask_depth
+    let signal = Direction.Hold
+    let strength = Strength.Weak
+    if liquidity > thresholds.liquidity_strong {
+        signal = Direction.Buy
+        strength = Strength.Strong
+    } else if liquidity > thresholds.liquidity_medium {
+        signal = Direction.Buy
+        strength = Strength.Medium
+    }
+    make_component("liquidity", "Combined bid + ask depth near mid price", liquidity, signal, strength, weight)
+}
+
+pub fn passes_liquidity_filter(component: SignalComponent, thresholds: ComposerThresholds) -> bool {
+    component.value >= thresholds.liquidity_medium
+}
+
+pub fn build_rsi_component(candles: Vec<Candle>, snapshot: IndicatorSnapshot, weight: f64, thresholds: ComposerThresholds) -> Option<SignalComponent> {
+    if candles.len() < thresholds.rsi_period + 1 { return .None }
+    let .Some(rsi) = snapshot.rsi else { return .None }
+    let follow_trend = thresholds.rsi_follow_trend && thresholds.regime_mode == .Trend
+    let signal = Direction.Hold
+    let strength = Strength.Weak
+    if follow_trend {
+        if rsi > thresholds.rsi_overbought_strong {
+            signal = Direction.Sell
+            strength = Strength.Strong
+        } else if rsi > thresholds.rsi_overbought_medium {
+            signal = Direction.Sell
+            strength = Strength.Medium
+        } else if rsi < thresholds.rsi_oversold_strong {
+            signal = Direction.Buy
+            strength = Strength.Strong
+        } else if rsi < thresholds.rsi_oversold_medium {
+            signal = Direction.Buy
+            strength = Strength.Medium
+        } else if rsi >= 50.0 {
+            signal = Direction.Buy
+            strength = Strength.Weak
+        } else {
+            signal = Direction.Sell
+            strength = Strength.Weak
+        }
+    } else {
+        if rsi < thresholds.rsi_oversold_strong {
+            signal = Direction.Buy
+            strength = Strength.Strong
+        } else if rsi < thresholds.rsi_oversold_medium {
+            signal = Direction.Buy
+            strength = Strength.Medium
+        } else if rsi > thresholds.rsi_overbought_strong {
+            signal = Direction.Sell
+            strength = Strength.Strong
+        } else if rsi > thresholds.rsi_overbought_medium {
+            signal = Direction.Sell
+            strength = Strength.Medium
+        }
+    }
+    let description = if follow_trend {
+        "${thresholds.rsi_period}-period RSI confirming trend direction"
+    } else {
+        "${thresholds.rsi_period}-period Relative Strength Index"
+    }
+    .Some(make_component("rsi", description, rsi, signal, strength, weight))
+}
+
+pub fn build_connors_rsi2_component(candles: Vec<Candle>, snapshot: IndicatorSnapshot, weight: f64, thresholds: ComposerThresholds) -> Option<SignalComponent> {
+    if weight <= 0.0 { return .None }
+    let min_length = std.num.max(thresholds.trend_filter_period, 3)
+    if candles.len() < min_length { return .None }
+    let .Some(rsi) = snapshot.rsi2 else { return .None }
+    let .Some(last_sma) = snapshot.trend_filter_sma else { return .None }
+    if last_sma == 0.0 { return .None }
+    let last_close = candles[candles.len() - 1].close
+    let signal = Direction.Hold
+    let strength = Strength.Weak
+    if last_close > last_sma && rsi < thresholds.entry_rsi_long_threshold {
+        signal = Direction.Buy
+        strength = if rsi < 5.0 { Strength.Strong } else { Strength.Medium }
+    } else if last_close < last_sma && rsi > thresholds.entry_rsi_short_threshold {
+        signal = Direction.Sell
+        strength = if rsi > 95.0 { Strength.Strong } else { Strength.Medium }
+    }
+    if signal == .Hold { return .None }
+    .Some(make_component("connorsRsi2", "Larry Connors RSI(2) mean reversion with ${thresholds.trend_filter_period}-period SMA trend filter", rsi, signal, strength, weight))
+}
+
+pub fn build_rsi_pullback_component(candles: Vec<Candle>, snapshot: IndicatorSnapshot, weight: f64, thresholds: ComposerThresholds) -> Option<SignalComponent> {
+    if weight <= 0.0 || candles.len() < std.num.max(20, thresholds.rsi_period + 1) { return .None }
+    if candles.len() < std.num.max(thresholds.trend_fast_period, thresholds.trend_slow_period) + 2 { return .None }
+    let .Some(rsi) = snapshot.rsi else { return .None }
+    let .Some(last_fast) = snapshot.trend_fast else { return .None }
+    let .Some(last_slow) = snapshot.trend_slow else { return .None }
+    if snapshot.rsi_previous.len() < 5 { return .None }
+    let is_uptrend = last_fast > last_slow
+    let is_downtrend = last_fast < last_slow
+    let had_high = snapshot.rsi_previous[0] >= 55.0 || snapshot.rsi_previous[1] >= 55.0 || snapshot.rsi_previous[2] >= 55.0 || snapshot.rsi_previous[3] >= 55.0 || snapshot.rsi_previous[4] >= 55.0
+    let had_low = snapshot.rsi_previous[0] <= 45.0 || snapshot.rsi_previous[1] <= 45.0 || snapshot.rsi_previous[2] <= 45.0 || snapshot.rsi_previous[3] <= 45.0 || snapshot.rsi_previous[4] <= 45.0
+    let signal = Direction.Hold
+    let strength = Strength.Weak
+    if is_uptrend && rsi >= 40.0 && rsi <= 50.0 && had_high {
+        signal = Direction.Buy
+        strength = if rsi < 45.0 { Strength.Strong } else { Strength.Medium }
+    } else if is_downtrend && rsi >= 50.0 && rsi <= 60.0 && had_low {
+        signal = Direction.Sell
+        strength = if rsi > 55.0 { Strength.Strong } else { Strength.Medium }
+    }
+    if signal == .Hold { return .None }
+    .Some(make_component("rsiPullback", "RSI pullback inside EMA trend", rsi, signal, strength, weight))
+}
+
+pub fn build_ema_pullback_component(candles: Vec<Candle>, snapshot: IndicatorSnapshot, weight: f64, thresholds: ComposerThresholds) -> Option<SignalComponent> {
+    if weight <= 0.0 || candles.len() < 5 { return .None }
+    if candles.len() < std.num.max(thresholds.trend_fast_period, thresholds.trend_slow_period) + 2 { return .None }
+    let .Some(last_fast) = snapshot.trend_fast else { return .None }
+    let .Some(last_slow) = snapshot.trend_slow else { return .None }
+    let .Some(prev_fast) = snapshot.trend_fast_prev else { return .None }
+    let prev_close = candles[candles.len() - 2].close
+    let last_close = candles[candles.len() - 1].close
+    let is_uptrend = last_fast > last_slow
+    let is_downtrend = last_fast < last_slow
+    let signal = Direction.Hold
+    let strength = Strength.Weak
+    if is_uptrend && prev_close > prev_fast && last_close <= last_fast && last_close > last_slow {
+        signal = Direction.Buy
+        strength = if last_close > (last_fast + last_slow) / 2.0 { Strength.Medium } else { Strength.Strong }
+    } else if is_downtrend && prev_close < prev_fast && last_close >= last_fast && last_close < last_slow {
+        signal = Direction.Sell
+        strength = if last_close < (last_fast + last_slow) / 2.0 { Strength.Medium } else { Strength.Strong }
+    }
+    if signal == .Hold { return .None }
+    let distance = std.f64.abs(last_close - last_fast) / last_fast
+    .Some(make_component("emaPullback", "Price pullback to fast EMA inside trend", distance, signal, strength, weight))
+}
+
+priv fn higher_timeframe_trend(snapshot: IndicatorSnapshot) -> Option<bool> {
+    snapshot.higher_timeframe
+}
+
+priv fn passes_volume_filter(candles: Vec<Candle>, thresholds: ComposerThresholds) -> bool {
+    if thresholds.volume_min_ratio <= 0.0 { return true }
+    let lookback = thresholds.volume_lookback
+    if candles.len() < lookback + 1 { return true }
+    let current = candles[candles.len() - 1].volume
+    let total = 0.0
+    let start = candles.len() - lookback - 1
+    for i in start..(candles.len() - 1) { total += candles[i].volume }
+    let avg_volume = total / lookback.to_f64()
+    if avg_volume <= 0.0 { return true }
+    current >= avg_volume * thresholds.volume_min_ratio
+}
+
+priv fn passes_spread_liquidity_filter(ob: OrderBook, thresholds: ComposerThresholds) -> bool {
+    if thresholds.max_spread_pct > 0.0 && ob.spread_percent > thresholds.max_spread_pct { return false }
+    if thresholds.min_liquidity > 0.0 && ob.bid_depth + ob.ask_depth < thresholds.min_liquidity { return false }
+    true
+}
+
+priv fn passes_session_filter(candles: Vec<Candle>, thresholds: ComposerThresholds) -> bool {
+    if thresholds.session_start_minutes < 0 || thresholds.session_end_minutes < 0 { return true }
+    let day_ms: i64 = 86_400_000
+    let timestamp = candles[candles.len() - 1].timestamp_ms
+    let ms = timestamp % day_ms
+    if ms < 0 { ms += day_ms }
+    let mins = ms / 60_000
+    let start = thresholds.session_start_minutes
+    let end = thresholds.session_end_minutes
+    if start <= end { mins >= start && mins <= end } else { mins >= start || mins <= end }
+}
+
+priv fn passes_atr_filter(candles: Vec<Candle>, snapshot: IndicatorSnapshot, thresholds: ComposerThresholds) -> bool {
+    let adaptive = thresholds.use_adaptive_market_filters && thresholds.symbol_stats is .Some(_)
+    let max_pct = if adaptive {
+        match thresholds.symbol_stats {
+            .Some(stats) => stats.atr_pct_80 ?? 0.0
+            .None => 0.0
+        }
+    } else { thresholds.atr_max_pct_of_price }
+    let min_pct = if adaptive {
+        match thresholds.symbol_stats {
+            .Some(stats) => stats.atr_pct_20 ?? 0.0
+            .None => 0.0
+        }
+    } else { thresholds.atr_min_pct_of_price }
+    if !(max_pct > 0.0) && !(min_pct > 0.0) { return true }
+    let .Some(atr) = snapshot.atr else { return true }
+    let close = candles[candles.len() - 1].close
+    if close <= 0.0 { return true }
+    let atr_pct = atr / close
+    if max_pct > 0.0 && atr_pct > max_pct { return false }
+    if min_pct > 0.0 && atr_pct < min_pct { return false }
+    true
+}
+
+priv fn passes_adx_filter(candles: Vec<Candle>, snapshot: IndicatorSnapshot, thresholds: ComposerThresholds) -> bool {
+    let min_adx = thresholds.adx_min ?? 0.0
+    if min_adx <= 0.0 { return true }
+    if candles.len() < 28 { return false }
+    let .Some(point) = snapshot.adx else { return false }
+    point.adx >= min_adx
+}
+
+priv fn passes_efficiency_ratio_filter(candles: Vec<Candle>, thresholds: ComposerThresholds) -> bool {
+    if thresholds.min_efficiency_ratio <= 0.0 { return true }
+    let lookback: u64 = 14
+    if candles.len() < lookback + 1 { return false }
+    let start_index = candles.len() - lookback - 1
+    let net_change = std.f64.abs(candles[candles.len() - 1].close - candles[start_index].close)
+    let total_move = 0.0
+    for i in (start_index + 1)..candles.len() {
+        total_move += std.f64.abs(candles[i].close - candles[i - 1].close)
+    }
+    if total_move <= 0.0 { return false }
+    net_change / total_move >= thresholds.min_efficiency_ratio
+}
+
+priv fn passes_bollinger_middle_filter(snapshot: IndicatorSnapshot, thresholds: ComposerThresholds) -> bool {
+    let min_pct = thresholds.bollinger_entry_min_pct
+    let max_pct = thresholds.bollinger_entry_max_pct
+    if min_pct >= max_pct { return true }
+    let .Some(bb) = snapshot.bollinger else { return true }
+    !(bb.percent_b > min_pct && bb.percent_b < max_pct)
+}
+
+pub fn passes_market_filters(candles: Vec<Candle>, ob: OrderBook, snapshot: IndicatorSnapshot, thresholds: ComposerThresholds) -> bool {
+    if !passes_volume_filter(candles, thresholds) { return false }
+    if !passes_spread_liquidity_filter(ob, thresholds) { return false }
+    if !passes_session_filter(candles, thresholds) { return false }
+    if !passes_atr_filter(candles, snapshot, thresholds) { return false }
+    if !passes_adx_filter(candles, snapshot, thresholds) { return false }
+    if !passes_efficiency_ratio_filter(candles, thresholds) { return false }
+    if !passes_bollinger_middle_filter(snapshot, thresholds) { return false }
+    true
+}
+
+priv fn passes_di_filter(candles: Vec<Candle>, direction: Direction, snapshot: IndicatorSnapshot, thresholds: ComposerThresholds) -> bool {
+    let min_adx = thresholds.adx_min ?? 0.0
+    if min_adx <= 0.0 { return true }
+    if candles.len() < 28 { return false }
+    let .Some(point) = snapshot.adx else { return false }
+    if direction == .Buy { return point.plus_di > point.minus_di }
+    if direction == .Sell { return point.minus_di > point.plus_di }
+    true
+}
+
+priv fn passes_higher_timeframe_trend_filter(direction: Direction, snapshot: IndicatorSnapshot, thresholds: ComposerThresholds) -> bool {
+    if thresholds.trend_filter_fast_period <= 0 || thresholds.trend_filter_slow_period <= 0 { return true }
+    match higher_timeframe_trend(snapshot) {
+        .Some(trend) => {
+            if direction == .Buy { trend } else if direction == .Sell { !trend } else { true }
+        }
+        .None => true
+    }
+}
+
+pub fn passes_directional_market_filter(candles: Vec<Candle>, direction: Direction, snapshot: IndicatorSnapshot, thresholds: ComposerThresholds) -> bool {
+    if direction == .Hold { return true }
+    if !passes_di_filter(candles, direction, snapshot, thresholds) { return false }
+    if !passes_higher_timeframe_trend_filter(direction, snapshot, thresholds) { return false }
+    true
+}
+
+@derive(Copy)
+priv struct RegimeSignal {
+    signal: Direction
+    strength: Strength
+    volume_ratio: Option<f64>
+}
+
+priv fn resolve_reversion_regime(percent_b: f64, plus_di: f64, minus_di: f64, adx: f64, allow_long: bool, allow_short: bool, thresholds: ComposerThresholds) -> RegimeSignal {
+    if percent_b <= thresholds.bollinger_entry_min_pct && plus_di >= minus_di && allow_long {
+        return RegimeSignal { signal: Direction.Buy, strength: if adx > thresholds.adx_strong_trend { Strength.Strong } else { Strength.Medium }, volume_ratio: .None }
+    }
+    if percent_b >= thresholds.bollinger_entry_max_pct && minus_di >= plus_di && allow_short {
+        return RegimeSignal { signal: Direction.Sell, strength: if adx > thresholds.adx_strong_trend { Strength.Strong } else { Strength.Medium }, volume_ratio: .None }
+    }
+    RegimeSignal { signal: Direction.Hold, strength: Strength.Weak, volume_ratio: .None }
+}
+
+priv fn resolve_breakout_regime(candles: Vec<Candle>, adx: f64, allow_long: bool, allow_short: bool, thresholds: ComposerThresholds, snapshot: IndicatorSnapshot) -> RegimeSignal {
+    let lookback = thresholds.breakout_lookback
+    if candles.len() < lookback + 2 {
+        return RegimeSignal { signal: Direction.Hold, strength: Strength.Weak, volume_ratio: .None }
+    }
+    let current = candles[candles.len() - 1]
+    // A zero lookback is an empty TypeScript slice: Math.max/min over it are -/+ Infinity.
+    let highest_high = -std.f64.INFINITY
+    let lowest_low = std.f64.INFINITY
+    if lookback > 0 {
+        highest_high = candles[candles.len() - lookback - 1].high
+        lowest_low = candles[candles.len() - lookback - 1].low
+        for i in (candles.len() - lookback)..(candles.len() - 1) {
+            if candles[i].high > highest_high { highest_high = candles[i].high }
+            if candles[i].low < lowest_low { lowest_low = candles[i].low }
+        }
+    }
+    let volume_ratio = snapshot.volume_ratio
+    let strong = adx > thresholds.adx_strong_trend && volume_ratio is .Some(_) && (volume_ratio ?? 0.0) > 1.5
+    if adx >= thresholds.breakout_adx_min && volume_ratio is .Some(_) && (volume_ratio ?? 0.0) >= thresholds.breakout_volume_min_ratio {
+        if current.close > highest_high && allow_long {
+            return RegimeSignal { signal: Direction.Buy, strength: if strong { Strength.Strong } else { Strength.Medium }, volume_ratio: volume_ratio }
+        }
+        if current.close < lowest_low && allow_short {
+            return RegimeSignal { signal: Direction.Sell, strength: if strong { Strength.Strong } else { Strength.Medium }, volume_ratio: volume_ratio }
+        }
+    }
+    RegimeSignal { signal: Direction.Hold, strength: Strength.Weak, volume_ratio: volume_ratio }
+}
+
+priv fn resolve_trend_regime(adx: f64, plus_di: f64, minus_di: f64, percent_b: f64, allow_long: bool, allow_short: bool, thresholds: ComposerThresholds) -> RegimeSignal {
+    let min_adx = thresholds.adx_min ?? thresholds.adx_weak_trend
+    if adx > min_adx && allow_long && plus_di > minus_di && percent_b >= thresholds.bollinger_entry_min_pct {
+        return RegimeSignal { signal: Direction.Buy, strength: if adx > thresholds.adx_strong_trend { Strength.Strong } else { Strength.Medium }, volume_ratio: .None }
+    }
+    if adx > min_adx && allow_short && minus_di > plus_di && percent_b <= thresholds.bollinger_entry_max_pct {
+        return RegimeSignal { signal: Direction.Sell, strength: if adx > thresholds.adx_strong_trend { Strength.Strong } else { Strength.Medium }, volume_ratio: .None }
+    }
+    RegimeSignal { signal: Direction.Hold, strength: Strength.Weak, volume_ratio: .None }
+}
+
+pub fn build_regime_component(candles: Vec<Candle>, snapshot: IndicatorSnapshot, weight: f64, thresholds: ComposerThresholds) -> Option<SignalComponent> {
+    if candles.len() < 30 { return .None }
+    let .Some(point) = snapshot.adx else { return .None }
+    let .Some(atr) = snapshot.atr else { return .None }
+    let .Some(bb) = snapshot.bollinger else { return .None }
+    let close = candles[candles.len() - 1].close
+    let atr_pct = if close > 0.0 { atr / close } else { 0.0 }
+    if thresholds.atr_max_pct_of_price > 0.0 && atr_pct > thresholds.atr_max_pct_of_price {
+        return .Some(make_component("regime", "Volatility regime filter", atr_pct, Direction.Hold, Strength.Strong, weight))
+    }
+    if bb.percent_b > thresholds.bollinger_entry_min_pct && bb.percent_b < thresholds.bollinger_entry_max_pct {
+        return .Some(make_component("regime", "Bollinger band position filter", bb.percent_b, Direction.Hold, Strength.Medium, weight))
+    }
+    let higher_trend = higher_timeframe_trend(snapshot)
+    let allow_long = higher_trend is .None || higher_trend == .Some(true)
+    let allow_short = higher_trend is .None || higher_trend == .Some(false)
+    let resolved = if thresholds.regime_mode == .Reversion {
+        resolve_reversion_regime(bb.percent_b, point.plus_di, point.minus_di, point.adx, allow_long, allow_short, thresholds)
+    } else if thresholds.regime_mode == .Breakout {
+        resolve_breakout_regime(candles, point.adx, allow_long, allow_short, thresholds, snapshot)
+    } else {
+        resolve_trend_regime(point.adx, point.plus_di, point.minus_di, bb.percent_b, allow_long, allow_short, thresholds)
+    }
+    let description = if thresholds.regime_mode == .Reversion {
+        "Bollinger band mean-reversion regime + higher-timeframe trend filter"
+    } else if thresholds.regime_mode == .Breakout {
+        "Volume-confirmed breakout regime + higher-timeframe trend filter"
+    } else {
+        "ADX trend strength + Bollinger direction + higher-timeframe trend filter"
+    }
+    let value = if thresholds.regime_mode == .Breakout { resolved.volume_ratio ?? point.adx } else { point.adx }
+    .Some(make_component("regime", description, value, resolved.signal, resolved.strength, weight))
+}
+
+pub fn build_funding_component(candles: Vec<Candle>, funding_rates: Vec<FundingRate>, weight: f64, thresholds: ComposerThresholds) -> Option<SignalComponent> {
+    if weight <= 0.0 || !thresholds.use_funding { return .None }
+    if funding_rates.len() == 0 || candles.len() == 0 { return .None }
+    let threshold = thresholds.funding_bias_threshold
+    if threshold <= 0.0 { return .None }
+    let last_time = candles[candles.len() - 1].timestamp_ms
+    let latest_rate = 0.0
+    let latest_time: i64 = -1
+    let found = false
+    for rate in funding_rates {
+        if rate.timestamp_ms <= last_time && (!found || rate.timestamp_ms > latest_time) {
+            latest_rate = rate.funding_rate
+            latest_time = rate.timestamp_ms
+            found = true
+        }
+    }
+    if !found { return .None }
+    if std.f64.abs(latest_rate) <= threshold { return .None }
+    let signal = if latest_rate > threshold { Direction.Sell } else { Direction.Buy }
+    let strength = if std.f64.abs(latest_rate) > 3.0 * threshold { Strength.Strong } else { Strength.Medium }
+    .Some(make_component("funding", "Perpetual futures funding-rate contrarian bias", latest_rate, signal, strength, weight))
+}
+
+priv fn is_directional_component(name: str) -> bool {
+    name == "trend" || name == "rsi" || name == "connorsRsi2" || name == "rsiPullback" || name == "emaPullback" || name == "regime"
+}
+
+priv fn component_category(name: str) -> u8 {
+    if name == "rsiPullback" || name == "emaPullback" { return 1 }
+    if name == "trend" || name == "imbalance" || name == "spread" || name == "liquidity" { return 2 }
+    if name == "rsi" || name == "connorsRsi2" || name == "volatility" || name == "regime" || name == "funding" { return 3 }
+    0
+}
+
+@derive(Copy)
+priv struct DirectionVote {
+    direction: Direction
+    confidence: f64
+}
+
+priv fn aggregate_direction(components: Vec<SignalComponent>, directional_only: bool, min_confidence_spread: f64) -> Option<DirectionVote> {
+    let buy_score = 0.0
+    let sell_score = 0.0
+    let total_weight = 0.0
+    let count: u64 = 0
+    for component in components {
+        if directional_only && !is_directional_component(component.name) { continue }
+        count += 1
+        total_weight += component.weight
+        let value = component.weight * strength_value(component.strength)
+        if component.signal == .Buy { buy_score += value }
+        else if component.signal == .Sell { sell_score += value }
+    }
+    if count == 0 { return .None }
+    let buy_confidence = if total_weight > 0.0 { buy_score / total_weight } else { 0.0 }
+    let sell_confidence = if total_weight > 0.0 { sell_score / total_weight } else { 0.0 }
+    if buy_confidence - sell_confidence >= min_confidence_spread {
+        return .Some(DirectionVote { direction: Direction.Buy, confidence: buy_confidence })
+    }
+    if sell_confidence - buy_confidence >= min_confidence_spread {
+        return .Some(DirectionVote { direction: Direction.Sell, confidence: sell_confidence })
+    }
+    .Some(DirectionVote { direction: Direction.Hold, confidence: std.f64.maximum(buy_confidence, sell_confidence) })
+}
+
+priv fn validate_signal_components(candles: Vec<Candle>, components: Vec<SignalComponent>, snapshot: IndicatorSnapshot, thresholds: ComposerThresholds) -> Option<DirectionVote> {
+    if components.len() == 0 { return .None }
+    let .Some(vote) = aggregate_direction(components, thresholds.directional_only, thresholds.min_confidence_spread) else { return .None }
+    if thresholds.strict_agreement {
+        for component in components {
+            if thresholds.directional_only && !is_directional_component(component.name) { continue }
+            if component.signal != vote.direction && component.signal != .Hold { return .None }
+        }
+    }
+    if thresholds.min_confluence > 0 && vote.direction != .Hold {
+        let agreeing: u64 = 0
+        for component in components {
+            if thresholds.directional_only && !is_directional_component(component.name) { continue }
+            if component.signal == vote.direction { agreeing += 1 }
+        }
+        if agreeing < thresholds.min_confluence { return .None }
+    }
+    if thresholds.min_category_confluence > 0 && vote.direction != .Hold {
+        let leading = false
+        let current = false
+        let lagging = false
+        for component in components {
+            if thresholds.directional_only && !is_directional_component(component.name) { continue }
+            if component.signal == vote.direction {
+                let category = component_category(component.name)
+                if category == 1 { leading = true }
+                if category == 2 { current = true }
+                if category == 3 { lagging = true }
+            }
+        }
+        let categories: u64 = 0
+        if leading { categories += 1 }
+        if current { categories += 1 }
+        if lagging { categories += 1 }
+        if categories < thresholds.min_category_confluence { return .None }
+    }
+    if !passes_directional_market_filter(candles, vote.direction, snapshot, thresholds) { return .None }
+    if thresholds.entry_candle_confirm {
+        let candle = candles[candles.len() - 1]
+        if vote.direction == .Buy && !(candle.close > candle.open) { return .None }
+        if vote.direction == .Sell && !(candle.close < candle.open) { return .None }
+    }
+    if thresholds.momentum_confirm_bars > 0 && vote.direction != .Hold && candles.len() >= thresholds.momentum_confirm_bars + 1 {
+        let start = candles[candles.len() - thresholds.momentum_confirm_bars - 1].close
+        let end = candles[candles.len() - 1].close
+        if start != 0.0 {
+            let change = (end - start) / start
+            if vote.direction == .Buy && !(change > 0.0) { return .None }
+            if vote.direction == .Sell && !(change < 0.0) { return .None }
+        }
+    }
+    .Some(vote)
+}
+
+priv fn canonical_component_name(name: str) -> str {
+    if name == "spread" { return "spread" }
+    if name == "imbalance" { return "imbalance" }
+    if name == "volatility" { return "volatility" }
+    if name == "trend" { return "trend" }
+    if name == "liquidity" { return "liquidity" }
+    if name == "rsi" { return "rsi" }
+    if name == "connorsRsi2" { return "connorsRsi2" }
+    if name == "rsiPullback" { return "rsiPullback" }
+    if name == "emaPullback" { return "emaPullback" }
+    if name == "regime" { return "regime" }
+    if name == "funding" { return "funding" }
+    "unknown"
+}
+
+priv fn push_component(mut components: Vec<SignalComponent>, mut attribution: Vec<Attribution>, move component: SignalComponent) {
+    attribution.push(Attribution {
+        name: canonical_component_name(component.name)
+        weight: direction_sign(component.signal) * component.weight * strength_value(component.strength)
+    })
+    components.push(move component)
+}
+
+pub fn compose_signal(synthetic: bool, move exchange: str, move symbol: str, move timeframe: str, candles: Vec<Candle>, ob: OrderBook, input_config: ComposerConfig, snapshot: IndicatorSnapshot, funding_rates: Vec<FundingRate>) -> Option<SignalDecision> {
+    let enabled_config = apply_enabled_weights(input_config)
+    let config = if synthetic { without_order_book_weights(enabled_config) } else { enabled_config }
+    if !validate_weights(config.weights) { return .None }
+    if candles.len() < 2 { return .None }
+    let thresholds = config.thresholds
+    if !passes_market_filters(candles, ob, snapshot, thresholds) { return .None }
+
+    let components = Vec.new<SignalComponent>()
+    let attribution = Vec.new<Attribution>()
+    let directional_only = thresholds.directional_only
+
+    if component_enabled(config, "spread") {
+        push_component(mut components, mut attribution, build_spread_component(ob, config.weights.spread, thresholds))
+    }
+    if component_enabled(config, "imbalance") {
+        push_component(mut components, mut attribution, build_imbalance_component(ob, config.weights.imbalance, thresholds))
+    }
+    if component_enabled(config, "volatility") {
+        match build_volatility_component(snapshot, config.weights.volatility, thresholds) {
+            .Some(component) => {
+                if directional_only && !passes_volatility_filter(component, thresholds) { return .None }
+                push_component(mut components, mut attribution, move component)
+            }
+            .None => ()
+        }
+    }
+    if component_enabled(config, "trend") {
+        match build_trend_component(candles, snapshot, config.weights.trend, thresholds) {
+            .Some(component) => push_component(mut components, mut attribution, move component)
+            .None => ()
+        }
+    }
+    if component_enabled(config, "liquidity") {
+        let component = build_liquidity_component(ob, config.weights.liquidity, thresholds)
+        if directional_only && !passes_liquidity_filter(component, thresholds) { return .None }
+        push_component(mut components, mut attribution, move component)
+    }
+
+    if component_enabled(config, "rsi") {
+        match build_rsi_component(candles, snapshot, config.weights.rsi, thresholds) {
+            .Some(component) => push_component(mut components, mut attribution, move component)
+            .None => ()
+        }
+    }
+    if component_enabled(config, "connorsRsi2") {
+        match build_connors_rsi2_component(candles, snapshot, config.weights.connors_rsi2, thresholds) {
+            .Some(component) => push_component(mut components, mut attribution, move component)
+            .None => ()
+        }
+    }
+    if component_enabled(config, "rsiPullback") {
+        match build_rsi_pullback_component(candles, snapshot, config.weights.rsi_pullback, thresholds) {
+            .Some(component) => push_component(mut components, mut attribution, move component)
+            .None => ()
+        }
+    }
+    if component_enabled(config, "emaPullback") {
+        match build_ema_pullback_component(candles, snapshot, config.weights.ema_pullback, thresholds) {
+            .Some(component) => push_component(mut components, mut attribution, move component)
+            .None => ()
+        }
+    }
+
+    if component_enabled(config, "regime") {
+        match build_regime_component(candles, snapshot, config.weights.regime, thresholds) {
+            .Some(component) => push_component(mut components, mut attribution, move component)
+            .None => ()
+        }
+    }
+    if component_enabled(config, "funding") && thresholds.use_funding {
+        match build_funding_component(candles, funding_rates, config.weights.funding, thresholds) {
+            .Some(component) => push_component(mut components, mut attribution, move component)
+            .None => ()
+        }
+    }
+
+    let .Some(vote) = validate_signal_components(candles, components, snapshot, thresholds) else { return .None }
+    .Some(SignalDecision { exchange: exchange, symbol: symbol, direction: vote.direction, confidence: vote.confidence, components: components, attribution: attribution, microstructure: ob, timeframe: timeframe, candle_count: candles.len() })
+}
+
+priv fn true_range(candle: Candle, previous: Candle) -> f64 {
+    std.f64.maximum(candle.high - candle.low, std.f64.maximum(std.f64.abs(candle.high - previous.close), std.f64.abs(candle.low - previous.close)))
+}
+
+priv fn percentile(sorted: Vec<f64>, pct: f64) -> f64 {
+    if sorted.len() == 0 { return 0.0 }
+    if sorted.len() == 1 { return sorted[0] }
+    if pct < 0.0 || pct > 100.0 { return std.f64.NAN }
+    let index = (pct / 100.0) * (sorted.len() - 1).to_f64()
+    let lower = std.f64.floor(index).to_u64()
+    let upper = std.f64.ceil(index).to_u64()
+    let weight = index - lower.to_f64()
+    sorted[lower] * (1.0 - weight) + sorted[upper] * weight
+}
+
+pub fn calibrate_atr_stop_multiplier(entry_price: f64, atr: Option<f64>, candles: Vec<Candle>, atr_stop_multiplier: f64, volatility_lookback: u64, volatility_low_pct: f64, volatility_high_pct: f64, volatility_low_factor: f64, volatility_high_factor: f64) -> f64 {
+    let current_atr = atr ?? 0.0
+    if current_atr <= 0.0 || entry_price <= 0.0 || volatility_lookback <= 0 || candles.len() < 15 { return atr_stop_multiplier }
+    let period: u64 = 14
+    if candles.len() <= period { return atr_stop_multiplier }
+    let all_atr_pct_values = Vec.new<f64>()
+    let trailing_atr = 0.0
+    for i in 1..candles.len() {
+        let range = true_range(candles[i], candles[i - 1])
+        if i <= period {
+            trailing_atr += range
+            if i == period { trailing_atr /= period.to_f64() }
+        } else {
+            trailing_atr = (trailing_atr * (period - 1).to_f64() + range) / period.to_f64()
+        }
+        if i >= period && trailing_atr != 0.0 && candles[i].close > 0.0 {
+            all_atr_pct_values.push(trailing_atr / candles[i].close)
+        }
+    }
+    let atr_pct_values = Vec.new<f64>()
+    let first = if all_atr_pct_values.len() > volatility_lookback { all_atr_pct_values.len() - volatility_lookback } else { 0 }
+    for i in first..all_atr_pct_values.len() { atr_pct_values.push(all_atr_pct_values[i]) }
+    if atr_pct_values.len() == 0 { return atr_stop_multiplier }
+    atr_pct_values.sort_by { a, b => Ord.cmp(a, b) }
+    let low_threshold = percentile(atr_pct_values, volatility_low_pct)
+    let high_threshold = percentile(atr_pct_values, volatility_high_pct)
+    let current_atr_pct = current_atr / entry_price
+    let multiplier = atr_stop_multiplier
+    if current_atr_pct <= low_threshold { multiplier *= volatility_low_factor }
+    else if current_atr_pct >= high_threshold { multiplier *= volatility_high_factor }
+    std.f64.maximum(0.01, multiplier)
+}
+
+priv fn apply_symbol_stats_to_multiplier(multiplier: f64, stats: SymbolStatistics) -> f64 {
+    let atr14 = stats.atr_14_pct ?? 0.0
+    let median = stats.atr_pct_median ?? 0.0
+    let low = stats.atr_pct_20 ?? 0.0
+    let high = stats.atr_pct_80 ?? 0.0
+    let range = high - low
+    let z_score = if range > 0.0 { (atr14 - median) / range } else { 0.0 }
+    let factor = std.f64.maximum(0.5, std.f64.minimum(2.0, 1.0 + z_score * 0.2))
+    std.f64.maximum(0.01, multiplier * factor)
+}
+
+pub fn calculate_scale_out_price(entry_price: f64, stop_loss: f64, scale_out_atr: f64, side: PositionSide) -> Option<f64> {
+    if scale_out_atr <= 0.0 || entry_price == stop_loss { return .None }
+    let distance = std.f64.abs(entry_price - stop_loss) * scale_out_atr
+    .Some(if side == .Long { entry_price + distance } else { entry_price - distance })
+}
+
+pub fn compute_exit_levels(options: ExitOptions) -> ExitLevels {
+    let stop_loss = 0.0
+    let take_profit = 0.0
+    if options.use_adaptive_stops && options.symbol_stats is .Some(_) {
+        let stats = options.symbol_stats ?? SymbolStatistics { atr_14_pct: .None, atr_pct_median: .None, atr_pct_20: .None, atr_pct_80: .None, annualized_volatility: 0.0, adx_14: .None, is_trending: false, volume_ratio: .None, sample_size: 0 }
+        let atr_pct = stats.atr_pct_median ?? 0.0
+        let multiplier = std.f64.maximum(0.01, options.adaptive_stop_atr_multiplier)
+        let risk_reward = std.f64.maximum(0.01, options.adaptive_risk_reward)
+        if atr_pct > 0.0 {
+            let stop_distance_pct = atr_pct * multiplier
+            let tp_distance_pct = stop_distance_pct * risk_reward
+            stop_loss = if options.side == .Long { options.entry_price * (1.0 - stop_distance_pct) } else { options.entry_price * (1.0 + stop_distance_pct) }
+            take_profit = if options.side == .Long { options.entry_price * (1.0 + tp_distance_pct) } else { options.entry_price * (1.0 - tp_distance_pct) }
+        } else {
+            let sl_pct = options.stop_loss_pct / 100.0
+            let tp_pct = options.take_profit_pct / 100.0
+            stop_loss = if options.side == .Long { options.entry_price * (1.0 - sl_pct) } else { options.entry_price * (1.0 + sl_pct) }
+            take_profit = if options.side == .Long { options.entry_price * (1.0 + tp_pct) } else { options.entry_price * (1.0 - tp_pct) }
+        }
+    } else if options.use_atr && (options.atr ?? 0.0) > 0.0 {
+        let calibrated_multiplier = calibrate_atr_stop_multiplier(options.entry_price, options.atr, options.candles, options.atr_stop_multiplier, options.volatility_lookback, options.volatility_low_pct, options.volatility_high_pct, options.volatility_low_factor, options.volatility_high_factor)
+        if options.symbol_stats is .Some(_) {
+            let stats = options.symbol_stats ?? SymbolStatistics { atr_14_pct: .None, atr_pct_median: .None, atr_pct_20: .None, atr_pct_80: .None, annualized_volatility: 0.0, adx_14: .None, is_trending: false, volume_ratio: .None, sample_size: 0 }
+            calibrated_multiplier = apply_symbol_stats_to_multiplier(calibrated_multiplier, stats)
+        }
+        let stop_distance = (options.atr ?? 0.0) * calibrated_multiplier
+        stop_loss = if options.side == .Long { options.entry_price - stop_distance } else { options.entry_price + stop_distance }
+        let tp_distance = stop_distance * options.atr_risk_reward
+        take_profit = if options.side == .Long { options.entry_price + tp_distance } else { options.entry_price - tp_distance }
+    } else {
+        let sl_pct = options.stop_loss_pct / 100.0
+        let tp_pct = options.take_profit_pct / 100.0
+        stop_loss = if options.side == .Long { options.entry_price * (1.0 - sl_pct) } else { options.entry_price * (1.0 + sl_pct) }
+        take_profit = if options.side == .Long { options.entry_price * (1.0 + tp_pct) } else { options.entry_price * (1.0 - tp_pct) }
+    }
+    ExitLevels { stop_loss: stop_loss, take_profit: take_profit, scale_out_price: calculate_scale_out_price(options.entry_price, stop_loss, options.scale_out_atr, options.side) }
+}
+
+pub fn check_rsi_exit(side: PositionSide, rsi: Option<f64>, exit_rsi_period: u64, exit_rsi_long_level: f64, exit_rsi_short_level: f64, candle_count: u64) -> bool {
+    if exit_rsi_period <= 0 || exit_rsi_long_level <= 0.0 || exit_rsi_short_level <= 0.0 || candle_count < exit_rsi_period + 1 { return false }
+    let .Some(value) = rsi else { return false }
+    if side == .Long { return value >= exit_rsi_long_level }
+    value <= exit_rsi_short_level
+}

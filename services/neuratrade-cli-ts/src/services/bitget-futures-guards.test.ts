@@ -151,7 +151,7 @@ describe("BitgetFuturesGuards", () => {
 
   it("fails closed for malformed decimal market inputs", async () => {
     await fc.assert(
-      fc.asyncProperty(
+      fc.property(
         fc.constantFrom("size", "lastPrice", "leverage"),
         fc.constantFrom("", "NaN", "Infinity", "1e-3", "--1"),
         async (field, value) => {

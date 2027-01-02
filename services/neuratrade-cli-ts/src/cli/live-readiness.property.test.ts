@@ -29,8 +29,8 @@ const candidate: LiveGridConfiguration = {
 };
 
 describe("validated live grid profile properties", () => {
-  it("rejects every non-finite risk cap", () => {
-    fc.assert(
+  it("rejects every non-finite risk cap", async () => {
+    await fc.assert(
       fc.property(
         fc.constantFrom(
           "maxPositionSizePct",
@@ -47,8 +47,8 @@ describe("validated live grid profile properties", () => {
     );
   });
 
-  it("requires the exchange sandbox for every live execution", () => {
-    fc.assert(
+  it("requires the exchange sandbox for every live execution", async () => {
+    await fc.assert(
       fc.property(fc.boolean(), (sandbox) => {
         const result = validateLiveSandboxMode(true, sandbox);
         if (sandbox) {

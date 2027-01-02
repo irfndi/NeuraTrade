@@ -1,0 +1,281 @@
+/// nt_composite_sleeves: capital-allocation composite sleeves per
+/// docs/specs/strategy-hill-climbing.md §4. Pure (caps=[]): partitions one
+/// connection budget across validated `composite` steps in exact integer
+/// micro-USDT (floor plus largest remainder, ties broken by declared step
+/// order), evaluates causal `when` gates against decision-bar data only, and
+/// clamps per-sleeve and combined exposure to the effective local risk cap.
+/// An inactive sleeve's share stays uncommitted: other sleeves never absorb
+/// it, so idleness never increases another sleeve's risk.
+namespace neuratrade.composite_sleeves
+
+/// Comparison operators allowed in causal `when` gates.
+@derive(Copy, Eq)
+pub enum CmpOp { Gte, Lte, Gt, Lt, Eq, Neq }
+
+/// Parses an operator string; anything else is invalid and fails closed.
+pub fn parse_op(op: str) -> Option<CmpOp> {
+    match op {
+        ">=" => .Some(.Gte),
+        "<=" => .Some(.Lte),
+        ">" => .Some(.Gt),
+        "<" => .Some(.Lt),
+        "==" => .Some(.Eq),
+        "!=" => .Some(.Neq),
+        _ => .None,
+    }
+}
+
+pub fn apply_op(op: CmpOp, actual: i64, threshold: i64) -> bool {
+    match op {
+        .Gte => actual >= threshold,
+        .Lte => actual <= threshold,
+        .Gt => actual > threshold,
+        .Lt => actual < threshold,
+        .Eq => actual == threshold,
+        .Neq => actual != threshold,
+    }
+}
+
+/// One causal gate condition: `field op value`, all integer.
+pub struct WhenClause {
+    pub field: str,
+    pub op: CmpOp,
+    pub value: i64,
+}
+
+/// One scalar observable available at the decision bar. The caller must only
+/// supply data knowable at that bar; gates never see the future.
+pub struct FieldValue {
+    pub field: str,
+    pub value: i64,
+}
+
+/// Evaluates one clause. A missing field cannot be evaluated and fails
+/// closed as `.None`; a present field compares exactly.
+pub fn eval_clause(c: WhenClause, data: [FieldValue]) -> Option<bool> {
+    for fv in data {
+        if fv.field == c.field { return .Some(apply_op(c.op, fv.value, c.value)) }
+    }
+    .None
+}
+
+/// A sleeve is active only when every clause evaluates true against
+/// decision-bar data. No clauses means always active; any missing field or
+/// false clause makes it inactive (fail closed).
+pub fn eval_when(clauses: [WhenClause], data: [FieldValue]) -> bool {
+    for c in clauses {
+        match eval_clause(c, data) {
+            .Some(true) => (),
+            _ => return false,
+        }
+    }
+    true
+}
+
+/// One validated composite step: declared order is meaningful for remainder
+/// tie-breaking.
+pub struct SleeveStep {
+    pub name: str,
+    pub allocation_pct: i64,
+    pub when: Vec<WhenClause>,
+}
+
+fn tbl_str(v: neuratrade.config_schema.Val, key: str) -> Option<str> {
+    let .Tbl { entries } = v else { return .None }
+    for e in entries {
+        if e.key == key {
+            match e.value {
+                .Str { v: s } => return .Some(s.clone()),
+                _ => return .None,
+            }
+        }
+    }
+    .None
+}
+
+fn tbl_int(v: neuratrade.config_schema.Val, key: str) -> Option<i64> {
+    let .Tbl { entries } = v else { return .None }
+    for e in entries {
+        if e.key == key {
+            match e.value {
+                .Int { v: n } => return .Some(n),
+                _ => return .None,
+            }
+        }
+    }
+    .None
+}
+
+fn parse_clause(v: neuratrade.config_schema.Val) -> Result<WhenClause, str> {
+    if !(v is neuratrade.config_schema.Val.Tbl { .. }) {
+        return .Err("when clauses must be tables")
+    }
+    let .Some(field) = tbl_str(v, "field") else { return .Err("when clause requires a string field") }
+    let .Some(op_text) = tbl_str(v, "op") else { return .Err("when clause requires a string op") }
+    let .Some(op) = parse_op(op_text) else { return .Err("when clause has an invalid op") }
+    let .Some(value) = tbl_int(v, "value") else { return .Err("when clause requires an integer value") }
+    .Ok(WhenClause { field: field.clone(), op: op, value: value })
+}
+
+/// Parses `strategy.steps` of a validated composite profile into typed
+/// sleeves. The schema already enforced the exact-100 allocation sum and the
+/// 0-100 range; anything malformed here still fails closed.
+pub fn parse_steps(spec: neuratrade.config_schema.Val) -> Result<Vec<SleeveStep>, str> {
+    let .Some(steps_v) = spec.get("steps") else { return .Err("composite strategy requires steps") }
+    let .Arr { items } = steps_v else { return .Err("strategy.steps must be an array") }
+    if items.is_empty() { return .Err("composite strategy requires at least one step") }
+    let out = Vec.with_capacity<SleeveStep>(items.len())
+    let total: i64 = 0
+    for item in items {
+        if !(item is neuratrade.config_schema.Val.Tbl { .. }) {
+            return .Err("each step must be a table")
+        }
+        let .Some(name) = tbl_str(item, "name") else { return .Err("each step requires a string name") }
+        let .Some(alloc) = tbl_int(item, "allocation_pct") else {
+            return .Err("each step requires an integer allocation_pct")
+        }
+        if alloc < 0 || alloc > 100 { return .Err("allocation_pct must be within 0-100") }
+        total += alloc
+        let clauses = Vec.new<WhenClause>()
+        if item.get("when") is .Some(when_v) {
+            let .Arr { items: clause_items } = when_v else { return .Err("when must be an array") }
+            for cv in clause_items {
+                let .Ok(c) = parse_clause(cv) else { return .Err("invalid when clause") }
+                clauses.push(c)
+            }
+        }
+        out.push(SleeveStep { name: name.clone(), allocation_pct: alloc, when: move clauses })
+    }
+    if total != 100 { return .Err("allocation_pct must sum to 100") }
+    .Ok(move out)
+}
+
+/// Distributes `leftover` single micros across `shares`, picking the largest
+/// fractional remainder each round with ties broken toward the earliest
+/// declared sleeve. Never traps; leftover <= 0 is a no-op.
+priv fn distribute_remainder(mut shares: Vec<i64>, rems: [i64], leftover: i64) {
+    if leftover <= 0 || shares.is_empty() { return () }
+    let consumed = Vec.filled(shares.len(), false)
+    for _ in 0..leftover.to_u64() {
+        let best: u64 = 0u64
+        let found = false
+        for i in 0u64..shares.len() {
+            if !consumed[i] && (!found || rems[i] > rems[best]) {
+                best = i
+                found = true
+            }
+        }
+        if !found { return () }
+        shares[best] += 1
+        consumed[best] = true
+    }
+}
+
+/// Exact integer partition of `total_micros` across allocation percentages
+/// that sum to exactly 100. Each sleeve gets `floor(total * pct / 100)` plus
+/// at most one remainder micro, distributed by largest remainder with ties
+/// broken by declared step order. The shares sum to exactly the total and no
+/// share exceeds it. Wide-saturating arithmetic keeps adversarial inputs from
+/// trapping.
+pub fn partition(total_micros: i64, pcts: [i64]) -> Result<Vec<i64>, str> {
+    if total_micros < 0 { return .Err("total capital must be nonnegative") }
+    if pcts.is_empty() { return .Err("composite requires at least one sleeve") }
+    let sum: i64 = 0
+    for p in pcts {
+        if p < 0 || p > 100 { return .Err("allocation_pct must be within 0-100") }
+        sum += p
+    }
+    if sum != 100 { return .Err("allocation_pct must sum to 100") }
+    let shares = Vec.with_capacity<i64>(pcts.len())
+    let rems = Vec.with_capacity<i64>(pcts.len())
+    let allocated: i64 = 0
+    for p in pcts {
+        let prod = total_micros.saturating_mul(p)
+        shares.push(prod / 100)
+        rems.push(prod % 100)
+        allocated = allocated.saturating_add(prod / 100)
+    }
+    distribute_remainder(mut shares, rems, total_micros - allocated)
+    .Ok(move shares)
+}
+
+/// Per-sleeve clamp: a proposed exposure never exceeds the sleeve's share
+/// scaled by the effective position-size cap (already `min(local cap, hint)`
+/// from the caller). Non-positive proposals commit nothing.
+pub fn clamp_sleeve_position(share_micros: i64, proposed_micros: i64, position_size_pct: i64) -> i64 {
+    if proposed_micros <= 0 || share_micros <= 0 { return 0 }
+    let cap = share_micros.saturating_mul(std.num.max(position_size_pct, 0)) / 100
+    std.num.min(proposed_micros, cap)
+}
+
+/// Combined clamp: aggregate committed exposure across sleeves never exceeds
+/// the effective cap applied to total capital. When the sum breaches the cap,
+/// every sleeve scales down proportionally (`floor(size * cap / sum)`) with
+/// remainder micros distributed by largest remainder, ties in declared order.
+/// Output sums to at most the cap.
+pub fn clamp_combined(total_micros: i64, sizes: [i64], position_size_pct: i64) -> Vec<i64> {
+    let cap = total_micros.saturating_mul(std.num.max(position_size_pct, 0)) / 100
+    let out = Vec.with_capacity<i64>(sizes.len())
+    let sum: i64 = 0
+    for s in sizes {
+        let c = std.num.max(s, 0)
+        out.push(c)
+        sum = sum.saturating_add(c)
+    }
+    if sum <= cap || sum == 0 { return move out }
+    let scaled = Vec.with_capacity<i64>(sizes.len())
+    let rems = Vec.with_capacity<i64>(sizes.len())
+    let scaled_sum: i64 = 0
+    for c in move out {
+        let prod = c.saturating_mul(cap)
+        scaled.push(prod / sum)
+        rems.push(prod % sum)
+        scaled_sum = scaled_sum.saturating_add(prod / sum)
+    }
+    distribute_remainder(mut scaled, rems, cap - scaled_sum)
+    move scaled
+}
+
+/// One sleeve's capital state at one decision bar.
+pub struct SleeveCommitment {
+    pub name: str,
+    pub allocation_pct: i64,
+    pub share_micros: i64,
+    pub active: bool,
+    pub committed_micros: i64,
+}
+
+/// Partitions the budget and commits per-sleeve exposure for one decision
+/// bar. `proposals` aligns with `steps` by index. Inactive sleeves keep their
+/// share uncommitted (zero exposure) and never renormalize the others. Active
+/// sleeves clamp per-sleeve first, then the combined aggregate clamps against
+/// the total budget.
+pub fn commit(steps: [SleeveStep], total_micros: i64, data: [FieldValue], proposals: [i64], position_size_pct: i64) -> Result<Vec<SleeveCommitment>, str> {
+    if proposals.len() != steps.len() { return .Err("proposals must align with steps") }
+    let pcts = Vec.with_capacity<i64>(steps.len())
+    for s in steps { pcts.push(s.allocation_pct) }
+    let .Ok(shares) = partition(total_micros, pcts) else { return .Err("invalid allocation") }
+    let per_sleeve = Vec.with_capacity<i64>(steps.len())
+    let actives = Vec.with_capacity<bool>(steps.len())
+    for i in 0u64..steps.len() {
+        let active = eval_when(steps[i].when, data)
+        actives.push(active)
+        if active {
+            per_sleeve.push(clamp_sleeve_position(shares[i], proposals[i], position_size_pct))
+        } else {
+            per_sleeve.push(0)
+        }
+    }
+    let clamped = clamp_combined(total_micros, per_sleeve, position_size_pct)
+    let out = Vec.with_capacity<SleeveCommitment>(steps.len())
+    for i in 0u64..steps.len() {
+        out.push(SleeveCommitment {
+            name: steps[i].name.clone(),
+            allocation_pct: steps[i].allocation_pct,
+            share_micros: shares[i],
+            active: actives[i],
+            committed_micros: clamped[i],
+        })
+    }
+    .Ok(move out)
+}

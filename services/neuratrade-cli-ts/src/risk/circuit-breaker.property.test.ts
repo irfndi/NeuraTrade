@@ -9,8 +9,8 @@ function freshDb(): Database {
 }
 
 describe("CircuitBreaker property invariants", () => {
-  it("cumulative losses >= threshold opens the breaker", () => {
-    fc.assert(
+  it("cumulative losses >= threshold opens the breaker", async () => {
+    await fc.assert(
       fc.property(
         fc.float({ min: 100, max: 100_000, noNaN: true }),
         fc.array(
@@ -36,8 +36,8 @@ describe("CircuitBreaker property invariants", () => {
     );
   });
 
-  it("only wins never opens the breaker", () => {
-    fc.assert(
+  it("only wins never opens the breaker", async () => {
+    await fc.assert(
       fc.property(
         fc.float({ min: 100, max: 100_000, noNaN: true }),
         fc.array(fc.float({ min: Math.fround(0.01), max: 1000, noNaN: true }), {
@@ -57,8 +57,8 @@ describe("CircuitBreaker property invariants", () => {
     );
   });
 
-  it("reset() clears the latch and never hands back the day's loss budget", () => {
-    fc.assert(
+  it("reset() clears the latch and never hands back the day's loss budget", async () => {
+    await fc.assert(
       fc.property(
         fc.float({ min: 100, max: 100_000, noNaN: true }),
         fc.array(fc.float({ min: -1000, max: 1000, noNaN: true }), {
