@@ -1,0 +1,342 @@
+/// Integration tests for nt_config_schema + nt_config_io: every template under
+/// templates/ loads cleanly, malformed input fails with typed errors, risk
+/// clamping is monotone, capital partitions are exact, and secrets never leak.
+/// Per the spec, quality comes from integration + fuzz, not unit tests.
+namespace neuratrade.config_tests
+
+fn expect_kind(move r: Result<(), neuratrade.config_schema.ConfigError>, kind: neuratrade.config_schema.ErrorKind) {
+    let .Some(e) = r.err() else {
+        assert false
+        return ()
+    }
+    assert e.kind == kind
+}
+
+fn expect_err<T>(move r: Result<T, neuratrade.config_schema.ConfigError>, kind: neuratrade.config_schema.ErrorKind) {
+    let .Some(e) = r.err() else {
+        assert false
+        return ()
+    }
+    assert e.kind == kind
+}
+
+fn mk_profile(allocated_micros: i64, move id: str, move mode: str) -> neuratrade.config_schema.ProfileConfig {
+    neuratrade.config_schema.ProfileConfig {
+        id: id,
+        name: "p",
+        profile_version: "0.1.0",
+        engine_version: ">=0.1.0",
+        connection: "bitget-futures-default",
+        risk_policy: "default-local-risk",
+        mode: mode,
+        capital: neuratrade.config_schema.ProfileCapital {
+            allocated: neuratrade.config_schema.Money { micros: allocated_micros },
+            rebalance_hours: 0,
+            compound_profits: false,
+        },
+        universe: neuratrade.config_schema.Universe {
+            symbols: ["BTC/USDT:USDT"],
+            product_type: "USDT-FUTURES",
+            timeframe: "5m",
+            spec: neuratrade.config_schema.Val.Null,
+        },
+        strategy_risk: neuratrade.config_schema.StrategyRisk {},
+        strategy: neuratrade.config_schema.StrategySpec { family: "grid", template: "gridScalp", spec: neuratrade.config_schema.Val.Null },
+        hill_climb: Option.None,
+        marketplace: Option.None,
+    }
+}
+
+test "templates: all seven files load and validate cleanly" {
+    provide { std.sys.Host } {
+        let base = "../templates"
+        let connections = ["cex-bitget-futures.toml", "dex-hyperliquid.toml", "wallet-evm-spot.toml"]
+        for name in connections {
+            let path = "$base/connections/$name"
+            let conn = neuratrade.config_io.load_connection(path)?
+            assert conn.enabled
+        }
+        let risk = neuratrade.config_io.load_risk_policy("$base/risk/default-local-risk.toml")?
+        assert risk.id == "default-local-risk"
+        assert !risk.live_trading_enabled
+        let profiles = ["default-grid-paper.toml", "default-ladder-hillclimb.toml", "default-signal-ensemble.yaml"]
+        for name in profiles {
+            let path = "$base/profiles/$name"
+            let profile = neuratrade.config_io.load_profile(path)?
+            assert profile.mode == "paper"
+        }
+        // Validated strategy/universe/hill-climb subtrees survive the load:
+        // the composite ensemble keeps its three sleeves.
+        let ensemble = neuratrade.config_io.load_profile("$base/profiles/default-signal-ensemble.yaml")?
+        let .Tbl { entries: strat_entries } = ensemble.strategy.spec else {
+            assert false
+            return ()
+        }
+        let found_steps = false
+        for e in strat_entries {
+            if e.key == "steps" {
+                let .Arr { items } = e.value else { assert false; return () }
+                assert items.len() == 3u64
+                found_steps = true
+            }
+        }
+        assert found_steps
+        let ladder = neuratrade.config_io.load_profile("$base/profiles/default-ladder-hillclimb.toml")?
+        assert ladder.hill_climb is .Some(_)
+        let .Some(hc) = ladder.hill_climb else { assert false; return () }
+        assert hc.mutable_knobs is neuratrade.config_schema.Val.Tbl { .. }
+        let .Tbl { entries: uni_entries } = ladder.universe.spec else {
+            assert false
+            return ()
+        }
+        let found_weights = false
+        for e in uni_entries {
+            if e.key == "symbol_weights" { found_weights = true }
+        }
+        assert found_weights
+    }
+}
+
+test "templates: equivalent TOML and YAML profiles project identically" {
+    let toml_text = """
+schema_version = 1
+id = "eq-profile"
+name = "Equivalence"
+profile_version = "0.1.0"
+engine_version = ">=0.1.0 <1.0.0"
+connection = "simulated"
+risk_policy = "default-local-risk"
+mode = "paper"
+
+[capital]
+allocated_usdt = "100.00"
+rebalance_hours = 24
+compound_profits = true
+
+[universe]
+symbols = ["BTC/USDT:USDT"]
+product_type = "USDT-FUTURES"
+timeframe = "5m"
+
+[strategy]
+family = "grid"
+template = "gridScalp"
+"""
+    let yaml_text = """
+schema_version: 1
+id: eq-profile
+name: Equivalence
+profile_version: "0.1.0"
+engine_version: ">=0.1.0 <1.0.0"
+connection: simulated
+risk_policy: default-local-risk
+mode: paper
+
+capital:
+  allocated_usdt: "100.00"
+  rebalance_hours: 24
+  compound_profits: true
+
+universe:
+  symbols:
+    - BTC/USDT:USDT
+  product_type: USDT-FUTURES
+  timeframe: 5m
+
+strategy:
+  family: grid
+  template: gridScalp
+"""
+    let from_toml = neuratrade.config_schema.validate_profile(neuratrade.config_schema.parse_toml(toml_text)?)?
+    let from_yaml = neuratrade.config_schema.validate_profile(neuratrade.config_schema.parse_yaml(yaml_text)?)?
+    assert std.json.encode(from_toml) == std.json.encode(from_yaml)
+}
+
+test "risk clamping: hints above caps clamp down and live stays disabled" {
+    provide { std.sys.Host } {
+        let risk = neuratrade.config_io.load_risk_policy("../templates/risk/default-local-risk.toml")?
+        let hints = neuratrade.config_schema.StrategyRisk {
+            target_position_size_pct: 90,
+            target_daily_loss_pct: 50,
+            target_drawdown_pct: 50,
+            target_leverage: 20,
+        }
+        let effective = neuratrade.config_schema.clamp_risk(risk.caps, hints)
+        assert effective.position_size_pct == 10
+        assert effective.daily_loss_pct == 2
+        assert effective.drawdown_pct == 5
+        assert effective.leverage == 3
+        assert !risk.live_trading_enabled
+    }
+}
+
+test "risk clamping: hints below caps tighten" {
+    let caps = neuratrade.config_schema.RiskCaps {
+        min_capital: neuratrade.config_schema.Money { micros: 10_000_000 },
+        max_position_size_pct: 10,
+        max_notional_pct: 100,
+        max_daily_loss_pct: 2,
+        max_drawdown_pct: 5,
+        max_trades_per_day: 10,
+        max_trades_per_window: 25,
+        max_window_fee_share_bp: 3500,
+        max_leverage: 3,
+        allowed_symbols: ["BTC/USDT:USDT"],
+        allowed_product_types: ["USDT-FUTURES"],
+        kill_switch_scope: "global",
+    }
+    let hints = neuratrade.config_schema.StrategyRisk {
+        target_position_size_pct: 4,
+        target_daily_loss_pct: 1,
+        target_drawdown_pct: 2,
+        target_leverage: 2,
+    }
+    let effective = neuratrade.config_schema.clamp_risk(caps, hints)
+    assert effective.position_size_pct == 4
+    assert effective.leverage == 2
+}
+
+test "capital partition: exact micro-USDT boundary fails closed" {
+    provide { std.sys.Host } {
+        let conn = neuratrade.config_io.load_connection("../templates/connections/cex-bitget-futures.toml")?
+        // Template cap is 500.00 USDT = 500_000_000 micros.
+        neuratrade.config_schema.check_capital_partition(conn, [mk_profile(250_000_000, "aa", "paper"), mk_profile(250_000_000, "bb", "paper")])?
+        let result = try neuratrade.config_schema.check_capital_partition(conn, [mk_profile(250_000_000, "aa", "paper"), mk_profile(250_000_001, "cc", "paper")])
+        expect_kind(result, neuratrade.config_schema.ErrorKind.CapitalExceeded)
+    }
+}
+
+test "malformed inputs fail with typed errors" {
+    // Bad TOML syntax.
+    expect_err(try neuratrade.config_schema.parse_toml("schema_version = \n"), neuratrade.config_schema.ErrorKind.Parse)
+
+    // Wrong schema_version.
+    expect_err(try neuratrade.config_schema.validate_profile(neuratrade.config_schema.parse_toml("schema_version = 2\nid = \"aa\"\n")?), neuratrade.config_schema.ErrorKind.VersionPin)
+
+    // Missing required fields.
+    expect_err(try neuratrade.config_schema.validate_connection(neuratrade.config_schema.parse_toml("schema_version = 1\nid = \"aa\"\n")?), neuratrade.config_schema.ErrorKind.MissingField)
+
+    // Bad id shape.
+    let bad_id = "schema_version = 1\nid = \"BAD ID!\"\nkind = \"cex\"\nvenue = \"x\"\nnetwork = \"sandbox\"\n[auth]\na = \"env:X\"\n[limits]\nmax_total_capital_usdt = \"1.0\"\nmax_concurrent_profiles = 1\nrate_limit_rps = 1\nmax_open_orders = 1\n[fees]\ntaker_fee_bp = 1\nmaker_fee_bp = 1\ndefault_slippage_bp = 1\nfunding_interval_hours = 1\n"
+    expect_err(try neuratrade.config_schema.validate_connection(neuratrade.config_schema.parse_toml(bad_id)?), neuratrade.config_schema.ErrorKind.BadValue)
+
+    // Inline hex key in auth is a secret leak.
+    let hex_key = "schema_version = 1\nid = \"aa\"\nkind = \"cex\"\nvenue = \"x\"\nnetwork = \"sandbox\"\n[auth]\napi_key_ref = \"0x0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef\"\n[limits]\nmax_total_capital_usdt = \"1.0\"\nmax_concurrent_profiles = 1\nrate_limit_rps = 1\nmax_open_orders = 1\n[fees]\ntaker_fee_bp = 1\nmaker_fee_bp = 1\ndefault_slippage_bp = 1\nfunding_interval_hours = 1\n"
+    expect_err(try neuratrade.config_schema.validate_connection(neuratrade.config_schema.parse_toml(hex_key)?), neuratrade.config_schema.ErrorKind.SecretLeak)
+
+    // Unprefixed auth value is a secret leak.
+    let plain = "schema_version = 1\nid = \"aa\"\nkind = \"cex\"\nvenue = \"x\"\nnetwork = \"sandbox\"\n[auth]\napi_key_ref = \"plainvalue\"\n[limits]\nmax_total_capital_usdt = \"1.0\"\nmax_concurrent_profiles = 1\nrate_limit_rps = 1\nmax_open_orders = 1\n[fees]\ntaker_fee_bp = 1\nmaker_fee_bp = 1\ndefault_slippage_bp = 1\nfunding_interval_hours = 1\n"
+    expect_err(try neuratrade.config_schema.validate_connection(neuratrade.config_schema.parse_toml(plain)?), neuratrade.config_schema.ErrorKind.SecretLeak)
+
+    // Executable module reference in a profile is forbidden.
+    let module = "schema_version = 1\nid = \"aa\"\nname = \"x\"\nprofile_version = \"0.1.0\"\nengine_version = \">=0.1.0\"\nconnection = \"simulated\"\nmode = \"paper\"\n[capital]\nallocated_usdt = \"1.0\"\nrebalance_hours = 0\ncompound_profits = false\n[universe]\nsymbols = [\"BTC/USDT:USDT\"]\nproduct_type = \"X\"\ntimeframe = \"5m\"\n[strategy]\nfamily = \"rules\"\nrule_module = \"evil.js\"\n"
+    expect_err(try neuratrade.config_schema.validate_profile(neuratrade.config_schema.parse_toml(module)?), neuratrade.config_schema.ErrorKind.ExecutableModule)
+
+    // Money precision beyond 6 decimals fails closed.
+    expect_err(try neuratrade.config_schema.parse_money("1.0000001", "test"), neuratrade.config_schema.ErrorKind.BadValue)
+
+    // Money at the i64 micro-USDT boundary fails closed instead of trapping.
+    expect_err(try neuratrade.config_schema.parse_money("9223372036854.775808", "test"), neuratrade.config_schema.ErrorKind.BadValue)
+    expect_err(try neuratrade.config_schema.parse_money("99999999999999999999", "test"), neuratrade.config_schema.ErrorKind.BadValue)
+    let max_ok = neuratrade.config_schema.parse_money("9223372036854.775807", "test")?
+    assert max_ok.micros == 9223372036854775807i64
+
+    // Composite allocation must sum to 100.
+    let split = "schema_version = 1\nid = \"aa\"\nname = \"x\"\nprofile_version = \"0.1.0\"\nengine_version = \">=0.1.0\"\nconnection = \"simulated\"\nmode = \"paper\"\n[capital]\nallocated_usdt = \"1.0\"\nrebalance_hours = 0\ncompound_profits = false\n[universe]\nsymbols = [\"BTC/USDT:USDT\"]\nproduct_type = \"X\"\ntimeframe = \"5m\"\n[strategy]\nfamily = \"composite\"\n[[strategy.steps]]\nname = \"a\"\nfamily = \"signal\"\ntemplate = \"t\"\nallocation_pct = 60\n[[strategy.steps]]\nname = \"b\"\nfamily = \"signal\"\ntemplate = \"t\"\nallocation_pct = 30\n"
+    expect_err(try neuratrade.config_schema.validate_profile(neuratrade.config_schema.parse_toml(split)?), neuratrade.config_schema.ErrorKind.BadValue)
+}
+
+test "live gate: live mode requires risk policy opt-in and mainnet" {
+    provide { std.sys.Host } {
+        let conn = neuratrade.config_io.load_connection("../templates/connections/cex-bitget-futures.toml")?
+        let risk = neuratrade.config_io.load_risk_policy("../templates/risk/default-local-risk.toml")?
+        let profile = neuratrade.config_io.load_profile("../templates/profiles/default-grid-paper.toml")?
+        neuratrade.config_schema.check_live_gate(profile, conn, risk)?
+        let live_profile = mk_profile(100_000_000, "aa", "live")
+        expect_kind(try neuratrade.config_schema.check_live_gate(live_profile, conn, risk), neuratrade.config_schema.ErrorKind.LiveGate)
+    }
+}
+
+test "fuzz harness: seeded garbage never traps and fails typed" (seed: u64, mut t: std.Tape) {
+    let len = t.pick(512u64) + 1u64
+    let bytes = std.bytes.Bytes.with_capacity(len)
+    for i in 0..len {
+        bytes.push_byte(t.draw<u8>())
+    }
+    let text = bytes.to_str() ?? ""
+    // Property: parsing never traps; it either succeeds or fails with a typed error.
+    let r1 = try neuratrade.config_schema.parse_toml(text)
+    if r1.is_err() {
+        let .Some(e1) = r1.err() else { assert false; return () }
+        assert e1.kind == neuratrade.config_schema.ErrorKind.Parse
+    }
+    let r2 = try neuratrade.config_schema.parse_yaml(text)
+    if r2.is_err() {
+        let .Some(e2) = r2.err() else { assert false; return () }
+        assert e2.kind == neuratrade.config_schema.ErrorKind.Parse
+    }
+}
+
+test "fuzz harness: seeded money strings parse exactly" (seed: u64, mut t: std.Tape) {
+    let whole = t.draw<u64>() % 1_000_000u64
+    let frac = t.draw<u64>() % 1_000_000u64
+    let frac_text = "$frac"
+    let padded = frac_text
+    while padded.len() < 6u64 {
+        padded = "0$padded"
+    }
+    let text = "$whole.$padded"
+    let m = neuratrade.config_schema.parse_money(text, "fuzz")?
+    assert m.micros == (whole * 1_000_000u64 + frac).to_i64()
+}
+
+test "fuzz harness: risk clamping never exceeds caps" (seed: u64, mut t: std.Tape) {
+    let caps = neuratrade.config_schema.RiskCaps {
+        min_capital: neuratrade.config_schema.Money { micros: 0 },
+        max_position_size_pct: t.draw<i64>(),
+        max_notional_pct: t.draw<i64>(),
+        max_daily_loss_pct: t.draw<i64>(),
+        max_drawdown_pct: t.draw<i64>(),
+        max_trades_per_day: t.draw<i64>(),
+        max_trades_per_window: t.draw<i64>(),
+        max_window_fee_share_bp: t.draw<i64>(),
+        max_leverage: t.draw<i64>(),
+        allowed_symbols: Vec.new(),
+        allowed_product_types: Vec.new(),
+        kill_switch_scope: "profile",
+    }
+    let hints = neuratrade.config_schema.StrategyRisk {
+        target_position_size_pct: t.draw<i64>(),
+        target_daily_loss_pct: t.draw<i64>(),
+        target_drawdown_pct: t.draw<i64>(),
+        target_leverage: t.draw<i64>(),
+    }
+    let eff = neuratrade.config_schema.clamp_risk(caps, hints)
+    // Property: clamping is monotone — effective risk never exceeds the caps
+    // when caps are positive, and never invents risk when hints are absent.
+    if caps.max_position_size_pct > 0 { assert eff.position_size_pct <= caps.max_position_size_pct }
+    if caps.max_daily_loss_pct > 0 { assert eff.daily_loss_pct <= caps.max_daily_loss_pct }
+    if caps.max_drawdown_pct > 0 { assert eff.drawdown_pct <= caps.max_drawdown_pct }
+    if caps.max_leverage > 0 { assert eff.leverage <= caps.max_leverage }
+}
+
+test "fuzz harness: secret-shaped strings are always rejected" (seed: u64, mut t: std.Tape) {
+    // Random hex bodies of exactly 64 chars after 0x must always trip SecretLeak.
+    let alphabet = "0123456789abcdef"
+    let body: str = "0x"
+    for i in 0..64u64 {
+        let idx = t.pick(16u64)
+        body = "${body}${alphabet[idx..idx + 1u64]}"
+    }
+    assert neuratrade.config_schema.looks_like_hex_key(body)
+    // Arbitrary bytes must never trap the detector.
+    let len = t.pick(128u64)
+    let noise = std.bytes.Bytes.with_capacity(len)
+    for i in 0..len {
+        noise.push_byte(t.draw<u8>())
+    }
+    let text = noise.to_str() ?? ""
+    let _ = neuratrade.config_schema.looks_like_hex_key(text)
+    let _ = neuratrade.config_schema.looks_like_seed_phrase(text)
+    let _ = neuratrade.config_schema.is_secret_ref(text)
+}

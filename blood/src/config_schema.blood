@@ -1,0 +1,1198 @@
+/// nt_config_schema: typed connection, local risk policy and strategy profile
+/// configuration for NeuraTrade (docs/specs/connection-profiles.md). Pure:
+/// parses TOML/YAML into shared typed structs, validates fail-closed, clamps
+/// portable strategy risk hints against local risk caps, and rejects plaintext
+/// secrets and executable module references. No capabilities required.
+namespace neuratrade.config_schema
+
+/// Failure category for configuration loading/validation. Typed so callers can
+/// fail closed on specific classes (e.g. SecretLeak) without string matching.
+@derive(Copy, Eq, std.Show)
+pub enum ErrorKind {
+    Parse,
+    MissingField,
+    TypeMismatch,
+    BadValue,
+    VersionPin,
+    SecretLeak,
+    ExecutableModule,
+    CapitalExceeded,
+    LiveGate,
+    ExtendsDepth,
+    ExtendsCycle,
+}
+
+/// Structured configuration error. `path` is the dotted key path inside the
+/// document ("" for document-level failures); `msg` never contains secret
+/// values because validation compares shapes, never echoes scalar payloads.
+@derive(Eq, std.Show)
+pub struct ConfigError {
+    pub kind: ErrorKind,
+    pub path: str,
+    pub msg: str,
+}
+
+fn err(kind: ErrorKind, path: str, msg: str) -> ConfigError {
+    ConfigError { kind: kind, path: path.clone(), msg: msg.clone() }
+}
+
+/// Error constructors for the io layer (kept here so `ErrorKind` construction
+/// stays in one module).
+pub fn err_missing_file(path: str) -> ConfigError {
+    err(.MissingField, path, "config file is missing or unreadable")
+}
+
+pub fn err_not_utf8(path: str) -> ConfigError {
+    err(.Parse, path, "config file is not valid UTF-8")
+}
+
+pub fn err_type(path: str, msg: str) -> ConfigError {
+    err(.TypeMismatch, path, msg)
+}
+
+pub fn err_secret(path: str, msg: str) -> ConfigError {
+    err(.SecretLeak, path, msg)
+}
+
+pub fn err_extends_depth(path: str) -> ConfigError {
+    err(.ExtendsDepth, path, "extends chain exceeds max depth 3")
+}
+
+pub fn err_extends_cycle(path: str) -> ConfigError {
+    err(.ExtendsCycle, path, "extends chain has a cycle")
+}
+
+pub fn err_live_gate(path: str, msg: str) -> ConfigError {
+    err(.LiveGate, path, msg)
+}
+
+// ---------------------------------------------------------------------------
+// Format-neutral value tree
+// ---------------------------------------------------------------------------
+
+@derive(std.Json)
+pub struct Entry {
+    pub key: str,
+    pub value: Val,
+}
+
+/// A format-neutral scalar/container tree both TOML and YAML decode into, so
+/// every validation rule runs once regardless of source format.
+@derive(std.Json)
+pub enum Val {
+    Null,
+    Bool { v: bool },
+    Int { v: i64 },
+    Float { v: f64 },
+    Str { v: str },
+    Arr { items: Vec<Val> },
+    Tbl { entries: Vec<Entry> },
+}
+
+/// Converts a parsed TOML document into the shared tree.
+pub fn from_toml(v: toml.Value) -> Val {
+    match v {
+        .Str { v: s } => Val.Str { v: s.clone() },
+        .Int { v: n } => Val.Int { v: n },
+        .Float { v: f } => Val.Float { v: f },
+        .Bool { v: b } => Val.Bool { v: b },
+        .DateTime { raw: r, kind: _ } => Val.Str { v: r.clone() },
+        .Array { items } => {
+            let out: Vec<Val> = Vec.with_capacity(items.len())
+            for item in items {
+                out.push(from_toml(item.clone()))
+            }
+            Val.Arr { items: out }
+        },
+        .Table { entries } => {
+            let out: Vec<Entry> = Vec.with_capacity(entries.len())
+            for e in entries {
+                out.push(Entry { key: e.key.clone(), value: from_toml(e.value.clone()) })
+            }
+            Val.Tbl { entries: out }
+        },
+    }
+}
+
+/// Parses TOML text into the shared tree. Parse coordinates are dropped into
+/// the message so callers never handle partial documents.
+pub fn parse_toml(text: str) -> Val fails { ConfigError } {
+    try {
+        from_toml(toml.parse(text)?)
+    } catch {
+        toml.Error { line, col, msg, .. } => fail err(.Parse, "", "toml line $line col $col: $msg"),
+    }
+}
+
+fn yaml_scalar_val(doc: yaml.Doc, id: yaml.NodeId) -> Val fails { ConfigError } {
+    let style = doc.scalar_style(id)
+    let text = doc.as_str(id) ?? ""
+    if style != yaml.ScalarStyle.Plain {
+        return Val.Str { v: text }
+    }
+    if doc.is_null(id) { return Val.Null }
+    if doc.as_bool(id) is .Some(b) { return Val.Bool { v: b } }
+    if doc.as_i64(id) is .Some(n) { return Val.Int { v: n } }
+    if doc.as_f64(id) is .Some(f) { return Val.Float { v: f } }
+    Val.Str { v: text }
+}
+
+fn yaml_node_val(doc: yaml.Doc, id: yaml.NodeId, depth: u64) -> Val fails { ConfigError } {
+    if depth > 64u64 {
+        fail err(.BadValue, "", "yaml nesting deeper than 64")
+    }
+    let .Some(target) = doc.resolve(id) else {
+        fail err(.Parse, "", "unresolvable yaml alias")
+    }
+    match doc.kind(target) {
+        .Map => {
+            let pairs = doc.pair_count(target)
+            let out: Vec<Entry> = Vec.with_capacity(pairs)
+            for i in 0..pairs {
+                let .Some(k) = doc.at(target, 2u64 * i) else {
+                    fail err(.Parse, "", "yaml map key out of range")
+                }
+                let .Some(v) = doc.at(target, 2u64 * i + 1u64) else {
+                    fail err(.Parse, "", "yaml map value out of range")
+                }
+                let key = doc.as_str(k) ?? ""
+                out.push(Entry { key: key, value: yaml_node_val(doc, v, depth + 1u64)? })
+            }
+            Val.Tbl { entries: out }
+        },
+        .Seq => {
+            let count = doc.child_count(target)
+            let out: Vec<Val> = Vec.with_capacity(count)
+            for i in 0..count {
+                let .Some(item) = doc.at(target, i) else {
+                    fail err(.Parse, "", "yaml seq item out of range")
+                }
+                out.push(yaml_node_val(doc, item, depth + 1u64)?)
+            }
+            Val.Arr { items: out }
+        },
+        .Scalar => yaml_scalar_val(doc, target)?,
+        .Alias => fail err(.Parse, "", "unresolvable yaml alias"),
+        .Doc => {
+            let .Some(root) = doc.at(target, 0u64) else { return Val.Null }
+            yaml_node_val(doc, root, depth + 1u64)?
+        },
+    }
+}
+
+/// Parses YAML 1.2.2 text into the shared tree. Duplicate keys rejected.
+pub fn parse_yaml(text: str) -> Val fails { ConfigError } {
+    let options = yaml.Options { allow_duplicate_keys: false }
+    let doc = try {
+        yaml.Doc.parse(std.bytes.of_str(text), options)?
+    } catch {
+        yaml.Error { line, col, msg, .. } => fail err(.Parse, "", "yaml line $line col $col: $msg"),
+    }
+    if doc.doc_count() == 0u64 { return Val.Null }
+    let .Some(root) = doc.root_id() else { return Val.Null }
+    yaml_node_val(doc, root, 0u64)?
+}
+
+/// Parses text as TOML or YAML chosen by file extension (`.yaml`/`.yml` vs
+/// anything else, TOML canonical).
+pub fn parse_auto(text: str, ext: str) -> Val fails { ConfigError } {
+    if ext == "yaml" || ext == "yml" { parse_yaml(text)? } else { parse_toml(text)? }
+}
+
+// ---------------------------------------------------------------------------
+// Tree accessors with typed failures
+// ---------------------------------------------------------------------------
+
+pub fn Val.get(v: Val, key: str) -> Option<Val> {
+    let .Tbl { entries } = v else { return .None }
+    for e in entries {
+        if e.key == key { return .Some(e.value.clone()) }
+    }
+    .None
+}
+
+pub fn Val.keys(v: Val) -> Vec<str> {
+    let .Tbl { entries } = v else { return [] }
+    let out: Vec<str> = Vec.with_capacity(entries.len())
+    for e in entries {
+        out.push(e.key.clone())
+    }
+    out
+}
+
+fn req_tbl(v: Val, path: str, key: str) -> Val fails { ConfigError } {
+    let .Some(t) = v.get(key) else {
+        fail err(.MissingField, join_path(path, key), "required table missing")
+    }
+    if !(t is .Tbl { .. }) {
+        fail err(.TypeMismatch, join_path(path, key), "expected a table")
+    }
+    t
+}
+
+fn opt_tbl(v: Val, path: str, key: str) -> Option<Val> fails { ConfigError } {
+    let .Some(t) = v.get(key) else { return .None }
+    if !(t is .Tbl { .. }) {
+        fail err(.TypeMismatch, join_path(path, key), "expected a table")
+    }
+    .Some(t)
+}
+
+fn req_str(v: Val, path: str, key: str) -> str fails { ConfigError } {
+    let .Some(s) = v.get(key) else {
+        fail err(.MissingField, join_path(path, key), "required string missing")
+    }
+    let .Str { v: text } = s else {
+        fail err(.TypeMismatch, join_path(path, key), "expected a string")
+    }
+    text
+}
+
+fn opt_str(v: Val, path: str, key: str, fallback: str) -> str fails { ConfigError } {
+    let .Some(s) = v.get(key) else { return fallback.clone() }
+    let .Str { v: text } = s else {
+        fail err(.TypeMismatch, join_path(path, key), "expected a string")
+    }
+    text
+}
+
+fn req_int(v: Val, path: str, key: str) -> i64 fails { ConfigError } {
+    let .Some(s) = v.get(key) else {
+        fail err(.MissingField, join_path(path, key), "required integer missing")
+    }
+    let .Int { v: n } = s else {
+        fail err(.TypeMismatch, join_path(path, key), "expected an integer")
+    }
+    n
+}
+
+fn opt_int(v: Val, path: str, key: str, fallback: i64) -> i64 fails { ConfigError } {
+    let .Some(s) = v.get(key) else { return fallback }
+    let .Int { v: n } = s else {
+        fail err(.TypeMismatch, join_path(path, key), "expected an integer")
+    }
+    n
+}
+
+fn req_bool(v: Val, path: str, key: str) -> bool fails { ConfigError } {
+    let .Some(s) = v.get(key) else {
+        fail err(.MissingField, join_path(path, key), "required boolean missing")
+    }
+    let .Bool { v: b } = s else {
+        fail err(.TypeMismatch, join_path(path, key), "expected a boolean")
+    }
+    b
+}
+
+fn opt_bool(v: Val, path: str, key: str, fallback: bool) -> bool fails { ConfigError } {
+    let .Some(s) = v.get(key) else { return fallback }
+    let .Bool { v: b } = s else {
+        fail err(.TypeMismatch, join_path(path, key), "expected a boolean")
+    }
+    b
+}
+
+fn req_str_list(v: Val, path: str, key: str) -> Vec<str> fails { ConfigError } {
+    let .Some(s) = v.get(key) else {
+        fail err(.MissingField, join_path(path, key), "required string array missing")
+    }
+    let .Arr { items } = s else {
+        fail err(.TypeMismatch, join_path(path, key), "expected an array")
+    }
+    let out: Vec<str> = Vec.with_capacity(items.len())
+    for item in items {
+        let .Str { v: text } = item else {
+            fail err(.TypeMismatch, join_path(path, key), "expected string array items")
+        }
+        out.push(text.clone())
+    }
+    out
+}
+
+fn join_path(path: str, key: str) -> str {
+    if path.is_empty() { key } else { "$path.$key" }
+}
+
+// ---------------------------------------------------------------------------
+// Money: exact decimal string -> integer micro-USDT (1 USDT = 1_000_000)
+// ---------------------------------------------------------------------------
+
+pub const MICROS_PER_USDT: i64 = 1_000_000
+
+@derive(Copy, Eq, Ord, std.Json)
+pub struct Money { pub micros: i64 }
+
+fn is_digit(b: u8) -> bool { b >= 0x30u8 && b <= 0x39u8 }
+
+/// Parses a non-negative decimal string with at most 6 fractional digits into
+/// integer micro-USDT. Anything else fails closed: no float math, ever.
+pub fn parse_money(text: str, path: str) -> Money fails { ConfigError } {
+    let bytes: [u8] = text
+    let n = bytes.len
+    if n == 0u64 {
+        fail err(.TypeMismatch, path, "money value must be a decimal string")
+    }
+    let whole: i64 = 0
+    let frac: i64 = 0
+    let frac_digits: u64 = 0
+    let seen_dot = false
+    let seen_digit = false
+    for i in 0..n {
+        let b = bytes[i]
+        if b == 0x2Eu8 {
+            if seen_dot {
+                fail err(.BadValue, path, "money value has two decimal points")
+            }
+            seen_dot = true
+        } else if !is_digit(b) {
+            fail err(.BadValue, path, "money value must be digits with at most one decimal point")
+        } else {
+            seen_digit = true
+            if seen_dot {
+                frac_digits += 1u64
+                if frac_digits > 6u64 {
+                    fail err(.BadValue, path, "money value has more than 6 fractional digits")
+                }
+                frac = frac * 10 + (b - 0x30u8).to_i64()
+            } else {
+                if whole > 922_337_203_685i64 {
+                    fail err(.BadValue, path, "money value overflows micro-USDT range")
+                }
+                whole = whole * 10 + (b - 0x30u8).to_i64()
+            }
+        }
+    }
+    if !seen_digit {
+        fail err(.BadValue, path, "money value has no digits")
+    }
+    while frac_digits < 6u64 {
+        frac = frac * 10
+        frac_digits += 1u64
+    }
+    // i64::MAX / 1e6 = 9223372036854.775807; bound the whole part first so the
+    // multiply itself cannot trap.
+    if whole > 9223372036854i64 {
+        fail err(.BadValue, path, "money value overflows micro-USDT range")
+    }
+    let micros = whole * MICROS_PER_USDT
+    if micros > 9223372036854775807i64 - frac {
+        fail err(.BadValue, path, "money value overflows micro-USDT range")
+    }
+    Money { micros: micros + frac }
+}
+
+fn req_money(v: Val, path: str, key: str) -> Money fails { ConfigError } {
+    let .Some(s) = v.get(key) else {
+        fail err(.MissingField, join_path(path, key), "required money string missing")
+    }
+    let .Str { v: text } = s else {
+        fail err(.TypeMismatch, join_path(path, key), "money must be a decimal string")
+    }
+    parse_money(text, join_path(path, key))?
+}
+
+// ---------------------------------------------------------------------------
+// Small validated scalar types
+// ---------------------------------------------------------------------------
+
+/// Validates `id` against `[a-z0-9][a-z0-9_-]{1,63}`.
+pub fn check_id(id: str, path: str) -> str fails { ConfigError } {
+    let bytes: [u8] = id
+    let n = bytes.len
+    if n < 2u64 || n > 64u64 {
+        fail err(.BadValue, path, "id must be 2-64 chars of [a-z0-9_-]")
+    }
+    for i in 0..n {
+        let b = bytes[i]
+        let lower = b >= 0x61u8 && b <= 0x7Au8
+        let digit = is_digit(b)
+        let sep = b == 0x5Fu8 || b == 0x2Du8
+        if i == 0u64 && !lower && !digit {
+            fail err(.BadValue, path, "id must start with [a-z0-9]")
+        }
+        if !lower && !digit && !sep {
+            fail err(.BadValue, path, "id chars must be [a-z0-9_-]")
+        }
+    }
+    id.clone()
+}
+
+fn check_enum(text: str, allowed: [str], path: str) -> str fails { ConfigError } {
+    for a in allowed {
+        if text == a { return text.clone() }
+    }
+    fail err(.BadValue, path, "value not in the allowed set")
+}
+
+/// Validates a SemVer version pin (`profile_version`).
+pub fn check_version_pin(text: str, path: str) -> str fails { ConfigError } {
+    try {
+        semver.Version.parse(text)?
+        text.clone()
+    } catch {
+        semver.Error { .. } => fail err(.VersionPin, path, "profile_version is not SemVer"),
+    }
+}
+
+/// Validates a SemVer version requirement (`engine_version`).
+pub fn check_version_req(text: str, path: str) -> str fails { ConfigError } {
+    // Templates write space-separated comparators (">=0.1.0 <1.0.0"); the semver
+    // crate wants them comma-separated.
+    let normalized: str = ""
+    let first = true
+    for part in text.split(" ") {
+        if part.len() > 0u64 {
+            normalized = if first { part.clone() } else { "${normalized}, ${part}" }
+            first = false
+        }
+    }
+    try {
+        semver.VersionReq.parse(normalized)?
+        text.clone()
+    } catch {
+        semver.Error { .. } => fail err(.VersionPin, path, "engine_version is not a SemVer range"),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Secret hygiene
+// ---------------------------------------------------------------------------
+
+/// True when `text` matches the inline hex private key shape `0x[0-9a-fA-F]{64}`.
+pub fn looks_like_hex_key(text: str) -> bool {
+    let bytes: [u8] = text
+    if bytes.len != 66u64 { return false }
+    if bytes[0] != 0x30u8 || (bytes[1] != 0x78u8 && bytes[1] != 0x58u8) { return false }
+    for i in 2..66u64 {
+        let b = bytes[i]
+        let digit = is_digit(b)
+        let lower = b >= 0x61u8 && b <= 0x66u8
+        let upper = b >= 0x41u8 && b <= 0x46u8
+        if !digit && !lower && !upper { return false }
+    }
+    true
+}
+
+/// True when `text` looks like a seed phrase: 12+ lowercase words.
+pub fn looks_like_seed_phrase(text: str) -> bool {
+    let words = text.split(" ")
+    if words.len() < 12u64 { return false }
+    for w in words {
+        let bytes: [u8] = w
+        if bytes.len == 0u64 { return false }
+        for i in 0..bytes.len {
+            let b = bytes[i]
+            if !(b >= 0x61u8 && b <= 0x7Au8) { return false }
+        }
+    }
+    true
+}
+
+/// Secret reference schemes allowed under `[auth]` and `[chain]`.
+pub fn is_secret_ref(text: str) -> bool {
+    text.starts_with("env:") || text.starts_with("file:") ||
+        text.starts_with("kms:") || text.starts_with("wallet_signer:")
+}
+
+/// Validates that a scalar holding a secret is a reference, never raw key
+/// material. Fails with SecretLeak on inline hex keys, seed phrases or
+/// unprefixed values.
+pub fn check_secret_ref(text: str, path: str) -> str fails { ConfigError } {
+    if looks_like_hex_key(text) || looks_like_seed_phrase(text) {
+        fail err(.SecretLeak, path, "plaintext secret material is forbidden; use env:/file:/kms:/wallet_signer: references")
+    }
+    if !is_secret_ref(text) {
+        fail err(.SecretLeak, path, "auth values must be secret references (env:, file:, kms:, wallet_signer:)")
+    }
+    text.clone()
+}
+
+/// Scans every string scalar in the tree for inline secret material. Used on
+/// profiles (which must hold zero secrets) and on whole documents as a safety
+/// net. Never echoes the matched value.
+pub fn scan_no_secrets(v: Val, path: str) fails { ConfigError } {
+    match v {
+        .Str { v: text } => {
+            if looks_like_hex_key(text) {
+                fail err(.SecretLeak, path, "inline hex private key material is forbidden")
+            }
+            if looks_like_seed_phrase(text) {
+                fail err(.SecretLeak, path, "seed phrase material is forbidden")
+            }
+        },
+        .Arr { items } => {
+            for item in items {
+                scan_no_secrets(item, path)?
+            }
+        },
+        .Tbl { entries } => {
+            for e in entries {
+                scan_no_secrets(e.value, join_path(path, e.key))?
+            }
+        },
+        _ => (),
+    }
+}
+
+/// Executable module references are forbidden in data-only profiles: string
+/// scalars ending in a code extension, or keys that name module paths.
+fn is_code_path(text: str) -> bool {
+    text.ends_with(".js") || text.ends_with(".ts") || text.ends_with(".mjs") ||
+        text.ends_with(".cjs") || text.ends_with(".wasm") || text.ends_with(".so")
+}
+
+/// Scans the tree for executable module references (data-only enforcement).
+pub fn scan_no_executable_modules(v: Val, path: str) fails { ConfigError } {
+    match v {
+        .Str { v: text } => {
+            if is_code_path(text) {
+                fail err(.ExecutableModule, path, "executable module paths are forbidden in profiles")
+            }
+        },
+        .Arr { items } => {
+            for item in items {
+                scan_no_executable_modules(item, path)?
+            }
+        },
+        .Tbl { entries } => {
+            for e in entries {
+                if e.key == "rule_module" || e.key == "module_path" {
+                    fail err(.ExecutableModule, join_path(path, e.key), "executable rule modules are forbidden in profiles")
+                }
+                scan_no_executable_modules(e.value, join_path(path, e.key))?
+            }
+        },
+        _ => (),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Typed configuration structs
+// ---------------------------------------------------------------------------
+
+pub const SCHEMA_VERSION: i64 = 1
+
+fn check_schema_version(v: Val) fails { ConfigError } {
+    let version = req_int(v, "", "schema_version")?
+    if version != SCHEMA_VERSION {
+        fail err(.VersionPin, "schema_version", "schema_version must be 1")
+    }
+}
+
+@derive(std.Json)
+pub struct Attribution {
+    pub broker_id: str = "",
+    pub builder_code: str = "",
+    pub builder_fee_bp: i64 = 0,
+}
+
+@derive(std.Json)
+pub struct ConnectionLimits {
+    pub max_total_capital: Money,
+    pub max_concurrent_profiles: i64,
+    pub rate_limit_rps: i64,
+    pub max_open_orders: i64,
+}
+
+@derive(std.Json)
+pub struct ConnectionFees {
+    pub taker_fee_bp: i64,
+    pub maker_fee_bp: i64,
+    pub default_slippage_bp: i64,
+    pub funding_interval_hours: i64,
+}
+
+@derive(std.Json)
+pub struct ConnectionDefaults {
+    pub product_type: str = "",
+    pub margin_mode: str = "",
+    pub leverage: i64 = 1,
+    pub timeframe: str = "",
+}
+
+@derive(std.Json)
+pub struct ChainConfig {
+    pub chain_id: i64,
+    pub rpc_url_ref: str = "",
+    pub ws_url_ref: str = "",
+    pub wallet_address_ref: str = "",
+    pub gas_limit_gwei: i64 = 0,
+    pub max_slippage_bps: i64 = 0,
+}
+
+/// `auth` is never decoded into the struct: it holds secret references only
+/// and is validated in place, keeping secret-adjacent strings out of the
+/// canonical JSON projection entirely.
+@derive(std.Json)
+pub struct ConnectionConfig {
+    pub id: str,
+    pub kind: str,
+    pub venue: str,
+    pub network: str,
+    pub enabled: bool,
+    pub limits: ConnectionLimits,
+    pub fees: ConnectionFees,
+    pub defaults: ConnectionDefaults,
+    pub attribution: Attribution,
+    pub chain: Option<ChainConfig>,
+}
+
+/// Validates a connection document into a typed `ConnectionConfig`.
+pub fn validate_connection(doc: Val) -> ConnectionConfig fails { ConfigError } {
+    if !(doc is .Tbl { .. }) {
+        fail err(.TypeMismatch, "", "connection document must be a table")
+    }
+    check_schema_version(doc)?
+    scan_no_secrets_except_refs(doc, "")?
+    let id = check_id(req_str(doc, "", "id")?, "id")?
+    let kind = check_enum(req_str(doc, "", "kind")?, ["cex", "perp_dex", "wallet"], "kind")?
+    let venue = req_str(doc, "", "venue")?
+    if venue.is_empty() {
+        fail err(.BadValue, "venue", "venue must not be empty")
+    }
+    let network = check_enum(req_str(doc, "", "network")?, ["mainnet", "testnet", "sandbox", "local"], "network")?
+    let enabled = opt_bool(doc, "", "enabled", true)?
+
+    let auth = req_tbl(doc, "", "auth")?
+    let .Tbl { entries: auth_entries } = auth else {
+        fail err(.TypeMismatch, "auth", "auth must be a table")
+    }
+    if auth_entries.len() == 0u64 {
+        fail err(.MissingField, "auth", "auth must reference at least one secret")
+    }
+    for e in auth_entries {
+        let .Str { v: text } = e.value else {
+            fail err(.TypeMismatch, join_path("auth", e.key), "auth values must be secret reference strings")
+        }
+        check_secret_ref(text, join_path("auth", e.key))?
+    }
+
+    let limits_t = req_tbl(doc, "", "limits")?
+    let max_total = req_money(limits_t, "limits", "max_total_capital_usdt")?
+    let limits = ConnectionLimits {
+        max_total_capital: max_total,
+        max_concurrent_profiles: req_int(limits_t, "limits", "max_concurrent_profiles")?,
+        rate_limit_rps: req_int(limits_t, "limits", "rate_limit_rps")?,
+        max_open_orders: req_int(limits_t, "limits", "max_open_orders")?,
+    }
+    if limits.max_concurrent_profiles < 1i64 || limits.rate_limit_rps < 1i64 {
+        fail err(.BadValue, "limits", "max_concurrent_profiles and rate_limit_rps must be positive")
+    }
+
+    let fees_t = req_tbl(doc, "", "fees")?
+    let fees = ConnectionFees {
+        taker_fee_bp: req_int(fees_t, "fees", "taker_fee_bp")?,
+        maker_fee_bp: req_int(fees_t, "fees", "maker_fee_bp")?,
+        default_slippage_bp: req_int(fees_t, "fees", "default_slippage_bp")?,
+        funding_interval_hours: req_int(fees_t, "fees", "funding_interval_hours")?,
+    }
+
+    let defaults = match opt_tbl(doc, "", "defaults")? {
+        .Some(d) => ConnectionDefaults {
+            product_type: opt_str(d, "defaults", "product_type", "")?,
+            margin_mode: opt_str(d, "defaults", "margin_mode", "")?,
+            leverage: opt_int(d, "defaults", "leverage", 1i64)?,
+            timeframe: opt_str(d, "defaults", "timeframe", "")?,
+        },
+        .None => ConnectionDefaults {},
+    }
+
+    let attribution = match opt_tbl(doc, "", "attribution")? {
+        .Some(a) => Attribution {
+            broker_id: opt_str(a, "attribution", "broker_id", "")?,
+            builder_code: opt_str(a, "attribution", "builder_code", "")?,
+            builder_fee_bp: opt_int(a, "attribution", "builder_fee_bp", 0i64)?,
+        },
+        .None => Attribution {},
+    }
+    if attribution.builder_fee_bp < 0i64 {
+        fail err(.BadValue, "attribution.builder_fee_bp", "builder_fee_bp must not be negative")
+    }
+
+    let chain: Option<ChainConfig> = match opt_tbl(doc, "", "chain")? {
+        .Some(c) => {
+            let chain_id = req_int(c, "chain", "chain_id")?
+            let rpc = opt_str(c, "chain", "rpc_url_ref", "")?
+            let ws = opt_str(c, "chain", "ws_url_ref", "")?
+            let wallet = opt_str(c, "chain", "wallet_address_ref", "")?
+            for pair in [(rpc.clone(), "rpc_url_ref"), (ws.clone(), "ws_url_ref"), (wallet.clone(), "wallet_address_ref")] {
+                if !pair.0.is_empty() && !is_secret_ref(pair.0) {
+                    fail err(.SecretLeak, join_path("chain", pair.1), "chain refs must be secret references (env:, file:, kms:)")
+                }
+            }
+            Option.Some(ChainConfig {
+                chain_id: chain_id,
+                rpc_url_ref: rpc,
+                ws_url_ref: ws,
+                wallet_address_ref: wallet,
+                gas_limit_gwei: opt_int(c, "chain", "gas_limit_gwei", 0i64)?,
+                max_slippage_bps: opt_int(c, "chain", "max_slippage_bps", 0i64)?,
+            })
+        },
+        .None => Option.None,
+    }
+    if (kind == "perp_dex" || kind == "wallet") && chain.is_none() {
+        fail err(.MissingField, "chain", "perp_dex and wallet connections require [chain]")
+    }
+
+    ConnectionConfig {
+        id: id,
+        kind: kind,
+        venue: venue,
+        network: network,
+        enabled: enabled,
+        limits: limits,
+        fees: fees,
+        defaults: defaults,
+        attribution: attribution,
+        chain: chain,
+    }
+}
+
+/// Like scan_no_secrets but permits secret reference strings (they carry no
+/// key material). Inline hex keys / seed phrases still fail.
+fn scan_no_secrets_except_refs(v: Val, path: str) fails { ConfigError } {
+    match v {
+        .Str { v: text } => {
+            if is_secret_ref(text) { return () }
+            if looks_like_hex_key(text) {
+                fail err(.SecretLeak, path, "inline hex private key material is forbidden")
+            }
+            if looks_like_seed_phrase(text) {
+                fail err(.SecretLeak, path, "seed phrase material is forbidden")
+            }
+        },
+        .Arr { items } => {
+            for item in items {
+                scan_no_secrets_except_refs(item, path)?
+            }
+        },
+        .Tbl { entries } => {
+            for e in entries {
+                scan_no_secrets_except_refs(e.value, join_path(path, e.key))?
+            }
+        },
+        _ => (),
+    }
+}
+
+@derive(std.Json)
+pub struct RiskCaps {
+    pub min_capital: Money,
+    pub max_position_size_pct: i64,
+    pub max_notional_pct: i64,
+    pub max_daily_loss_pct: i64,
+    pub max_drawdown_pct: i64,
+    pub max_trades_per_day: i64,
+    pub max_trades_per_window: i64,
+    pub max_window_fee_share_bp: i64,
+    pub max_leverage: i64,
+    pub allowed_symbols: Vec<str>,
+    pub allowed_product_types: Vec<str>,
+    pub kill_switch_scope: str,
+}
+
+/// Operator-owned hard risk caps; never loosened by profiles or CLI flags.
+@derive(std.Json)
+pub struct LocalRiskPolicy {
+    pub id: str,
+    pub live_trading_enabled: bool,
+    pub caps: RiskCaps,
+}
+
+/// Validates a local risk policy document, fail-closed.
+pub fn validate_risk_policy(doc: Val) -> LocalRiskPolicy fails { ConfigError } {
+    if !(doc is .Tbl { .. }) {
+        fail err(.TypeMismatch, "", "risk policy document must be a table")
+    }
+    check_schema_version(doc)?
+    scan_no_secrets(doc, "")?
+    let id = check_id(req_str(doc, "", "id")?, "id")?
+    let live = opt_bool(doc, "", "live_trading_enabled", false)?
+    let caps_t = req_tbl(doc, "", "caps")?
+    let scope = check_enum(req_str(caps_t, "caps", "kill_switch_scope")?, ["global", "connection", "profile"], "caps.kill_switch_scope")?
+    let caps = RiskCaps {
+        min_capital: req_money(caps_t, "caps", "min_capital_usdt")?,
+        max_position_size_pct: req_int(caps_t, "caps", "max_position_size_pct")?,
+        max_notional_pct: req_int(caps_t, "caps", "max_notional_pct")?,
+        max_daily_loss_pct: req_int(caps_t, "caps", "max_daily_loss_pct")?,
+        max_drawdown_pct: req_int(caps_t, "caps", "max_drawdown_pct")?,
+        max_trades_per_day: req_int(caps_t, "caps", "max_trades_per_day")?,
+        max_trades_per_window: req_int(caps_t, "caps", "max_trades_per_window")?,
+        max_window_fee_share_bp: req_int(caps_t, "caps", "max_window_fee_share_bp")?,
+        max_leverage: req_int(caps_t, "caps", "max_leverage")?,
+        allowed_symbols: req_str_list(caps_t, "caps", "allowed_symbols")?,
+        allowed_product_types: req_str_list(caps_t, "caps", "allowed_product_types")?,
+        kill_switch_scope: scope,
+    }
+    if caps.max_position_size_pct < 0i64 || caps.max_position_size_pct > 100i64 {
+        fail err(.BadValue, "caps.max_position_size_pct", "must be within 0-100")
+    }
+    if caps.max_leverage < 1i64 {
+        fail err(.BadValue, "caps.max_leverage", "max_leverage must be at least 1")
+    }
+    LocalRiskPolicy { id: id, live_trading_enabled: live, caps: caps }
+}
+
+
+// ---------------------------------------------------------------------------
+// Profile
+// ---------------------------------------------------------------------------
+
+@derive(std.Json)
+pub struct ProfileCapital {
+    pub allocated: Money,
+    pub rebalance_hours: i64,
+    pub compound_profits: bool,
+}
+
+@derive(std.Json)
+pub struct Universe {
+    pub symbols: Vec<str>,
+    pub product_type: str,
+    pub timeframe: str,
+    /// The full validated `[universe]` table, so weights and overrides survive.
+    pub spec: Val,
+}
+
+/// Portable strategy risk hints; effective limits are min(local cap, hint).
+@derive(std.Json)
+pub struct StrategyRisk {
+    pub target_position_size_pct: i64 = 0,
+    pub target_daily_loss_pct: i64 = 0,
+    pub target_drawdown_pct: i64 = 0,
+    pub target_leverage: i64 = 1,
+}
+
+/// Data-only strategy spec. `params`/`rules`/`steps` stay as validated trees:
+/// the schema enforces shape invariants (no modules, allocation sums) without
+/// pinning every strategy-specific knob.
+@derive(std.Json)
+pub struct StrategySpec {
+    pub family: str,
+    pub template: str = "",
+    /// The full validated `[strategy]` table: params, rules, steps, sleeves.
+    pub spec: Val,
+}
+
+@derive(std.Json)
+pub struct HillClimbStage {
+    pub name: str,
+    pub min_equity: Money,
+    pub max_equity: Money,
+    pub target_position_size_pct: i64 = 0,
+    pub target_drawdown_pct: i64 = 0,
+}
+
+@derive(std.Json)
+pub struct HillClimb {
+    pub enabled: bool = false,
+    pub promotion_stage: str = "paper",
+    pub lineage_generation: i64 = 0,
+    pub stages: Vec<HillClimbStage>,
+    /// Validated `{ min, max, step }` mutation bounds per knob.
+    pub mutable_knobs: Val,
+}
+
+@derive(std.Json)
+pub struct Marketplace {
+    pub publishable: bool = false,
+    pub slug: str = "",
+    pub version: str = "",
+    pub license: str = "",
+    pub author: str = "",
+    pub copytrade_mode: str = "disabled",
+    pub provenance_sha256: str = "",
+}
+
+@derive(std.Json)
+pub struct ProfileConfig {
+    pub id: str,
+    pub name: str,
+    pub profile_version: str,
+    pub engine_version: str,
+    pub extends: str = "",
+    pub connection: str,
+    pub risk_policy: str,
+    pub mode: str,
+    pub capital: ProfileCapital,
+    pub universe: Universe,
+    pub strategy_risk: StrategyRisk,
+    pub strategy: StrategySpec,
+    pub hill_climb: Option<HillClimb>,
+    pub marketplace: Option<Marketplace>,
+}
+
+/// Effective risk limits: portable hints clamped by hard local caps
+/// (`min(cap, hint)`; a zero/absent hint inherits the cap).
+@derive(Copy, std.Json)
+pub struct EffectiveRisk {
+    pub position_size_pct: i64,
+    pub daily_loss_pct: i64,
+    pub drawdown_pct: i64,
+    pub leverage: i64,
+}
+
+fn clamp_hint(cap: i64, hint: i64) -> i64 {
+    if hint <= 0i64 { cap } else { std.num.min(cap, hint) }
+}
+
+/// Clamps strategy hints against local risk caps. Monotone: results never
+/// exceed caps regardless of hints.
+pub fn clamp_risk(caps: RiskCaps, hints: StrategyRisk) -> EffectiveRisk {
+    EffectiveRisk {
+        position_size_pct: clamp_hint(caps.max_position_size_pct, hints.target_position_size_pct),
+        daily_loss_pct: clamp_hint(caps.max_daily_loss_pct, hints.target_daily_loss_pct),
+        drawdown_pct: clamp_hint(caps.max_drawdown_pct, hints.target_drawdown_pct),
+        leverage: clamp_hint(caps.max_leverage, hints.target_leverage),
+    }
+}
+
+fn check_pct(n: i64, path: str) -> i64 fails { ConfigError } {
+    if n < 0i64 || n > 100i64 {
+        fail err(.BadValue, path, "percentage must be within 0-100")
+    }
+    n
+}
+
+/// Validates composite strategy step allocations sum to 100.
+fn check_steps(strategy_t: Val) fails { ConfigError } {
+    let .Some(steps_v) = strategy_t.get("steps") else { return () }
+    let .Arr { items } = steps_v else {
+        fail err(.TypeMismatch, "strategy.steps", "steps must be an array")
+    }
+    let total: i64 = 0
+    for step in items {
+        if !(step is .Tbl { .. }) {
+            fail err(.TypeMismatch, "strategy.steps", "each step must be a table")
+        }
+        let alloc = req_int(step, "strategy.steps", "allocation_pct")?
+        check_pct(alloc, "strategy.steps.allocation_pct")?
+        total += alloc
+        scan_no_executable_modules(step, "strategy.steps")?
+        scan_no_secrets(step, "strategy.steps")?
+    }
+    if total != 100i64 {
+        fail err(.BadValue, "strategy.steps", "allocation_pct must sum to 100")
+    }
+}
+
+/// Validates a profile document into a typed `ProfileConfig`. Data-only and
+/// zero-secret enforcement happens here; the returned struct carries no
+/// executable references or secret material.
+pub fn validate_profile(doc: Val) -> ProfileConfig fails { ConfigError } {
+    if !(doc is .Tbl { .. }) {
+        fail err(.TypeMismatch, "", "profile document must be a table")
+    }
+    check_schema_version(doc)?
+    scan_no_secrets(doc, "")?
+    scan_no_executable_modules(doc, "")?
+
+    let id = check_id(req_str(doc, "", "id")?, "id")?
+    let name = req_str(doc, "", "name")?
+    if name.is_empty() {
+        fail err(.BadValue, "name", "name must not be empty")
+    }
+    let profile_version = check_version_pin(req_str(doc, "", "profile_version")?, "profile_version")?
+    let engine_version = check_version_req(req_str(doc, "", "engine_version")?, "engine_version")?
+    let extends = opt_str(doc, "", "extends", "")?
+    let connection = req_str(doc, "", "connection")?
+    if connection.is_empty() {
+        fail err(.BadValue, "connection", "connection must not be empty")
+    }
+    let risk_policy = opt_str(doc, "", "risk_policy", "default-local-risk")?
+    let mode = check_enum(opt_str(doc, "", "mode", "paper")?, ["paper", "testnet", "live"], "mode")?
+
+    let capital_t = req_tbl(doc, "", "capital")?
+    let allocated = req_money(capital_t, "capital", "allocated_usdt")?
+    if allocated.micros <= 0i64 {
+        fail err(.BadValue, "capital.allocated_usdt", "allocated capital must be positive")
+    }
+    let capital = ProfileCapital {
+        allocated: allocated,
+        rebalance_hours: opt_int(capital_t, "capital", "rebalance_hours", 0i64)?,
+        compound_profits: opt_bool(capital_t, "capital", "compound_profits", false)?,
+    }
+    if capital.rebalance_hours < 0i64 {
+        fail err(.BadValue, "capital.rebalance_hours", "rebalance_hours must not be negative")
+    }
+
+    let universe_t = req_tbl(doc, "", "universe")?
+    let symbols = req_str_list(universe_t, "universe", "symbols")?
+    if symbols.is_empty() {
+        fail err(.BadValue, "universe.symbols", "at least one symbol is required")
+    }
+    let universe = Universe {
+        symbols: symbols,
+        product_type: req_str(universe_t, "universe", "product_type")?,
+        timeframe: req_str(universe_t, "universe", "timeframe")?,
+        spec: universe_t.clone(),
+    }
+
+    let strategy_risk = match opt_tbl(doc, "", "strategy_risk")? {
+        .Some(sr) => {
+            let pos = check_pct(opt_int(sr, "strategy_risk", "target_position_size_pct", 0i64)?, "strategy_risk.target_position_size_pct")?
+            let loss = check_pct(opt_int(sr, "strategy_risk", "target_daily_loss_pct", 0i64)?, "strategy_risk.target_daily_loss_pct")?
+            let dd = check_pct(opt_int(sr, "strategy_risk", "target_drawdown_pct", 0i64)?, "strategy_risk.target_drawdown_pct")?
+            let lev = opt_int(sr, "strategy_risk", "target_leverage", 1i64)?
+            if lev < 1i64 {
+                fail err(.BadValue, "strategy_risk.target_leverage", "target_leverage must be at least 1")
+            }
+            StrategyRisk {
+                target_position_size_pct: pos,
+                target_daily_loss_pct: loss,
+                target_drawdown_pct: dd,
+                target_leverage: lev,
+            }
+        },
+        .None => StrategyRisk {},
+    }
+
+    let strategy_t = req_tbl(doc, "", "strategy")?
+    let family = check_enum(req_str(strategy_t, "strategy", "family")?, ["grid", "ladder", "signal", "rules", "composite"], "strategy.family")?
+    let template = opt_str(strategy_t, "strategy", "template", "")?
+    if family == "composite" {
+        check_steps(strategy_t)?
+    }
+
+    let hill_climb: Option<HillClimb> = match opt_tbl(doc, "", "hill_climb")? {
+        .Some(hc) => {
+            let promotion = check_enum(opt_str(hc, "hill_climb", "promotion_stage", "paper")?,
+                ["paper", "testnet", "micro_live", "scaled_live"], "hill_climb.promotion_stage")?
+            let lineage = opt_int(hc, "hill_climb", "lineage_generation", 0i64)?
+            if lineage < 0i64 {
+                fail err(.BadValue, "hill_climb.lineage_generation", "lineage_generation must not be negative")
+            }
+            let stages: Vec<HillClimbStage> = Vec.new()
+            if hc.get("stages") is .Some(stages_v) {
+                let .Arr { items } = stages_v else {
+                    fail err(.TypeMismatch, "hill_climb.stages", "stages must be an array")
+                }
+                let prev_max: i64 = -1i64
+                for stage in items {
+                    if !(stage is .Tbl { .. }) {
+                        fail err(.TypeMismatch, "hill_climb.stages", "each stage must be a table")
+                    }
+                    let min_eq = req_money(stage, "hill_climb.stages", "min_equity_usdt")?
+                    let max_eq = req_money(stage, "hill_climb.stages", "max_equity_usdt")?
+                    if min_eq.micros >= max_eq.micros {
+                        fail err(.BadValue, "hill_climb.stages", "min_equity_usdt must be below max_equity_usdt")
+                    }
+                    if prev_max >= 0i64 && min_eq.micros < prev_max {
+                        fail err(.BadValue, "hill_climb.stages", "stages must not overlap")
+                    }
+                    prev_max = max_eq.micros
+                    check_pct(opt_int(stage, "hill_climb.stages", "target_position_size_pct", 0i64)?, "hill_climb.stages.target_position_size_pct")?
+                    check_pct(opt_int(stage, "hill_climb.stages", "target_drawdown_pct", 0i64)?, "hill_climb.stages.target_drawdown_pct")?
+                    stages.push(HillClimbStage {
+                        name: req_str(stage, "hill_climb.stages", "name")?,
+                        min_equity: min_eq,
+                        max_equity: max_eq,
+                        target_position_size_pct: opt_int(stage, "hill_climb.stages", "target_position_size_pct", 0i64)?,
+                        target_drawdown_pct: opt_int(stage, "hill_climb.stages", "target_drawdown_pct", 0i64)?,
+                    })
+                }
+            }
+            // mutable_knobs: validate { min, max, step } shape and ordering.
+            if hc.get("mutable_knobs") is .Some(knobs_v) {
+                let .Tbl { entries: knob_entries } = knobs_v else {
+                    fail err(.TypeMismatch, "hill_climb.mutable_knobs", "mutable_knobs must be a table")
+                }
+                for k in knob_entries {
+                    if !(k.value is .Tbl { .. }) {
+                        fail err(.TypeMismatch, join_path("hill_climb.mutable_knobs", k.key), "knob must be a table")
+                    }
+                    let lo = req_int(k.value, "hill_climb.mutable_knobs", "min")?
+                    let hi = req_int(k.value, "hill_climb.mutable_knobs", "max")?
+                    let step = req_int(k.value, "hill_climb.mutable_knobs", "step")?
+                    if lo > hi || step <= 0i64 {
+                        fail err(.BadValue, join_path("hill_climb.mutable_knobs", k.key), "require min <= max and step > 0")
+                    }
+                }
+            }
+            scan_no_secrets(hc, "hill_climb")?
+            scan_no_executable_modules(hc, "hill_climb")?
+            Option.Some(HillClimb {
+                enabled: opt_bool(hc, "hill_climb", "enabled", false)?,
+                promotion_stage: promotion,
+                lineage_generation: lineage,
+                stages: stages,
+                mutable_knobs: hc.get("mutable_knobs") ?? Val.Null,
+            })
+        },
+        .None => Option.None,
+    }
+
+    let marketplace: Option<Marketplace> = match opt_tbl(doc, "", "marketplace")? {
+        .Some(m) => {
+            let copytrade = check_enum(opt_str(m, "marketplace", "copytrade_mode", "disabled")?,
+                ["disabled", "signal_only", "mirror"], "marketplace.copytrade_mode")?
+            let publishable = opt_bool(m, "marketplace", "publishable", false)?
+            let version = opt_str(m, "marketplace", "version", "")?
+            if !version.is_empty() {
+                check_version_pin(version, "marketplace.version")?
+            }
+            Option.Some(Marketplace {
+                publishable: publishable,
+                slug: opt_str(m, "marketplace", "slug", "")?,
+                version: version,
+                license: opt_str(m, "marketplace", "license", "")?,
+                author: opt_str(m, "marketplace", "author", "")?,
+                copytrade_mode: copytrade,
+                provenance_sha256: opt_str(m, "marketplace", "provenance_sha256", "")?,
+            })
+        },
+        .None => Option.None,
+    }
+
+    ProfileConfig {
+        id: id,
+        name: name,
+        profile_version: profile_version,
+        engine_version: engine_version,
+        extends: extends,
+        connection: connection,
+        risk_policy: risk_policy,
+        mode: mode,
+        capital: capital,
+        universe: universe,
+        strategy_risk: strategy_risk,
+        strategy: StrategySpec { family: family, template: template, spec: strategy_t.clone() },
+        hill_climb: hill_climb,
+        marketplace: marketplace,
+    }
+}
+
+/// Cross-file gate: a profile may run `live` only when the risk policy
+/// enables live trading AND the connection targets mainnet. Fail-closed.
+pub fn check_live_gate(profile: ProfileConfig, conn: ConnectionConfig, risk: LocalRiskPolicy) fails { ConfigError } {
+    if profile.mode == "live" {
+        if !risk.live_trading_enabled {
+            fail err(.LiveGate, "mode", "live mode requires risk_policy.live_trading_enabled = true")
+        }
+        if conn.network != "mainnet" {
+            fail err(.LiveGate, "mode", "live mode requires connection.network = mainnet")
+        }
+    }
+    if !conn.enabled {
+        fail err(.LiveGate, "connection", "connection is disabled")
+    }
+}
+
+/// Capital partition invariant: sum of allocated capital across profiles bound
+/// to one connection must not exceed the connection aggregate limit, and the
+/// profile count must fit max_concurrent_profiles. Exact integer arithmetic.
+pub fn check_capital_partition(conn: ConnectionConfig, profiles: [ProfileConfig]) fails { ConfigError } {
+    if profiles.len() > conn.limits.max_concurrent_profiles.to_u64() {
+        fail err(.CapitalExceeded, "limits.max_concurrent_profiles", "more profiles than the connection allows")
+    }
+    let total: i64 = 0
+    let cap = conn.limits.max_total_capital.micros
+    for p in profiles {
+        let alloc = p.capital.allocated.micros
+        if alloc > cap - total {
+            fail err(.CapitalExceeded, "limits.max_total_capital_usdt", "allocated capital exceeds the connection aggregate limit")
+        }
+        total += alloc
+    }
+}

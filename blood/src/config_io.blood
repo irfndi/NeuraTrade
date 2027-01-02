@@ -1,0 +1,267 @@
+/// nt_config_io: filesystem/environment loading for NeuraTrade configuration
+/// (docs/specs/connection-profiles.md). Loads `$NEURATRADE_HOME` connection,
+/// risk and profile TOML/YAML files, resolves `extends` chains (acyclic, max
+/// depth 3), enforces POSIX permissions on `file:` secret references and
+/// populates `std.Redacted<str>` so secrets never enter errors or JSON.
+namespace neuratrade.config_io
+
+pub const MAX_EXTENDS_DEPTH: u64 = 3
+
+fn ext_of(path: str) -> str {
+    let parts = path.split(".")
+    if parts.len() < 2u64 { return "" }
+    parts[parts.len() - 1u64].clone()
+}
+
+/// Reads and parses a config file (TOML or YAML by extension) into the shared
+/// value tree.
+pub fn load_tree(path: str) -> neuratrade.config_schema.Val needs { std.sys.Fs } fails { neuratrade.config_schema.ConfigError } {
+    let text = try {
+        std.sys.Fs.read_text(path)?
+    } catch {
+        std.sys.IoError { .. } => fail neuratrade.config_schema.err_missing_file(path),
+        std.Malformed { .. } => fail neuratrade.config_schema.err_not_utf8(path),
+    }
+    neuratrade.config_schema.parse_auto(text, ext_of(path))?
+}
+
+/// Merges `overlay` onto `base`: tables merge key-wise (overlay wins), every
+/// other shape is replaced wholesale by the overlay.
+pub fn merge_trees(move base: neuratrade.config_schema.Val, move overlay: neuratrade.config_schema.Val) -> neuratrade.config_schema.Val {
+    if !(base is neuratrade.config_schema.Val.Tbl { .. }) || !(overlay is neuratrade.config_schema.Val.Tbl { .. }) {
+        return overlay
+    }
+    let neuratrade.config_schema.Val.Tbl { entries: base_entries } = move base else { return overlay }
+    let neuratrade.config_schema.Val.Tbl { entries: over_entries } = move overlay else {
+        return neuratrade.config_schema.Val.Tbl { entries: base_entries }
+    }
+    let out: Vec<neuratrade.config_schema.Entry> = Vec.with_capacity(base_entries.len() + over_entries.len())
+    let used: Vec<bool> = Vec.filled(over_entries.len(), false)
+    for be in base_entries {
+        let found: u64 = 0u64
+        let hit = false
+        for i in 0..over_entries.len() {
+            if over_entries[i].key == be.key {
+                found = i
+                hit = true
+            }
+        }
+        if hit {
+            out.push(neuratrade.config_schema.Entry {
+                key: be.key.clone(),
+                value: merge_trees(be.value.clone(), over_entries[found].value.clone()),
+            })
+            used[found] = true
+        } else {
+            out.push(be.clone())
+        }
+    }
+    for i in 0..over_entries.len() {
+        if !used[i] {
+            out.push(over_entries[i].clone())
+        }
+    }
+    neuratrade.config_schema.Val.Tbl { entries: out }
+}
+
+/// Resolves a profile document's `extends` chain: each base template is loaded
+/// relative to `base_dir`, merged under the child, with cycle detection and a
+/// hard depth cap of 3.
+pub fn resolve_extends(move doc: neuratrade.config_schema.Val, base_dir: str, depth: u64, mut chain: Vec<str>) -> neuratrade.config_schema.Val needs { std.sys.Fs } fails { neuratrade.config_schema.ConfigError } {
+    let extends = match doc.get("extends") {
+        .Some(v) => {
+            let neuratrade.config_schema.Val.Str { v: s } = v else {
+                fail neuratrade.config_schema.err_type("extends", "extends must be a string")
+            }
+            s
+        },
+        .None => return doc,
+    }
+    if extends.is_empty() { return doc }
+    if depth >= MAX_EXTENDS_DEPTH {
+        fail neuratrade.config_schema.err_extends_depth("extends")
+    }
+    let target = std.path.join(base_dir, extends)
+    for prior in chain {
+        if prior == target {
+            fail neuratrade.config_schema.err_extends_cycle("extends")
+        }
+    }
+    chain.push(target.clone())
+    let base = load_tree(target)?
+    let resolved_base = resolve_extends(move base, base_dir, depth + 1u64, mut chain)?
+    merge_trees(move resolved_base, move doc)
+}
+
+/// Loads and validates a connection file.
+pub fn load_connection(path: str) -> neuratrade.config_schema.ConnectionConfig needs { std.sys.Fs } fails { neuratrade.config_schema.ConfigError } {
+    neuratrade.config_schema.validate_connection(load_tree(path)?)?
+}
+
+/// Loads and validates a local risk policy file.
+pub fn load_risk_policy(path: str) -> neuratrade.config_schema.LocalRiskPolicy needs { std.sys.Fs } fails { neuratrade.config_schema.ConfigError } {
+    neuratrade.config_schema.validate_risk_policy(load_tree(path)?)?
+}
+
+/// Loads and validates a profile file, resolving its `extends` chain relative
+/// to the profile file's directory.
+pub fn load_profile(path: str) -> neuratrade.config_schema.ProfileConfig needs { std.sys.Fs } fails { neuratrade.config_schema.ConfigError } {
+    let doc = load_tree(path)?
+    let base_dir = std.path.parent(path) ?? "."
+    let chain: Vec<str> = Vec.new()
+    let merged = resolve_extends(move doc, base_dir, 0u64, mut chain)?
+    neuratrade.config_schema.validate_profile(merged)?
+}
+
+/// Loads every connection/risk/profile under `$NEURATRADE_HOME` and validates
+/// the cross-file gates: live-mode gating and the per-connection capital
+/// partition invariant.
+pub fn validate_home(home: str) needs { std.sys.Fs } fails { neuratrade.config_schema.ConfigError } {
+    let risk_dir = std.path.join(home, "risk")
+    let conn_dir = std.path.join(home, "connections")
+    let prof_dir = std.path.join(home, "profiles")
+
+    let risks: Vec<neuratrade.config_schema.LocalRiskPolicy> = Vec.new()
+    if std.sys.Fs.exists(risk_dir) ?? false {
+        let entries = try {
+            std.sys.Fs.list(risk_dir)?
+        } catch {
+            std.sys.IoError { .. } => fail neuratrade.config_schema.err_missing_file(risk_dir),
+        }
+        for entry in entries {
+            let name = entry.name
+            if name.ends_with(".toml") || name.ends_with(".yaml") || name.ends_with(".yml") {
+                risks.push(load_risk_policy(std.path.join(risk_dir, name))?)
+            }
+        }
+    }
+    let conns: Vec<neuratrade.config_schema.ConnectionConfig> = Vec.new()
+    if std.sys.Fs.exists(conn_dir) ?? false {
+        let entries = try {
+            std.sys.Fs.list(conn_dir)?
+        } catch {
+            std.sys.IoError { .. } => fail neuratrade.config_schema.err_missing_file(conn_dir),
+        }
+        for entry in entries {
+            let name = entry.name
+            if name.ends_with(".toml") || name.ends_with(".yaml") || name.ends_with(".yml") {
+                conns.push(load_connection(std.path.join(conn_dir, name))?)
+            }
+        }
+    }
+    let profiles: Vec<neuratrade.config_schema.ProfileConfig> = Vec.new()
+    if std.sys.Fs.exists(prof_dir) ?? false {
+        let entries = try {
+            std.sys.Fs.list(prof_dir)?
+        } catch {
+            std.sys.IoError { .. } => fail neuratrade.config_schema.err_missing_file(prof_dir),
+        }
+        for entry in entries {
+            let name = entry.name
+            if name.ends_with(".toml") || name.ends_with(".yaml") || name.ends_with(".yml") {
+                profiles.push(load_profile(std.path.join(prof_dir, name))?)
+            }
+        }
+    }
+
+    // Fail closed on ambiguous bindings: duplicate connection or risk ids.
+    for i in 0..conns.len() {
+        for j in i + 1u64..conns.len() {
+            if conns[i].id == conns[j].id {
+                fail neuratrade.config_schema.err_type("connections", "duplicate connection id in home")
+            }
+        }
+    }
+    for i in 0..risks.len() {
+        for j in i + 1u64..risks.len() {
+            if risks[i].id == risks[j].id {
+                fail neuratrade.config_schema.err_type("risk", "duplicate risk policy id in home")
+            }
+        }
+    }
+
+    for p in profiles {
+        let policies: Vec<neuratrade.config_schema.LocalRiskPolicy> = Vec.new()
+        for r in risks {
+            if r.id == p.risk_policy { policies.push(r.clone()) }
+        }
+        if policies.is_empty() {
+            fail neuratrade.config_schema.err_live_gate("risk_policy", "profile references an unknown risk policy")
+        }
+        if p.connection == "simulated" {
+            // Simulated profiles carry no real capital, but mode validation
+            // still applies: live mode requires a real mainnet connection.
+            if p.mode == "live" {
+                fail neuratrade.config_schema.err_live_gate("mode", "simulated connection cannot run live")
+            }
+            continue
+        }
+        let matching: Vec<neuratrade.config_schema.ConnectionConfig> = Vec.new()
+        for c in conns {
+            if c.id == p.connection { matching.push(c.clone()) }
+        }
+        if matching.is_empty() {
+            fail neuratrade.config_schema.err_live_gate("connection", "profile references an unknown connection")
+        }
+        let conn = matching[0].clone()
+        neuratrade.config_schema.check_live_gate(p.clone(), conn.clone(), policies[0].clone())?
+        let bound: Vec<neuratrade.config_schema.ProfileConfig> = Vec.new()
+        for q in profiles {
+            if q.connection == p.connection { bound.push(q.clone()) }
+        }
+        neuratrade.config_schema.check_capital_partition(conn, bound)?
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Secret reference resolution
+// ---------------------------------------------------------------------------
+
+/// Resolves an `env:` reference into a redacted secret. Missing variables fail
+/// closed — no empty secret ever passes.
+pub fn resolve_env_ref(reference: str) -> std.Redacted<str> needs { std.sys.Env } fails { neuratrade.config_schema.ConfigError } {
+    if !reference.starts_with("env:") {
+        fail neuratrade.config_schema.err_type("secret_ref", "expected an env: reference")
+    }
+    let parts = reference.split(":")
+    if parts.len() < 2u64 {
+        fail neuratrade.config_schema.err_type("secret_ref", "env: reference needs a variable name")
+    }
+    let var = parts[1]
+    if var.is_empty() {
+        fail neuratrade.config_schema.err_type("secret_ref", "env: reference needs a variable name")
+    }
+    match std.sys.Env.var(var) {
+        .Some(value) => {
+            if value.is_empty() {
+                fail neuratrade.config_schema.err_type("secret_ref", "environment variable is empty")
+            }
+            std.Redacted.new(value)
+        },
+        .None => fail neuratrade.config_schema.err_type("secret_ref", "environment variable is not set"),
+    }
+}
+
+/// Resolves a `file:` reference, enforcing POSIX privacy: group/other-readable
+/// secret files are refused (`mode & 0o077 != 0`).
+pub fn resolve_file_ref(path: str) -> std.Redacted<str> needs { std.sys.Fs } fails { neuratrade.config_schema.ConfigError } {
+    let stat = try {
+        std.sys.Fs.stat(path)?
+    } catch {
+        std.sys.IoError { .. } => fail neuratrade.config_schema.err_missing_file(path),
+    }
+    if stat.mode & 0o077u16 != 0u16 {
+        fail neuratrade.config_schema.err_secret("secret_ref", "secret file is group/other readable; chmod 0600 required")
+    }
+    let text = try {
+        std.sys.Fs.read_text(path)?
+    } catch {
+        std.sys.IoError { .. } => fail neuratrade.config_schema.err_missing_file(path),
+        std.Malformed { .. } => fail neuratrade.config_schema.err_not_utf8(path),
+    }
+    let trimmed = text.trim()
+    if trimmed.is_empty() {
+        fail neuratrade.config_schema.err_secret("secret_ref", "secret file is empty")
+    }
+    std.Redacted.new(trimmed)
+}
