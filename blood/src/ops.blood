@@ -395,7 +395,8 @@ pub struct PortfolioResult {
 }
 
 /// Portfolio summary with fixed-point multiplication; positions without a mark
-/// price contribute no value and carry value null.
+/// price, or whose exact value falls outside micro precision, contribute no
+/// value and carry value null.
 pub fn portfolio_summary(state: neuratrade.state.StateFile, move source: str, move generated_at: str) -> Result<PortfolioResult, neuratrade.contract.OpError> {
     let positions = Vec.new<PositionOut>()
     let total_micros: i64 = 0
@@ -409,10 +410,14 @@ pub fn portfolio_summary(state: neuratrade.state.StateFile, move source: str, mo
             }
             let value: Option<i64> = match mark {
                 .Some(m) => {
-                    let scaled = quantity.decimal().checked_mul(m.decimal())?
-                    let micros_decimal = scaled.checked_mul(decimal.Decimal.from_i64(neuratrade.money.MICROS_PER_USDT))?
-                    let whole = decimal.Decimal.rescale_exact(micros_decimal, 0u8)?
-                    .Some(whole.to_i64_trunc()?)
+                    try {
+                        let scaled = quantity.decimal().checked_mul(m.decimal())?
+                        let micros_decimal = scaled.checked_mul(decimal.Decimal.from_i64(neuratrade.money.MICROS_PER_USDT))?
+                        let whole = decimal.Decimal.rescale_exact(micros_decimal, 0u8)?
+                        .Some(whole.to_i64_trunc()?)
+                    } catch {
+                        _ => .None,
+                    }
                 },
                 .None => .None,
             }
