@@ -38,9 +38,10 @@ fn mk_profile(allocated_micros: i64, move id: str, move mode: str) -> neuratrade
             symbols: ["BTC/USDT:USDT"],
             product_type: "USDT-FUTURES",
             timeframe: "5m",
+            spec: neuratrade.config_schema.Val.Null,
         },
         strategy_risk: neuratrade.config_schema.StrategyRisk {},
-        strategy: neuratrade.config_schema.StrategySpec { family: "grid", template: "gridScalp" },
+        strategy: neuratrade.config_schema.StrategySpec { family: "grid", template: "gridScalp", spec: neuratrade.config_schema.Val.Null },
         hill_climb: Option.None,
         marketplace: Option.None,
     }
@@ -64,6 +65,35 @@ test "templates: all seven files load and validate cleanly" {
             let profile = neuratrade.config_io.load_profile(path)?
             assert profile.mode == "paper"
         }
+        // Validated strategy/universe/hill-climb subtrees survive the load:
+        // the composite ensemble keeps its three sleeves.
+        let ensemble = neuratrade.config_io.load_profile("$base/profiles/default-signal-ensemble.yaml")?
+        let .Tbl { entries: strat_entries } = ensemble.strategy.spec else {
+            assert false
+            return ()
+        }
+        let found_steps = false
+        for e in strat_entries {
+            if e.key == "steps" {
+                let .Arr { items } = e.value else { assert false; return () }
+                assert items.len() == 3u64
+                found_steps = true
+            }
+        }
+        assert found_steps
+        let ladder = neuratrade.config_io.load_profile("$base/profiles/default-ladder-hillclimb.toml")?
+        assert ladder.hill_climb is .Some(_)
+        let .Some(hc) = ladder.hill_climb else { assert false; return () }
+        assert hc.mutable_knobs is neuratrade.config_schema.Val.Tbl { .. }
+        let .Tbl { entries: uni_entries } = ladder.universe.spec else {
+            assert false
+            return ()
+        }
+        let found_weights = false
+        for e in uni_entries {
+            if e.key == "symbol_weights" { found_weights = true }
+        }
+        assert found_weights
     }
 }
 
@@ -204,6 +234,12 @@ test "malformed inputs fail with typed errors" {
 
     // Money precision beyond 6 decimals fails closed.
     expect_err(try neuratrade.config_schema.parse_money("1.0000001", "test"), neuratrade.config_schema.ErrorKind.BadValue)
+
+    // Money at the i64 micro-USDT boundary fails closed instead of trapping.
+    expect_err(try neuratrade.config_schema.parse_money("9223372036854.775808", "test"), neuratrade.config_schema.ErrorKind.BadValue)
+    expect_err(try neuratrade.config_schema.parse_money("99999999999999999999", "test"), neuratrade.config_schema.ErrorKind.BadValue)
+    let max_ok = neuratrade.config_schema.parse_money("9223372036854.775807", "test")?
+    assert max_ok.micros == 9223372036854775807i64
 
     // Composite allocation must sum to 100.
     let split = "schema_version = 1\nid = \"aa\"\nname = \"x\"\nprofile_version = \"0.1.0\"\nengine_version = \">=0.1.0\"\nconnection = \"simulated\"\nmode = \"paper\"\n[capital]\nallocated_usdt = \"1.0\"\nrebalance_hours = 0\ncompound_profits = false\n[universe]\nsymbols = [\"BTC/USDT:USDT\"]\nproduct_type = \"X\"\ntimeframe = \"5m\"\n[strategy]\nfamily = \"composite\"\n[[strategy.steps]]\nname = \"a\"\nfamily = \"signal\"\ntemplate = \"t\"\nallocation_pct = 60\n[[strategy.steps]]\nname = \"b\"\nfamily = \"signal\"\ntemplate = \"t\"\nallocation_pct = 30\n"
