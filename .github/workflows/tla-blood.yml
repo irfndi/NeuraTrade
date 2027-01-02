@@ -65,11 +65,12 @@ jobs:
       - name: Install pinned Blood
         run: |
           scripts/install-blood-toolchain.sh
+          "$HOME/.blood/bin/blood" --version
           echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
 
       - name: Build tla-blood
         working-directory: tla-blood
-        run: BLOOD_CC="$PWD/scripts/blood-cc.sh" blood build tla_blood.main -o ./tla-blood
+        run: BLOOD_CC="$GITHUB_WORKSPACE/scripts/zig/blood-cc-zig.sh" blood build tla_blood.main -o ./tla-blood
 
       - name: Check risk model
         run: |

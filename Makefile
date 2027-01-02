@@ -196,7 +196,7 @@ native-ship: ## Print the box deploy recipe (set BOX_HOST; prints only)
 	@echo "scp crates/target/x86_64-unknown-linux-gnu/release/nt-cli $${BOX_HOST:?set BOX_HOST}:/opt/neuratrade/bin/nt-cli"
 	@echo "ssh $${BOX_HOST:?set BOX_HOST} 'pm2 restart nt-cli'"
 
-.PHONY: blood-check blood-test blood-build blood-bridge-build blood-bridge-subprocess-build blood-bridge-check-binary blood-bridge-import-boundary blood-bridge-parity blood-bridge-bench blood-bridge-package blood-grid-parity blood-parity migration-status scalping-signal-fixtures
+.PHONY: blood-check blood-test blood-build blood-bridge-build blood-bridge-subprocess-build blood-bridge-check-binary blood-bridge-import-boundary blood-bridge-parity blood-bridge-bench blood-bridge-package blood-grid-parity blood-parity blood-indicators-parity migration-status parity-typecheck scalping-signal-fixtures
 
 PARITY_FIXTURES_DIR ?= fixtures/money-risk-parity
 
@@ -271,5 +271,11 @@ blood-bridge-package: blood-bridge-build build-ts blood-bridge-check-binary ## B
 migration-status: ## Measure progress against the frozen Blood migration baseline
 	@python3 scripts/blood-migration-counter.py
 
-scalping-signal-fixtures: ## Verify frozen TypeScript scalping signal-flow golden fixtures
+blood-indicators-parity: ## Check isolated Blood indicator/statistic arithmetic against TypeScript
+	@bun scripts/blood-indicators-parity.ts
+
+parity-typecheck: ## Strictly typecheck the root Blood parity harnesses
+	@cd services/neuratrade-cli-ts && ./node_modules/.bin/tsc --ignoreConfig --noEmit --strict --skipLibCheck --target ES2024 --module ESNext --moduleResolution bundler --allowImportingTsExtensions --types bun ../../scripts/check-scalping-signal-parity.ts ../../scripts/blood-indicators-parity.ts
+
+scalping-signal-fixtures: parity-typecheck ## Verify frozen TypeScript scalping signal-flow golden fixtures
 	@bun scripts/check-scalping-signal-parity.ts
