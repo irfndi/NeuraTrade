@@ -18,7 +18,10 @@ pub const MARKET_LIMIT_MIN: u64 = 1u64
 pub const MARKET_LIMIT_MAX: u64 = 200u64
 
 pub fn operation_names() -> Vec<str> {
-    [OP_SYSTEM_STATUS, OP_MARKET_CANDLES, OP_MARKET_SNAPSHOT, OP_RISK_STATUS, OP_RISK_READINESS, OP_TRADE_PORTFOLIO]
+    [
+        OP_SYSTEM_STATUS, OP_MARKET_CANDLES, OP_MARKET_SNAPSHOT, OP_RISK_STATUS, OP_RISK_READINESS, OP_TRADE_PORTFOLIO,
+        neuratrade.hill_climb_ops.OP_HILL_CLIMB_START, neuratrade.hill_climb_ops.OP_HILL_CLIMB_STATUS, neuratrade.hill_climb_ops.OP_HILL_CLIMB_STOP,
+    ]
 }
 
 @derive(std.Json)

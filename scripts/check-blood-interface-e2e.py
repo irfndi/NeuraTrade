@@ -450,9 +450,31 @@ def main():
     drain_until({2})
     tools = (((responses.get(2, {}).get("result") or {}).get("tools")) or [])
     names = sorted(t.get("name") for t in tools)
-    want_tools = sorted(["nt_system_status", "nt_market_snapshot", "nt_market_candles", "nt_portfolio_summary", "nt_risk_status", "nt_readiness_check"])
-    record("mcp tools/list six read-only tools", names == want_tools and all((t.get("annotations") or {}).get("readOnlyHint") for t in tools), json.dumps(names))
+    want_tools = sorted([
+        "nt_system_status", "nt_market_snapshot", "nt_market_candles", "nt_portfolio_summary", "nt_risk_status", "nt_readiness_check",
+        "nt_hill_climb_start", "nt_hill_climb_status", "nt_hill_climb_stop",
+    ])
     by_name = {t.get("name"): t for t in tools}
+    want_read_only = sorted([
+        "nt_system_status", "nt_market_snapshot", "nt_market_candles", "nt_portfolio_summary", "nt_risk_status", "nt_readiness_check",
+        "nt_hill_climb_status",
+    ])
+    read_only = sorted(t.get("name") for t in tools if (t.get("annotations") or {}).get("readOnlyHint") is True)
+    hill_climb_closed_world = all(
+        ((by_name.get(name) or {}).get("annotations") or {}).get("openWorldHint") is False
+        for name in ("nt_hill_climb_start", "nt_hill_climb_status", "nt_hill_climb_stop")
+    )
+    stop_annotations = (by_name.get("nt_hill_climb_stop") or {}).get("annotations") or {}
+    start_annotations = (by_name.get("nt_hill_climb_start") or {}).get("annotations") or {}
+    record(
+        "mcp tools/list read-only and side-effect-accurate hill-climb tools",
+        names == want_tools
+        and read_only == want_read_only
+        and hill_climb_closed_world
+        and stop_annotations.get("destructiveHint") is True
+        and start_annotations.get("destructiveHint") is False,
+        json.dumps({"names": names, "read_only": read_only}),
+    )
     market_open_world = all(((by_name.get(name) or {}).get("annotations") or {}).get("openWorldHint") is True for name in ("nt_market_snapshot", "nt_market_candles"))
     local_closed_world = all(((by_name.get(name) or {}).get("annotations") or {}).get("openWorldHint") is False for name in ("nt_system_status", "nt_portfolio_summary", "nt_risk_status", "nt_readiness_check"))
     record("mcp market tools declare open-world access", market_open_world and local_closed_world, json.dumps({name: ((tool.get("annotations") or {}).get("openWorldHint")) for name, tool in by_name.items()}))
@@ -596,6 +618,251 @@ def main():
         f"bogus={'error' in bogus_frame} null={'error' in null_frame} raw={raw_error_frames[:2]}",
     )
     record("mcp survived garbage frames", responses.get(10) is not None, "")
+
+    # --- Hill-climb CLI + MCP operation surface ---------------------------
+    hc_home = os.path.join(fixtures, "hill-home")
+    hc_conn = "bitget-futures-default"
+    os.makedirs(os.path.join(hc_home, "profiles"), exist_ok=True)
+    os.makedirs(os.path.join(hc_home, "datasets", hc_conn), exist_ok=True)
+    with open(os.path.join(hc_home, "profiles", "aa.toml"), "w") as fh:
+        fh.write('id = "aa"\n')
+    with open(os.path.join(hc_home, "profiles", "bb.toml"), "w") as fh:
+        fh.write('id = "bb"\n')
+    dataset_doc = {
+        "venue": "bitget",
+        "source_timeframe": "15m",
+        "panel_timeframe": "15m",
+        "symbols": ["BTC/USDT:USDT"],
+        "first_bar_ms": 1000,
+        "last_bar_ms": 2000,
+        "bar_count_by_symbol": [{"symbol": "BTC/USDT:USDT", "bars": 10}],
+        "content_hash": "sha256:fixture",
+    }
+    with open(os.path.join(hc_home, "datasets", hc_conn, "aa.json"), "w") as fh:
+        fh.write(json.dumps(dataset_doc))
+    hc_env = dict(os.environ, NEURATRADE_HOME=hc_home)
+
+    def hc_cli(cli_args):
+        # nosemgrep: python.lang.security.audit.dangerous-subprocess-use-audit
+        # list-form argv, no shell: arguments are never re-parsed or interpolated.
+        return subprocess.run([binary] + cli_args, capture_output=True, text=True, timeout=30, env=hc_env)
+
+    hc_start_args = [
+        "strategy", "hill-climb", "start", "--connection", hc_conn, "--profile", "aa",
+        "--mode", "backtest", "--max-trials", "5", "--max-compute-ms", "1000", "--seed", "7", "--json",
+    ]
+    proc = hc_cli(hc_start_args)
+    start_env = envelope_of(proc)
+    shape = check_envelope_shape(start_env, "strategy.hill_climb.start")
+    start_result = start_env.get("result") or {}
+    start_run = start_result.get("run") or {}
+    run_id = start_run.get("run_id") or ""
+    record(
+        "cli hill-climb start returns a queued run with pinned seed and dataset",
+        proc.returncode == 0
+        and shape is None
+        and start_env.get("ok") is True
+        and start_env.get("mode") == "backtest"
+        and start_run.get("state") == "queued"
+        and start_result.get("seed") == 7
+        and run_id.startswith("run-")
+        and (start_result.get("dataset") or {}).get("venue") == "bitget",
+        f"exit={proc.returncode} shape={shape} result={json.dumps(start_result)[:160]}",
+    )
+
+    proc = hc_cli(["strategy", "hill-climb", "status", "--connection", hc_conn, "--profile", "aa", "--run-id", run_id, "--json"])
+    status_env = envelope_of(proc)
+    shape = check_envelope_shape(status_env, "strategy.hill_climb.status")
+    status_result = status_env.get("result") or {}
+    record(
+        "cli hill-climb status is a read-only snapshot",
+        proc.returncode == 0
+        and shape is None
+        and status_env.get("ok") is True
+        and status_result.get("run_id") == run_id
+        and status_result.get("state") == "queued"
+        and (status_result.get("budget") or {}).get("max_trials") == 5
+        and (status_result.get("progress") or {}).get("trials_started") == 0,
+        f"exit={proc.returncode} shape={shape}",
+    )
+
+    proc = hc_cli(hc_start_args)
+    conflict_env = envelope_of(proc)
+    shape = check_envelope_shape(conflict_env, "strategy.hill_climb.start")
+    conflict_err = conflict_env.get("error") or {}
+    record(
+        "cli hill-climb second writer conflict is a typed state error",
+        proc.returncode == 2
+        and shape is None
+        and conflict_env.get("ok") is False
+        and conflict_err.get("code") == "run_conflict"
+        and conflict_err.get("category") == "state"
+        and (conflict_err.get("details") or {}).get("run_id") == run_id,
+        f"exit={proc.returncode} err={json.dumps(conflict_err)[:160]}",
+    )
+
+    hc_stop_args = ["strategy", "hill-climb", "stop", "--connection", hc_conn, "--profile", "aa", "--run-id", run_id, "--json"]
+    proc = hc_cli(hc_stop_args)
+    stop_env = envelope_of(proc)
+    shape = check_envelope_shape(stop_env, "strategy.hill_climb.stop")
+    stopped_run = (stop_env.get("result") or {}).get("run") or {}
+    record(
+        "cli hill-climb stop returns a stopped operator_stop snapshot",
+        proc.returncode == 0
+        and shape is None
+        and stop_env.get("ok") is True
+        and stopped_run.get("state") == "stopped"
+        and stopped_run.get("stop_reason") == "operator_stop",
+        f"exit={proc.returncode} shape={shape}",
+    )
+    proc = hc_cli(hc_stop_args)
+    stop_again_env = envelope_of(proc)
+    stop_again_run = (stop_again_env.get("result") or {}).get("run") or {}
+    record(
+        "cli hill-climb stop is idempotent",
+        proc.returncode == 0
+        and stop_again_env.get("ok") is True
+        and stop_again_run.get("state") == "stopped"
+        and stop_again_run.get("stop_reason") == "operator_stop"
+        and (stop_again_run.get("progress") or {}).get("compute_ms") == (stopped_run.get("progress") or {}).get("compute_ms"),
+        f"exit={proc.returncode}",
+    )
+
+    proc = hc_cli(["strategy", "hill-climb", "status", "--connection", hc_conn, "--profile", "aa", "--run-id", "run-missing", "--json"])
+    unknown_env = envelope_of(proc)
+    unknown_err = unknown_env.get("error") or {}
+    record(
+        "cli hill-climb unknown run id is a typed state error",
+        proc.returncode == 2
+        and unknown_env.get("ok") is False
+        and unknown_err.get("code") == "run_not_found"
+        and unknown_err.get("category") == "state"
+        and (unknown_err.get("details") or {}).get("run_id") == "run-missing",
+        f"exit={proc.returncode} err={json.dumps(unknown_err)[:160]}",
+    )
+
+    malformed_cases = [
+        ("unknown flag", ["strategy", "hill-climb", "status", "--connection", hc_conn, "--profile", "aa", "--run-id", run_id, "--bogus", "1"], "arguments"),
+        ("duplicate flag", ["strategy", "hill-climb", "status", "--connection", hc_conn, "--connection", hc_conn, "--profile", "aa", "--run-id", run_id], "connection_id"),
+        ("zero max trials", ["strategy", "hill-climb", "start", "--connection", hc_conn, "--profile", "aa", "--mode", "backtest", "--max-trials", "0", "--max-compute-ms", "1"], "budget.max_trials"),
+        ("overflow max trials", ["strategy", "hill-climb", "start", "--connection", hc_conn, "--profile", "aa", "--mode", "backtest", "--max-trials", "4294967296", "--max-compute-ms", "1"], "budget.max_trials"),
+        ("zero compute budget", ["strategy", "hill-climb", "start", "--connection", hc_conn, "--profile", "aa", "--mode", "backtest", "--max-trials", "1", "--max-compute-ms", "0"], "budget.max_compute_ms"),
+        ("wrong scalar type", ["strategy", "hill-climb", "start", "--connection", hc_conn, "--profile", "aa", "--mode", "backtest", "--max-trials", "abc", "--max-compute-ms", "1"], "budget.max_trials"),
+        ("missing run id", ["strategy", "hill-climb", "status", "--connection", hc_conn, "--profile", "aa"], "run_id"),
+    ]
+    malformed_ok = True
+    malformed_details = []
+    for label, args, want_field in malformed_cases:
+        proc = hc_cli(args)
+        env = envelope_of(proc)
+        shape = check_envelope_shape(env, env.get("op", ""))
+        err = env.get("error") or {}
+        ok = (
+            proc.returncode == 2
+            and shape is None
+            and env.get("ok") is False
+            and err.get("code") == "invalid_request"
+            and err.get("category") == "usage"
+            and (err.get("details") or {}).get("field") == want_field
+        )
+        if not ok:
+            malformed_ok = False
+            malformed_details.append(f"{label}: exit={proc.returncode} shapeless={shape is None} err={json.dumps(err)[:120]}")
+    record("cli hill-climb malformed arguments are typed invalid_request usage errors", malformed_ok, "; ".join(malformed_details))
+
+    proc = hc_cli(["strategy", "hill-climb", "status", "--connection", hc_conn, "--profile", "aa", "--run-id", run_id, "--json"])
+    final_status_env = envelope_of(proc)
+
+    # MCP over the same hill-climb home: parity with CLI, isError on failures.
+    # nosemgrep: python.lang.security.audit.dangerous-subprocess-use-audit
+    hc_mcp = subprocess.Popen([binary, "mcp"], stdin=subprocess.PIPE, stdout=subprocess.PIPE, env=hc_env)
+    os.set_blocking(hc_mcp.stdout.fileno(), False)
+    hc_responses = {}
+    hc_buf = b""
+
+    def hc_send(frame):
+        hc_mcp.stdin.write((frame if frame.endswith("\n") else frame + "\n").encode())
+        hc_mcp.stdin.flush()
+
+    def hc_rpc(rid, method, params=None):
+        frame = {"jsonrpc": "2.0", "id": rid, "method": method}
+        if params is not None:
+            frame["params"] = params
+        hc_send(json.dumps(frame))
+
+    def hc_drain(ids, timeout=20.0):
+        nonlocal hc_buf
+        deadline = time.monotonic() + timeout
+        pending = set(ids)
+        while pending and time.monotonic() < deadline:
+            ready, _, _ = select.select([hc_mcp.stdout], [], [], max(0.0, deadline - time.monotonic()))
+            if not ready:
+                break
+            chunk = hc_mcp.stdout.read()
+            if not chunk:
+                break
+            hc_buf += chunk
+            while b"\n" in hc_buf:
+                raw, hc_buf = hc_buf.split(b"\n", 1)
+                line = raw.decode().strip()
+                if not line:
+                    continue
+                try:
+                    frame = json.loads(line)
+                except json.JSONDecodeError:
+                    continue
+                if isinstance(frame, dict) and "id" in frame:
+                    hc_responses[frame["id"]] = frame
+                    pending.discard(frame["id"])
+        return not pending
+
+    hc_send(json.dumps({"jsonrpc": "2.0", "method": "notifications/initialized"}))
+    hc_rpc(1, "initialize", {"protocolVersion": "2025-06-18", "capabilities": {}, "clientInfo": {"name": "nt-e2e-hc", "version": "0"}})
+    hc_drain({1})
+    hc_rpc(10, "tools/call", {"name": "nt_hill_climb_status", "arguments": {"connection_id": hc_conn, "profile_id": "aa", "run_id": run_id}})
+    hc_rpc(11, "tools/call", {"name": "nt_hill_climb_status", "arguments": {"connection_id": hc_conn, "profile_id": "aa", "run_id": "run-missing"}})
+    hc_rpc(12, "tools/call", {"name": "nt_hill_climb_start", "arguments": {"connection_id": hc_conn, "profile_id": "aa", "mode": "backtest", "budget": {"max_trials": 0, "max_compute_ms": 1}}})
+    hc_rpc(13, "tools/call", {"name": "nt_hill_climb_start", "arguments": {"connection_id": hc_conn, "profile_id": "aa", "mode": "backtest", "budget": {"max_trials": 1, "max_compute_ms": 1}, "seed": "x"}})
+    hc_rpc(14, "tools/call", {"name": "nt_hill_climb_start", "arguments": {"connection_id": hc_conn, "profile_id": "aa", "mode": "backtest", "budget": {"max_trials": 1, "max_compute_ms": 1}, "extra": 1}})
+    hc_drain({10, 11, 12, 13, 14})
+
+    hc_status_frame = hc_responses.get(10, {})
+    hc_status_result = hc_status_frame.get("result") or {}
+    hc_status_env = response_envelope(hc_status_frame)
+    record(
+        "mcp nt_hill_climb_status parity with CLI envelope",
+        hc_status_frame.get("result") is not None
+        and hc_status_result.get("isError") is not True
+        and strip_generated(hc_status_env) == strip_generated(final_status_env),
+        json.dumps(hc_status_env)[:160],
+    )
+
+    hc_fail_checks = []
+    for rid, want_code, want_field in ((11, "run_not_found", None), (12, "invalid_request", "budget.max_trials"), (13, "invalid_request", "seed"), (14, "invalid_request", "arguments")):
+        frame = hc_responses.get(rid, {})
+        result = frame.get("result") or {}
+        env = response_envelope(frame)
+        err = env.get("error") or {}
+        ok = (
+            result.get("isError") is True
+            and env.get("ok") is False
+            and err.get("code") == want_code
+            and (want_field is None or (err.get("details") or {}).get("field") == want_field)
+        )
+        hc_fail_checks.append(ok)
+    record(
+        "mcp hill-climb failures return typed isError payloads",
+        all(hc_fail_checks) and len(hc_fail_checks) == 4,
+        json.dumps([response_envelope(hc_responses.get(rid, {})) for rid in (11, 12, 13, 14)])[:240],
+    )
+
+    hc_mcp.stdin.close()
+    try:
+        hc_exit = hc_mcp.wait(timeout=10)
+    except subprocess.TimeoutExpired:
+        hc_mcp.kill()
+        hc_exit = -1
+    record("mcp hill-climb session clean EOF exit", hc_exit == 0, f"exit={hc_exit}")
 
     passed = sum(1 for r in RESULTS if r["ok"])
     total = len(RESULTS)

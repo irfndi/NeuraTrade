@@ -1087,3 +1087,327 @@ test "runner: wire enums serialize spec snake_case and run_id rejects traversal"
     assert neuratrade.hill_climb_runner.validate_run_id("a/b").is_err()
     assert neuratrade.hill_climb_runner.validate_run_id("").is_err()
 }
+
+// ---------------------------------------------------------------------------
+// Slice 2: CLI/MCP hill-climb operation surface over the runner
+// ---------------------------------------------------------------------------
+
+@derive(std.Json)
+struct OpsStartReply {
+    ok: bool,
+    result: Option<neuratrade.hill_climb_runner.HillClimbStartResult> = .None,
+    error: Option<neuratrade.hill_climb_runner.HillClimbError> = .None,
+}
+
+@derive(std.Json)
+struct OpsStatusReply {
+    ok: bool,
+    result: Option<neuratrade.hill_climb_runner.HillClimbStatusResult> = .None,
+    error: Option<neuratrade.hill_climb_runner.HillClimbError> = .None,
+}
+
+@derive(std.Json)
+struct OpsStopReply {
+    ok: bool,
+    result: Option<neuratrade.hill_climb_runner.HillClimbStopResult> = .None,
+    error: Option<neuratrade.hill_climb_runner.HillClimbError> = .None,
+}
+
+fn ops_invalid_field<T>(result: Result<T, neuratrade.hill_climb_runner.HillClimbError>) -> Option<str> {
+    match result {
+        .Ok(_) => .None,
+        .Err(e) => {
+            if e.code != .InvalidRequest || e.category != .Usage { return .None }
+            e.details.field.clone()
+        },
+    }
+}
+
+fn cli_invalid_field(outcome: neuratrade.cli.ParseOutcome) -> Option<str> {
+    match outcome {
+        .InvalidHillClimb { op, mode, error } => {
+            if error.code != .InvalidRequest || error.category != .Usage { return .None }
+            error.details.field.clone()
+        },
+        _ => .None,
+    }
+}
+
+fn cli_raw_args(outcome: neuratrade.cli.ParseOutcome) -> Option<str> {
+    match outcome {
+        .Run { request } => request.hill_climb_args.clone(),
+        _ => .None,
+    }
+}
+
+test "hill-climb ops: strict raw-argument decode rejects unknown, duplicate, mistyped and out-of-range fields" {
+    let valid = "{\"connection_id\":\"bitget-futures-default\",\"profile_id\":\"aa\",\"mode\":\"backtest\",\"budget\":{\"max_trials\":10,\"max_compute_ms\":1000},\"seed\":7}"
+    let req = neuratrade.hill_climb_ops.decode_start_request(valid)?
+    assert req.connection_id == "bitget-futures-default"
+    assert req.profile_id == "aa"
+    assert req.mode == .Backtest
+    assert req.budget.max_trials == 10u32
+    assert req.budget.max_compute_ms == 1000u64
+    assert req.seed == .Some(7u64)
+
+    let no_seed = neuratrade.hill_climb_ops.decode_start_request("{\"connection_id\":\"c\",\"profile_id\":\"p\",\"mode\":\"paper\",\"budget\":{\"max_trials\":1,\"max_compute_ms\":1}}")?
+    assert no_seed.mode == .Paper
+    assert no_seed.seed is .None
+
+    let prefix = "{\"connection_id\":\"c\",\"profile_id\":\"p\",\"mode\":\"backtest\",\"budget\":{\"max_trials\":1,\"max_compute_ms\":1}"
+    // Unknown key.
+    let field: Option<str> = ops_invalid_field(neuratrade.hill_climb_ops.decode_start_request("${prefix},\"extra\":1}"))
+    assert field == .Some("arguments")
+    // Duplicate top-level key and duplicate nested budget key.
+    let dup = "{\"connection_id\":\"c\",\"connection_id\":\"d\",\"profile_id\":\"p\",\"mode\":\"backtest\",\"budget\":{\"max_trials\":1,\"max_compute_ms\":1}}"
+    let field: Option<str> = ops_invalid_field(neuratrade.hill_climb_ops.decode_start_request(dup))
+    assert field == .Some("connection_id")
+    let dup_budget = "{\"connection_id\":\"c\",\"profile_id\":\"p\",\"mode\":\"backtest\",\"budget\":{\"max_trials\":1,\"max_trials\":2,\"max_compute_ms\":1}}"
+    let field: Option<str> = ops_invalid_field(neuratrade.hill_climb_ops.decode_start_request(dup_budget))
+    assert field == .Some("budget.max_trials")
+    // Wrong scalar types.
+    let field: Option<str> = ops_invalid_field(neuratrade.hill_climb_ops.decode_start_request("{\"connection_id\":5,\"profile_id\":\"p\",\"mode\":\"backtest\",\"budget\":{\"max_trials\":1,\"max_compute_ms\":1}}"))
+    assert field == .Some("connection_id")
+    let field: Option<str> = ops_invalid_field(neuratrade.hill_climb_ops.decode_start_request("{\"connection_id\":\"c\",\"profile_id\":\"p\",\"mode\":5,\"budget\":{\"max_trials\":1,\"max_compute_ms\":1}}"))
+    assert field == .Some("mode")
+    let field: Option<str> = ops_invalid_field(neuratrade.hill_climb_ops.decode_start_request("{\"connection_id\":\"c\",\"profile_id\":\"p\",\"mode\":\"backtest\",\"budget\":5}"))
+    assert field == .Some("budget")
+    let field: Option<str> = ops_invalid_field(neuratrade.hill_climb_ops.decode_start_request("{\"connection_id\":\"c\",\"profile_id\":\"p\",\"mode\":\"backtest\",\"budget\":{\"max_trials\":\"1\",\"max_compute_ms\":1}}"))
+    assert field == .Some("budget.max_trials")
+    let field: Option<str> = ops_invalid_field(neuratrade.hill_climb_ops.decode_start_request("{\"connection_id\":\"c\",\"profile_id\":\"p\",\"mode\":\"backtest\",\"budget\":{\"max_trials\":1,\"max_compute_ms\":1},\"seed\":\"7\"}"))
+    assert field == .Some("seed")
+    let field: Option<str> = ops_invalid_field(neuratrade.hill_climb_ops.decode_start_request("{\"connection_id\":\"c\",\"profile_id\":\"p\",\"mode\":\"live\",\"budget\":{\"max_trials\":1,\"max_compute_ms\":1}}"))
+    assert field == .Some("mode")
+    let field: Option<str> = ops_invalid_field(neuratrade.hill_climb_ops.decode_start_request("{\"connection_id\":\"\",\"profile_id\":\"p\",\"mode\":\"backtest\",\"budget\":{\"max_trials\":1,\"max_compute_ms\":1}}"))
+    assert field == .Some("connection_id")
+    // Non-positive budgets.
+    let field: Option<str> = ops_invalid_field(neuratrade.hill_climb_ops.decode_start_request("{\"connection_id\":\"c\",\"profile_id\":\"p\",\"mode\":\"backtest\",\"budget\":{\"max_trials\":0,\"max_compute_ms\":1}}"))
+    assert field == .Some("budget.max_trials")
+    let field: Option<str> = ops_invalid_field(neuratrade.hill_climb_ops.decode_start_request("{\"connection_id\":\"c\",\"profile_id\":\"p\",\"mode\":\"backtest\",\"budget\":{\"max_trials\":1,\"max_compute_ms\":0}}"))
+    assert field == .Some("budget.max_compute_ms")
+    // Out-of-range integers (u32 overflow, u64 overflow, negative, negative seed).
+    let field: Option<str> = ops_invalid_field(neuratrade.hill_climb_ops.decode_start_request("{\"connection_id\":\"c\",\"profile_id\":\"p\",\"mode\":\"backtest\",\"budget\":{\"max_trials\":4294967296,\"max_compute_ms\":1}}"))
+    assert field == .Some("budget.max_trials")
+    let field: Option<str> = ops_invalid_field(neuratrade.hill_climb_ops.decode_start_request("{\"connection_id\":\"c\",\"profile_id\":\"p\",\"mode\":\"backtest\",\"budget\":{\"max_trials\":1,\"max_compute_ms\":18446744073709551616}}"))
+    assert field == .Some("budget.max_compute_ms")
+    let field: Option<str> = ops_invalid_field(neuratrade.hill_climb_ops.decode_start_request("{\"connection_id\":\"c\",\"profile_id\":\"p\",\"mode\":\"backtest\",\"budget\":{\"max_trials\":1,\"max_compute_ms\":-1}}"))
+    assert field == .Some("budget.max_compute_ms")
+    let field: Option<str> = ops_invalid_field(neuratrade.hill_climb_ops.decode_start_request("{\"connection_id\":\"c\",\"profile_id\":\"p\",\"mode\":\"backtest\",\"budget\":{\"max_trials\":1,\"max_compute_ms\":1},\"seed\":-1}"))
+    assert field == .Some("seed")
+    // Missing required fields and non-object/JSON garbage.
+    let field: Option<str> = ops_invalid_field(neuratrade.hill_climb_ops.decode_start_request("{}"))
+    assert field == .Some("connection_id")
+    let field: Option<str> = ops_invalid_field(neuratrade.hill_climb_ops.decode_start_request("{\"connection_id\":\"c\",\"profile_id\":\"p\",\"mode\":\"backtest\",\"budget\":{\"max_trials\":1}}"))
+    assert field == .Some("budget.max_compute_ms")
+    let field: Option<str> = ops_invalid_field(neuratrade.hill_climb_ops.decode_start_request("[]"))
+    assert field == .Some("arguments")
+    let field: Option<str> = ops_invalid_field(neuratrade.hill_climb_ops.decode_start_request("{"))
+    assert field == .Some("arguments")
+
+    // status/stop share the strict run-request decoder.
+    let run_args = "{\"connection_id\":\"bitget-futures-default\",\"profile_id\":\"aa\",\"run_id\":\"run-1\"}"
+    let status_req = neuratrade.hill_climb_ops.decode_status_request(run_args)?
+    assert status_req.run_id == "run-1"
+    let stop_req = neuratrade.hill_climb_ops.decode_stop_request(run_args)?
+    assert stop_req.connection_id == "bitget-futures-default"
+    let field: Option<str> = ops_invalid_field(neuratrade.hill_climb_ops.decode_status_request("{\"connection_id\":\"c\",\"profile_id\":\"p\",\"run_id\":\"r\",\"extra\":1}"))
+    assert field == .Some("arguments")
+    let field: Option<str> = ops_invalid_field(neuratrade.hill_climb_ops.decode_status_request("{\"connection_id\":\"c\",\"profile_id\":\"p\",\"run_id\":\"r\",\"run_id\":\"s\"}"))
+    assert field == .Some("run_id")
+    let field: Option<str> = ops_invalid_field(neuratrade.hill_climb_ops.decode_stop_request("{\"connection_id\":\"c\",\"profile_id\":\"p\"}"))
+    assert field == .Some("run_id")
+    let field: Option<str> = ops_invalid_field(neuratrade.hill_climb_ops.decode_status_request("{\"connection_id\":\"c\",\"profile_id\":\"p\",\"run_id\":7}"))
+    assert field == .Some("run_id")
+}
+
+test "hill-climb ops: start, status, stop round-trip, single writer, idempotent stop and unknown run" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Random.Fixed, neuratrade.hill_climb_runner.RunnerPorts.Live } {
+        let home = "/home"
+        let conn = "bitget-futures-default"
+        let profile = "aa"
+        std.sys.Fs.make_dir_all("${home}/profiles")?
+        std.sys.Fs.make_dir_all("${home}/datasets/${conn}")?
+        std.sys.write_text("${home}/profiles/aa.toml", "id = \"aa\"\n")?
+        std.sys.write_text("${home}/profiles/bb.toml", "id = \"bb\"\n")?
+        std.sys.write_text(neuratrade.hill_climb_ops.dataset_path(home, conn, profile), std.json.encode(runner_provenance()))?
+
+        let start_args = "{\"connection_id\":\"bitget-futures-default\",\"profile_id\":\"aa\",\"mode\":\"backtest\",\"budget\":{\"max_trials\":5,\"max_compute_ms\":1000},\"seed\":7}"
+        let started_outcome = neuratrade.hill_climb_ops.execute_ports(home, neuratrade.hill_climb_ops.OP_HILL_CLIMB_START, start_args)
+        assert started_outcome.ok
+        assert started_outcome.envelope_json.contains("\"op\":\"strategy.hill_climb.start\"")
+        let started: OpsStartReply = std.json.decode(started_outcome.envelope_json)?
+        assert started.ok
+        let .Some(start_result) = started.result else { assert false; return () }
+        assert start_result.seed == 7u64
+        assert start_result.run.state == .Queued
+        assert start_result.run.budget.max_trials == 5u32
+        assert start_result.dataset.venue == "bitget"
+        let run_id = start_result.run.run_id.clone()
+        assert run_id.starts_with("run-")
+
+        let run_args = "{\"connection_id\":\"bitget-futures-default\",\"profile_id\":\"aa\",\"run_id\":\"${run_id}\"}"
+
+        // status is read-only and reports the queued run.
+        let status_outcome = neuratrade.hill_climb_ops.execute_ports(home, neuratrade.hill_climb_ops.OP_HILL_CLIMB_STATUS, run_args)
+        assert status_outcome.ok
+        assert status_outcome.envelope_json.contains("\"state\":\"queued\"")
+        let status: OpsStatusReply = std.json.decode(status_outcome.envelope_json)?
+        let .Some(status_result) = status.result else { assert false; return () }
+        assert status_result.run_id == run_id
+        assert status_result.state == .Queued
+        assert status_result.progress.trials_started == 0u32
+
+        // A second writer on the same connection/profile is rejected.
+        let conflict_outcome = neuratrade.hill_climb_ops.execute_ports(home, neuratrade.hill_climb_ops.OP_HILL_CLIMB_START, start_args)
+        assert !conflict_outcome.ok
+        let conflict: OpsStartReply = std.json.decode(conflict_outcome.envelope_json)?
+        assert !conflict.ok
+        let .Some(conflict_err) = conflict.error else { assert false; return () }
+        assert conflict_err.code == .RunConflict
+        assert conflict_err.category == .State
+        let want_run: Option<str> = .Some(run_id.clone())
+        assert conflict_err.details.run_id == want_run
+        assert conflict_outcome.exit is .UsageError
+
+        // stop is idempotent for the same authorized run.
+        let stop_outcome = neuratrade.hill_climb_ops.execute_ports(home, neuratrade.hill_climb_ops.OP_HILL_CLIMB_STOP, run_args)
+        assert stop_outcome.ok
+        let stopped: OpsStopReply = std.json.decode(stop_outcome.envelope_json)?
+        let .Some(stop_result) = stopped.result else { assert false; return () }
+        assert stop_result.run.state == .Stopped
+        assert stop_result.run.stop_reason == .Some(.OperatorStop)
+        let compute_first = stop_result.run.progress.compute_ms
+        let stop_again = neuratrade.hill_climb_ops.execute_ports(home, neuratrade.hill_climb_ops.OP_HILL_CLIMB_STOP, run_args)
+        assert stop_again.ok
+        let stopped_again: OpsStopReply = std.json.decode(stop_again.envelope_json)?
+        let .Some(stop_result_again) = stopped_again.result else { assert false; return () }
+        assert stop_result_again.run.state == .Stopped
+        assert stop_result_again.run.stop_reason == .Some(.OperatorStop)
+        assert stop_result_again.run.progress.compute_ms == compute_first
+
+        // unknown run id fails closed on status and stop.
+        let unknown = "{\"connection_id\":\"bitget-futures-default\",\"profile_id\":\"aa\",\"run_id\":\"run-missing\"}"
+        let unknown_status = neuratrade.hill_climb_ops.execute_ports(home, neuratrade.hill_climb_ops.OP_HILL_CLIMB_STATUS, unknown)
+        assert !unknown_status.ok
+        let unknown_env: OpsStatusReply = std.json.decode(unknown_status.envelope_json)?
+        let .Some(unknown_err) = unknown_env.error else { assert false; return () }
+        assert unknown_err.code == .RunNotFound
+        assert unknown_err.category == .State
+        let want_missing: Option<str> = .Some("run-missing")
+        assert unknown_err.details.run_id == want_missing
+        let unknown_stop = neuratrade.hill_climb_ops.execute_ports(home, neuratrade.hill_climb_ops.OP_HILL_CLIMB_STOP, unknown)
+        assert !unknown_stop.ok
+        assert unknown_stop.envelope_json.contains("\"code\":\"run_not_found\"")
+
+        // missing profile fails with profile_not_found; missing pinned dataset with snapshot_unavailable.
+        let missing_profile = "{\"connection_id\":\"bitget-futures-default\",\"profile_id\":\"zz\",\"mode\":\"paper\",\"budget\":{\"max_trials\":1,\"max_compute_ms\":1}}"
+        let no_profile = neuratrade.hill_climb_ops.execute_ports(home, neuratrade.hill_climb_ops.OP_HILL_CLIMB_START, missing_profile)
+        assert !no_profile.ok
+        assert no_profile.envelope_json.contains("\"code\":\"profile_not_found\"")
+        assert no_profile.envelope_json.contains("\"category\":\"usage\"")
+
+        let missing_dataset = "{\"connection_id\":\"bitget-futures-default\",\"profile_id\":\"bb\",\"mode\":\"paper\",\"budget\":{\"max_trials\":1,\"max_compute_ms\":1}}"
+        let no_dataset = neuratrade.hill_climb_ops.execute_ports(home, neuratrade.hill_climb_ops.OP_HILL_CLIMB_START, missing_dataset)
+        assert !no_dataset.ok
+        assert no_dataset.envelope_json.contains("\"code\":\"snapshot_unavailable\"")
+        assert no_dataset.envelope_json.contains("\"category\":\"state\"")
+
+        // malformed operation arguments return a typed usage error, never a runner call.
+        let malformed = neuratrade.hill_climb_ops.execute_ports(home, neuratrade.hill_climb_ops.OP_HILL_CLIMB_START, "{\"connection_id\":\"bitget-futures-default\"}")
+        assert !malformed.ok
+        assert malformed.envelope_json.contains("\"code\":\"invalid_request\"")
+        assert malformed.envelope_json.contains("\"field\":\"profile_id\"")
+    }
+}
+
+fn cli_expect_invalid(move argv: Vec<str>, want_field: str) -> bool {
+    match cli_invalid_field(neuratrade.cli.parse(move argv)) {
+        .Some(field) => field == want_field,
+        .None => false,
+    }
+}
+
+test "hill-climb CLI: strategy hill-climb flags map to wire requests and reject malformed input" {
+    let valid = ["strategy", "hill-climb", "start", "--connection", "bitget-futures-default", "--profile", "aa", "--mode", "backtest", "--max-trials", "5", "--max-compute-ms", "1000", "--seed", "7", "--json"].to_vec()
+    let raw = cli_raw_args(neuratrade.cli.parse(move valid)) ?? ""
+    assert !raw.is_empty()
+    let req = neuratrade.hill_climb_ops.decode_start_request(raw)?
+    assert req.connection_id == "bitget-futures-default"
+    assert req.profile_id == "aa"
+    assert req.mode == .Backtest
+    assert req.budget.max_trials == 5u32
+    assert req.budget.max_compute_ms == 1000u64
+    assert req.seed == .Some(7u64)
+
+    // Inline --flag=value form and a status request.
+    let inline_mode = ["strategy", "hill-climb", "start", "--connection=bitget-futures-default", "--profile=aa", "--mode=paper", "--max-trials=2", "--max-compute-ms=50"].to_vec()
+    let inline_raw = cli_raw_args(neuratrade.cli.parse(move inline_mode)) ?? ""
+    assert !inline_raw.is_empty()
+    let inline_decoded = neuratrade.hill_climb_ops.decode_start_request(inline_raw)
+    assert inline_decoded.is_ok()
+    let .Ok(inline_req) = inline_decoded else { return () }
+    assert inline_req.mode == .Paper
+    assert inline_req.seed is .None
+
+    let status_args = ["strategy", "hill-climb", "status", "--connection", "bitget-futures-default", "--profile", "aa", "--run-id", "run-1", "--json"].to_vec()
+    let status_raw = cli_raw_args(neuratrade.cli.parse(move status_args)) ?? ""
+    assert !status_raw.is_empty()
+    let status_decoded = neuratrade.hill_climb_ops.decode_status_request(status_raw)
+    assert status_decoded.is_ok()
+    let .Ok(status_req) = status_decoded else { return () }
+    assert status_req.run_id == "run-1"
+
+    let stop_args = ["strategy", "hill-climb", "stop", "--connection", "bitget-futures-default", "--profile", "aa", "--run-id", "run-1"].to_vec()
+    let stop_raw = cli_raw_args(neuratrade.cli.parse(move stop_args)) ?? ""
+    assert !stop_raw.is_empty()
+    let stop_decoded = neuratrade.hill_climb_ops.decode_stop_request(stop_raw)
+    assert stop_decoded.is_ok()
+    let .Ok(stop_req) = stop_decoded else { return () }
+    assert stop_req.profile_id == "aa"
+
+    // Unknown/duplicate flags, wrong scalar types, non-positive budgets and out-of-range integers.
+    assert cli_expect_invalid(["strategy", "hill-climb", "start", "--connection", "c", "--profile", "p", "--mode", "backtest", "--max-trials", "1", "--max-compute-ms", "1", "--bogus", "1"].to_vec(), "arguments")
+    assert cli_expect_invalid(["strategy", "hill-climb", "start", "--connection", "c", "--connection", "d", "--profile", "p", "--mode", "backtest", "--max-trials", "1", "--max-compute-ms", "1"].to_vec(), "connection_id")
+    assert cli_expect_invalid(["strategy", "hill-climb", "start", "--connection", "c", "--profile", "p", "--mode", "live", "--max-trials", "1", "--max-compute-ms", "1"].to_vec(), "mode")
+    assert cli_expect_invalid(["strategy", "hill-climb", "start", "--connection", "c", "--profile", "p", "--max-trials", "1", "--max-compute-ms", "1"].to_vec(), "mode")
+    assert cli_expect_invalid(["strategy", "hill-climb", "start", "--connection", "c", "--profile", "p", "--mode", "backtest", "--max-trials", "0", "--max-compute-ms", "1"].to_vec(), "budget.max_trials")
+    assert cli_expect_invalid(["strategy", "hill-climb", "start", "--connection", "c", "--profile", "p", "--mode", "backtest", "--max-trials", "abc", "--max-compute-ms", "1"].to_vec(), "budget.max_trials")
+    assert cli_expect_invalid(["strategy", "hill-climb", "start", "--connection", "c", "--profile", "p", "--mode", "backtest", "--max-trials", "4294967296", "--max-compute-ms", "1"].to_vec(), "budget.max_trials")
+    assert cli_expect_invalid(["strategy", "hill-climb", "start", "--connection", "c", "--profile", "p", "--mode", "backtest", "--max-trials", "1", "--max-compute-ms", "0"].to_vec(), "budget.max_compute_ms")
+    assert cli_expect_invalid(["strategy", "hill-climb", "start", "--connection", "c", "--profile", "p", "--mode", "backtest", "--max-trials", "1", "--max-compute-ms", "18446744073709551616"].to_vec(), "budget.max_compute_ms")
+    assert cli_expect_invalid(["strategy", "hill-climb", "start", "--connection", "c", "--profile", "p", "--mode", "backtest", "--max-trials", "1", "--max-compute-ms", "1", "--seed", "-1"].to_vec(), "seed")
+    assert cli_expect_invalid(["strategy", "hill-climb", "start", "--connection", "c", "--profile", "p", "--mode", "backtest", "--max-compute-ms", "1"].to_vec(), "budget.max_trials")
+    assert cli_expect_invalid(["strategy", "hill-climb", "status", "--connection", "c", "--profile", "p"].to_vec(), "run_id")
+    assert cli_expect_invalid(["strategy", "hill-climb", "status", "--connection", "c", "--profile", "p", "--run-id", "r", "--mode", "backtest"].to_vec(), "arguments")
+    assert cli_expect_invalid(["strategy", "hill-climb", "frobnicate"].to_vec(), "command")
+}
+
+test "hill-climb CLI: parsed start/status/stop drive the runner round-trip" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Random.Fixed, neuratrade.hill_climb_runner.RunnerPorts.Live } {
+        let home = "/cli-home"
+        let conn = "bitget-futures-default"
+        std.sys.Fs.make_dir_all("${home}/profiles")?
+        std.sys.Fs.make_dir_all("${home}/datasets/${conn}")?
+        std.sys.write_text("${home}/profiles/aa.toml", "id = \"aa\"\n")?
+        std.sys.write_text(neuratrade.hill_climb_ops.dataset_path(home, conn, "aa"), std.json.encode(runner_provenance()))?
+        let start_args = ["strategy", "hill-climb", "start", "--connection", conn.clone(), "--profile", "aa", "--mode", "backtest", "--max-trials", "3", "--max-compute-ms", "500", "--json"].to_vec()
+        let start_raw = cli_raw_args(neuratrade.cli.parse(move start_args)) ?? ""
+        let started_outcome = neuratrade.hill_climb_ops.execute_ports(home, neuratrade.hill_climb_ops.OP_HILL_CLIMB_START, start_raw)
+        assert started_outcome.ok
+        let started: OpsStartReply = std.json.decode(started_outcome.envelope_json)?
+        let .Some(start_result) = started.result else { assert false; return () }
+        let run_id = start_result.run.run_id.clone()
+        let status_args = ["strategy", "hill-climb", "status", "--connection", conn.clone(), "--profile", "aa", "--run-id", "${run_id}", "--json"].to_vec()
+        let status_raw = cli_raw_args(neuratrade.cli.parse(move status_args)) ?? ""
+        let status_outcome = neuratrade.hill_climb_ops.execute_ports(home, neuratrade.hill_climb_ops.OP_HILL_CLIMB_STATUS, status_raw)
+        assert status_outcome.ok
+        let stop_args = ["strategy", "hill-climb", "stop", "--connection", conn, "--profile", "aa", "--run-id", "${run_id}", "--json"].to_vec()
+        let stop_raw = cli_raw_args(neuratrade.cli.parse(move stop_args)) ?? ""
+        let stop_outcome = neuratrade.hill_climb_ops.execute_ports(home, neuratrade.hill_climb_ops.OP_HILL_CLIMB_STOP, stop_raw)
+        assert stop_outcome.ok
+        let stopped: OpsStopReply = std.json.decode(stop_outcome.envelope_json)?
+        let .Some(stop_result) = stopped.result else { assert false; return () }
+        assert stop_result.run.state == .Stopped
+        assert stop_result.run.stop_reason == .Some(.OperatorStop)
+    }
+}
