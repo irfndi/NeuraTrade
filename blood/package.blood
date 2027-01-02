@@ -3,6 +3,20 @@ Package {
     version: "0.1.0"
     entry: "neuratrade.main"
     src: "src"
-    deps: [Dep { name: "decimal", source: .Blood }, Dep { name: "toml", source: .Blood }, Dep { name: "yaml", source: .Blood }, Dep { name: "semver", source: .Blood }]
+    deps: [
+        Dep { name: "decimal", source: .Blood }
+        Dep { name: "toml", source: .Blood }
+        Dep { name: "yaml", source: .Blood }
+        Dep { name: "semver", source: .Blood }
+        Dep { name: "mcp", source: .Blood }
+        Dep { name: "mcp.stdio", source: .Blood, caps: [.Stdio] }
+        Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+        Dep { name: "http.tls", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+        Dep { name: "tls", source: .Blood, caps: [.Fs] }
+    ]
+    grants: [
+        Grant { via: ["http.tls", "http", "schedule"], source: .Blood, caps: [.Clock] }
+        Grant { via: ["http.tls", "tls.io"], source: .Blood, caps: [.Fs, .Net] }
+    ]
     toolchain: "0.0.30"
 }

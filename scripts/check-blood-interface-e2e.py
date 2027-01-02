@@ -1,0 +1,349 @@
+#!/usr/bin/env python3
+"""E2E contract harness for the Blood Phase 1 interface.
+
+Runs real CLI invocations and a real MCP stdio session against the built
+neuratrade-blood binary and asserts:
+  - envelope shape ({v, op, mode, ok, result, error}) on every output
+  - CLI exit codes: 0 success, 1 risk-gate/domain failure, 2 usage/state errors
+  - CLI/MCP byte parity of the envelope payload (modulo generated_at) per op
+  - fail-closed behavior on malformed state, bad flags and garbage MCP frames
+    (no panics, no hangs, typed error envelopes)
+
+Usage: check-blood-interface-e2e.py [path-to-neuratrade-blood] [--report PATH]
+Exit 0 when every case passes.
+"""
+
+import json
+import os
+import select
+import subprocess
+import sys
+import tempfile
+
+RESULTS = []
+
+
+def record(name, ok, detail=""):
+    RESULTS.append({"case": name, "ok": ok, "detail": detail})
+    print(("PASS" if ok else "FAIL") + f"  {name}" + (f"  — {detail}" if detail and not ok else ""))
+
+
+def envelope_of(proc):
+    line = proc.stdout.strip().splitlines()[-1]
+    try:
+        return json.loads(line)
+    except Exception as exc:  # noqa: BLE001
+        return {"_parse_error": str(exc), "_raw": proc.stdout[:200]}
+
+
+def check_envelope_shape(env, op):
+    if env.get("v") != 1:
+        return "v != 1"
+    if env.get("op") != op:
+        return f"op {env.get('op')!r} != {op!r}"
+    if env.get("mode") not in ("read", "backtest", "paper", "testnet", "live"):
+        return f"bad mode {env.get('mode')!r}"
+    if not isinstance(env.get("ok"), bool):
+        return "ok missing/not bool"
+    err = env.get("error")
+    if env["ok"]:
+        if err is not None:
+            return "error present on success"
+        if env.get("result") is None:
+            return "result missing on success"
+    else:
+        if not isinstance(err, dict):
+            return "error missing on failure"
+        for key in ("code", "category", "message", "retryable", "details"):
+            if key not in err:
+                return f"error.{key} missing"
+        if err["category"] not in ("usage", "auth", "risk_gate", "venue", "state", "internal"):
+            return f"bad category {err['category']!r}"
+    return None
+
+
+def strip_generated(value):
+    if isinstance(value, dict):
+        return {k: strip_generated(v) for k, v in value.items() if k != "generated_at"}
+    if isinstance(value, list):
+        return [strip_generated(v) for v in value]
+    return value
+
+
+def main():
+    args = [a for a in sys.argv[1:] if not a.startswith("--report")]
+    binary = args[0] if args else "blood/neuratrade-blood"
+    report_path = None
+    if "--report" in sys.argv:
+        report_path = sys.argv[sys.argv.index("--report") + 1]
+
+    if not os.path.isfile(binary):
+        print(f"binary not found: {binary}")
+        return 2
+
+    fixtures = tempfile.mkdtemp(prefix="nt-iface-e2e-")
+    candles_file = os.path.join(fixtures, "candles.json")
+    with open(candles_file, "w") as fh:
+        fh.write(
+            '{"code":"00000","msg":"success","data":['
+            '["1798851000000","46700.0","46850.0","46650.0","46800.0","100.5","4700000.0"],'
+            '["1798851300000","46785.8","46839.5","46746","46803.1","123.6565","5787327.37809"]]}'
+        )
+    state_file = os.path.join(fixtures, "state.json")
+    with open(state_file, "w") as fh:
+        fh.write(
+            '{"connection_id":"paper-main","equity":{"current":"250.5","peak":"300",'
+            '"day_start":"260","daily_realized_pnl":"-1.25"},"limits":{"min_capital":"50"},'
+            '"positions":[{"symbol":"BTCUSDT","quantity":"0.001","avg_entry":"46000","mark":"47000"},'
+            '{"symbol":"ETHUSDT","quantity":"0.25","avg_entry":"3000"}]}'
+        )
+    halted_file = os.path.join(fixtures, "halted.json")
+    with open(halted_file, "w") as fh:
+        fh.write('{"connection_id":"paper-main","kill_switch":true}')
+    bad_state = os.path.join(fixtures, "bad.json")
+    with open(bad_state, "w") as fh:
+        fh.write("{ not json")
+
+    def cli(cli_args):
+        return subprocess.run([binary] + cli_args, capture_output=True, text=True, timeout=30)
+
+    cli_envelopes = {}
+
+    # --- CLI: success paths -----------------------------------------------
+    cli_cases = [
+        ("cli system status", ["system", "status", "--json"], 0, "system.status", True, {}),
+        ("cli market candles", ["market", "candles", "--symbol", "BTCUSDT", "--input", candles_file, "--json"], 0, "market.candles.fetch", True, {}),
+        ("cli market snapshot", ["market", "snapshot", "--symbol", "BTCUSDT", "--input", candles_file, "--json"], 0, "market.snapshot", True, {}),
+        ("cli risk status", ["risk", "status", "--state", state_file, "--json"], 1, "risk.guards.status", True, {}),
+        ("cli risk readiness", ["risk", "readiness", "--state", state_file, "--json"], 1, "risk.readiness.check", True, {}),
+        ("cli trade portfolio", ["trade", "portfolio", "--state", state_file, "--json"], 0, "trade.portfolio.summary", True, {}),
+    ]
+    for name, cli_args, want_exit, op, want_ok, _ in cli_cases:
+        proc = cli(cli_args)
+        env = envelope_of(proc)
+        shape = check_envelope_shape(env, op)
+        ok = proc.returncode == want_exit and shape is None and env.get("ok") == want_ok
+        record(name, ok, f"exit={proc.returncode} shape={shape} ok={env.get('ok')}")
+        cli_envelopes[op] = env
+
+    env = cli_envelopes.get("market.candles.fetch", {})
+    rows = (((env or {}).get("result") or {}).get("candles")) or []
+    record(
+        "cli candles exact decimal strings",
+        len(rows) == 2 and rows[1].get("close") == "46803.100000" and rows[0].get("volume_base") == "100.500000",
+        json.dumps(rows[:1]),
+    )
+    port = (cli_envelopes.get("trade.portfolio.summary", {}).get("result") or {})
+    record(
+        "cli portfolio fixed-point value",
+        port.get("positions_value") == "47.000000"
+        and port.get("positions", [{}, {}])[1].get("value") is None,
+        json.dumps(port.get("positions_value")),
+    )
+    risk = (cli_envelopes.get("risk.guards.status", {}).get("result") or {})
+    record(
+        "cli risk gate closed on drawdown violation",
+        risk.get("gate_open") is False and risk.get("approved") is False and len(risk.get("violations", [])) >= 1,
+        json.dumps(risk.get("violations")),
+    )
+    ready = (cli_envelopes.get("risk.readiness.check", {}).get("result") or {})
+    record(
+        "cli readiness evidence-only and not ready",
+        ready.get("ready") is False and ready.get("evidence_only") is True and len(ready.get("checks", [])) == 5,
+        "",
+    )
+
+    # kill switch active -> exit 1 even with no equity configured
+    proc = cli(["risk", "status", "--state", halted_file, "--json"])
+    env = envelope_of(proc)
+    record(
+        "cli risk status kill switch exit 1",
+        proc.returncode == 1 and env.get("ok") is True and (env.get("result") or {}).get("kill_switch") is True,
+        f"exit={proc.returncode}",
+    )
+
+    # --- CLI: fail-closed usage/state errors ------------------------------
+    err_cases = [
+        ("cli unknown command exit 2", ["frobnicate", "now", "--json"], 2, "usage"),
+        ("cli missing --symbol exit 2", ["market", "candles", "--json"], 2, "usage"),
+        ("cli bad --limit exit 2", ["market", "candles", "--symbol", "BTCUSDT", "--limit", "999", "--json"], 2, "usage"),
+        ("cli bad --mode exit 2", ["system", "status", "--mode", "yolo", "--json"], 2, "usage"),
+        ("cli unknown flag exit 2", ["system", "status", "--bogus", "1", "--json"], 2, "usage"),
+        ("cli malformed state exit 2", ["risk", "status", "--state", bad_state, "--json"], 2, "state"),
+        ("cli unreadable input exit 2", ["market", "candles", "--symbol", "BTCUSDT", "--input", os.path.join(fixtures, "nope.json"), "--json"], 2, "state"),
+    ]
+    for name, cli_args, want_exit, want_cat in err_cases:
+        proc = cli(cli_args)
+        env = envelope_of(proc)
+        cat = ((env.get("error") or {}).get("category")) if isinstance(env, dict) else None
+        record(name, proc.returncode == want_exit and env.get("ok") is False and cat == want_cat, f"exit={proc.returncode} cat={cat}")
+
+    # --- CLI: fuzz-ish garbage never panics or hangs ----------------------
+    fuzz_argv = [
+        ["--json"],
+        ["market"],
+        ["market", "candles", "--symbol"],
+        ["market", "candles", "--limit=abc", "--symbol", "BTCUSDT"],
+        ["risk", "status", "--state", ""],
+        ["", "", "--json"],
+        ["system", "status", "--mode"],
+        ["trade", "portfolio", "--state", candles_file],  # wrong document shape
+    ]
+    all_clean = True
+    for junk in fuzz_argv:
+        try:
+            proc = subprocess.run([binary] + junk, capture_output=True, text=True, timeout=15)
+            if proc.returncode not in (0, 1, 2):
+                all_clean = False
+                record("cli fuzz exit code", False, f"argv={junk} exit={proc.returncode} stderr={proc.stderr[:120]}")
+        except subprocess.TimeoutExpired:
+            all_clean = False
+            record("cli fuzz timeout", False, f"argv={junk} hung")
+    record("cli fuzz garbage stays fail-closed", all_clean)
+
+    # --- MCP stdio session -------------------------------------------------
+    import time
+
+    proc = subprocess.Popen([binary, "mcp"], stdin=subprocess.PIPE, stdout=subprocess.PIPE)
+    os.set_blocking(proc.stdout.fileno(), False)
+    responses = {}
+    raw_error_frames = []
+    line_buf = b""
+
+    def send(frame):
+        proc.stdin.write((frame if frame.endswith("\n") else frame + "\n").encode())
+        proc.stdin.flush()
+
+    def send_rpc(rid, method, params=None):
+        frame = {"jsonrpc": "2.0", "id": rid, "method": method}
+        if params is not None:
+            frame["params"] = params
+        send(json.dumps(frame))
+
+    def drain_until(ids, timeout=20.0):
+        nonlocal line_buf
+        deadline = time.monotonic() + timeout
+        pending = set(ids)
+        while pending and time.monotonic() < deadline:
+            ready, _, _ = select.select([proc.stdout], [], [], max(0.0, deadline - time.monotonic()))
+            if not ready:
+                break
+            chunk = proc.stdout.read()
+            if not chunk:
+                break
+            line_buf += chunk
+            while b"\n" in line_buf:
+                raw, line_buf = line_buf.split(b"\n", 1)
+                line = raw.decode().strip()
+                if not line:
+                    continue
+                try:
+                    frame = json.loads(line)
+                except json.JSONDecodeError:
+                    raw_error_frames.append(line)
+                    continue
+                if isinstance(frame, dict) and "id" in frame:
+                    responses[frame["id"]] = frame
+                    pending.discard(frame["id"])
+        return not pending
+
+    send_rpc(1, "initialize", {"protocolVersion": "2025-06-18", "capabilities": {}, "clientInfo": {"name": "nt-e2e", "version": "0"}})
+    drain_ok = drain_until({1})
+    init = responses.get(1, {})
+    server_info = ((init.get("result") or {}).get("serverInfo") or {})
+    record("mcp initialize handshake", drain_ok and server_info.get("name") == "neuratrade-blood", json.dumps(server_info))
+
+    send(json.dumps({"jsonrpc": "2.0", "method": "notifications/initialized"}))
+    send_rpc(2, "tools/list")
+    drain_until({2})
+    tools = (((responses.get(2, {}).get("result") or {}).get("tools")) or [])
+    names = sorted(t.get("name") for t in tools)
+    want_tools = sorted(["nt_system_status", "nt_market_snapshot", "nt_market_candles", "nt_portfolio_summary", "nt_risk_status", "nt_readiness_check"])
+    record("mcp tools/list six read-only tools", names == want_tools and all((t.get("annotations") or {}).get("readOnlyHint") for t in tools), json.dumps(names))
+
+    # garbage frames must not wedge the server
+    send("this is not json")
+    send('{"jsonrpc":"2.0","id":"bogus","method":123}')
+    send('{"jsonrpc":"2.0","method":"tools/call","params":{"name":"nt_system_status","arguments":{}}')  # missing id: notification, dropped
+
+    mcp_ops = [
+        ("nt_system_status", {}, "system.status"),
+        ("nt_market_candles", {"symbol": "BTCUSDT", "input": candles_file}, "market.candles.fetch"),
+        ("nt_market_snapshot", {"symbol": "BTCUSDT", "input": candles_file}, "market.snapshot"),
+        ("nt_portfolio_summary", {"state": state_file}, "trade.portfolio.summary"),
+        ("nt_risk_status", {"state": state_file}, "risk.guards.status"),
+        ("nt_readiness_check", {"state": state_file}, "risk.readiness.check"),
+    ]
+    rid = 10
+    for tool, tool_args, _op in mcp_ops:
+        send_rpc(rid, "tools/call", {"name": tool, "arguments": tool_args})
+        rid += 1
+    # bad-args call: missing symbol -> isError envelope
+    send_rpc(90, "tools/call", {"name": "nt_market_candles", "arguments": {}})
+    # unknown tool
+    send_rpc(91, "tools/call", {"name": "nt_nope", "arguments": {}})
+    drain_until(set(range(10, 16)) | {90, 91})
+
+    parity_ok = True
+    for i, (tool, _args, op) in enumerate(mcp_ops):
+        frame = responses.get(10 + i)
+        if not frame:
+            parity_ok = False
+            record(f"mcp tools/call {tool} answered", False, "no response frame")
+            continue
+        result = frame.get("result") or {}
+        content = result.get("content") or []
+        try:
+            env = json.loads(content[0].get("text", ""))
+        except Exception as exc:  # noqa: BLE001
+            parity_ok = False
+            record(f"mcp tools/call {tool} envelope", False, str(exc))
+            continue
+        shape = check_envelope_shape(env, op)
+        if shape is not None:
+            parity_ok = False
+            record(f"mcp tools/call {tool} envelope shape", False, shape)
+            continue
+        cli_env = cli_envelopes.get(op, {})
+        if strip_generated(env) != strip_generated(cli_env):
+            parity_ok = False
+            record(f"mcp parity {op}", False, "CLI/MCP payloads differ beyond generated_at")
+    record("mcp tools/call parity with CLI envelopes", parity_ok)
+
+    bad = responses.get(90, {}).get("result") or {}
+    bad_env = {}
+    try:
+        bad_env = json.loads((bad.get("content") or [{}])[0].get("text", ""))
+    except Exception:  # noqa: BLE001
+        pass
+    record(
+        "mcp bad-args call is typed error",
+        bad.get("isError") is True and bad_env.get("ok") is False and (bad_env.get("error") or {}).get("category") == "usage",
+        json.dumps(bad.get("isError")),
+    )
+    unknown_frame = responses.get(91, {})
+    unknown_result = unknown_frame.get("result") or {}
+    unknown_rejected = unknown_frame.get("error") is not None or unknown_result.get("isError") is True
+    record("mcp unknown tool rejected", unknown_rejected, json.dumps(unknown_frame)[:160])
+
+    proc.stdin.close()
+    try:
+        exit_code = proc.wait(timeout=10)
+    except subprocess.TimeoutExpired:
+        proc.kill()
+        exit_code = -1
+    record("mcp clean EOF exit", exit_code == 0, f"exit={exit_code}")
+    record("mcp survived garbage frames", responses.get(10) is not None, "")
+
+    passed = sum(1 for r in RESULTS if r["ok"])
+    total = len(RESULTS)
+    print(f"\n{passed}/{total} cases passed")
+    if report_path:
+        with open(report_path, "w") as fh:
+            json.dump({"passed": passed, "total": total, "cases": RESULTS}, fh, indent=2)
+        print(f"report: {report_path}")
+    return 0 if passed == total else 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())

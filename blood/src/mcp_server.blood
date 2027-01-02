@@ -1,0 +1,111 @@
+namespace neuratrade.mcp_server
+
+// MCP stdio adapter: serves the Phase 1 read-only tools over newline-delimited
+// JSON-RPC using the first-party mcp/mcp.stdio packages. Every tool reply is
+// the same contract envelope JSON the CLI prints with --json.
+
+pub const SERVER_NAME: str = "neuratrade-blood"
+
+@derive(std.Json)
+pub struct MarketArgs {
+    symbol: str,
+    venue: str = "bitget",
+    timeframe: str = "5m",
+    limit: u64 = 100u64,
+    input: Option<str> = .None,
+}
+
+@derive(std.Json)
+pub struct StateArgs {
+    state: Option<str> = .None,
+}
+
+@derive(std.Json)
+pub struct EmptyArgs {}
+
+const MARKET_SCHEMA: str = "{\"type\":\"object\",\"properties\":{\"symbol\":{\"type\":\"string\"},\"venue\":{\"type\":\"string\",\"default\":\"bitget\"},\"timeframe\":{\"type\":\"string\",\"default\":\"5m\"},\"limit\":{\"type\":\"integer\",\"default\":100,\"minimum\":1,\"maximum\":200},\"input\":{\"type\":\"string\"}},\"required\":[\"symbol\"],\"additionalProperties\":false}"
+const STATE_SCHEMA: str = "{\"type\":\"object\",\"properties\":{\"state\":{\"type\":\"string\"}},\"additionalProperties\":false}"
+const EMPTY_SCHEMA: str = "{\"type\":\"object\",\"additionalProperties\":false}"
+
+priv fn tool(move name: str, move description: str, schema_raw: str) -> mcp.Tool fails { mcp.Error } {
+    let schema = mcp.Schema.parse(schema_raw)?
+    mcp.Tool.new(move name, move description, move schema)
+        .with_annotations(mcp.Tool.Annotations { read_only_hint: .Some(true), destructive_hint: .Some(false), open_world_hint: .Some(false) })
+}
+
+pub fn catalog() -> mcp.Catalog fails { mcp.Error } {
+    let tools = Vec.new<mcp.Tool>()
+    tools.push(tool("nt_system_status", "Service/version/mode/connection posture; read-only evidence.", EMPTY_SCHEMA)?)
+    tools.push(tool("nt_market_snapshot", "Latest close, change and range for a symbol (bitget public candles or an input fixture file).", MARKET_SCHEMA)?)
+    tools.push(tool("nt_market_candles", "Candle rows for a symbol (bitget public candles or an input fixture file).", MARKET_SCHEMA)?)
+    tools.push(tool("nt_portfolio_summary", "Positions and totals from local state; read-only evidence.", STATE_SCHEMA)?)
+    tools.push(tool("nt_risk_status", "Risk guard posture and halt flags from local state; read-only evidence.", STATE_SCHEMA)?)
+    tools.push(tool("nt_readiness_check", "Readiness evidence checks; never enables live trading.", STATE_SCHEMA)?)
+    mcp.Catalog.new(mcp.Catalog.Spec { tools: move tools })?
+}
+
+fn usage_failure(op: str, move message: str) -> mcp.Tool.Result {
+    let result = mcp.Tool.Result.text(neuratrade.runtime.usage_failure_json(op, move message))
+    result.status = .Error
+    result
+}
+
+priv fn dispatch(call: mcp.Tool.Call) -> mcp.Tool.Result needs { std.sys.Env, std.sys.Fs, std.sys.Clock, http.Client } {
+    let request = match call.name {
+        "nt_system_status" => neuratrade.runtime.OpRequest { op: neuratrade.ops.OP_SYSTEM_STATUS },
+        "nt_market_snapshot" | "nt_market_candles" => {
+            let op = if call.name == "nt_market_snapshot" { neuratrade.ops.OP_MARKET_SNAPSHOT } else { neuratrade.ops.OP_MARKET_CANDLES }
+            let args = call.decode<MarketArgs>() catch {
+                _ => return usage_failure(op, "invalid arguments: expected {symbol, venue?, timeframe?, limit?, input?}"),
+            }
+            neuratrade.runtime.OpRequest {
+                op: op.clone(),
+                symbol: .Some(args.symbol.clone()),
+                venue: args.venue.clone(),
+                timeframe: args.timeframe.clone(),
+                limit: args.limit,
+                input: args.input.clone(),
+            }
+        },
+        "nt_portfolio_summary" | "nt_risk_status" | "nt_readiness_check" => {
+            let op = match call.name {
+                "nt_portfolio_summary" => neuratrade.ops.OP_TRADE_PORTFOLIO,
+                "nt_risk_status" => neuratrade.ops.OP_RISK_STATUS,
+                _ => neuratrade.ops.OP_RISK_READINESS,
+            }
+            let args = call.decode<StateArgs>() catch {
+                _ => return usage_failure(op, "invalid arguments: expected {state?}"),
+            }
+            neuratrade.runtime.OpRequest { op: op.clone(), state_path: args.state.clone() }
+        },
+        _ => return mcp.Tool.Result.error("unknown tool '${call.name}'"),
+    }
+    let outcome = neuratrade.runtime.execute(request)
+    let result = mcp.Tool.Result.text(outcome.envelope_json.clone())
+    if !outcome.ok { result.status = .Error }
+    result
+}
+
+/// Runs the stdio server until EOF or broken pipe. Exit 0 on clean EOF; exit 2
+/// when the server itself cannot be constructed.
+pub fn serve() -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Clock, http.Client } fails { mcp.stdio.Error } {
+    let cat = catalog() catch { err => return 2u8 }
+    let session = mcp.Session.new(mcp.Session.Config.new(SERVER_NAME.clone(), neuratrade.ops.SERVICE_VERSION.clone()), move cat) catch { err => return 2u8 }
+    let runner = mcp.stdio.Runner.new()
+    loop {
+        match runner.next(mut session)? {
+            .Some(event) => {
+                match event {
+                    .CallTool { call } => {
+                        let result = dispatch(call)
+                        session.reply_tool(call.id, move result)
+                    },
+                    _ => (),
+                }
+            },
+            .None => break,
+        }
+        if !mcp.stdio.Runner.flush(mut runner, mut session)? { break }
+    }
+    0
+}

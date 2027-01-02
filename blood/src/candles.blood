@@ -20,6 +20,10 @@ pub fn Panel.new(move candles: Vec<Candle>) -> Panel {
 pub fn Panel.len(panel: Panel) -> u64 { panel.candles.len() }
 pub fn Panel.is_empty(panel: Panel) -> bool { panel.candles.is_empty() }
 
+pub fn Panel.candles_view(panel: Panel) -> [neuratrade.candles.Candle] {
+    panel.candles.view_of()
+}
+
 pub fn Panel.latest_close(panel: Panel) -> Option<neuratrade.money.Money> {
     if panel.is_empty() { .None } else { .Some(panel.candles[panel.len() - 1u64].close) }
 }

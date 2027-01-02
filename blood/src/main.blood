@@ -1,17 +1,20 @@
 namespace neuratrade
 
-priv fn smoke_message() -> str {
-    "NeuraTrade Blood scaffold OK"
-}
-
-pub fn main() -> u8 needs { std.sys.Stdio } {
-    let message = smoke_message()
-    std.sys.Stdio.write_out("$message\n") ?? ()
-    0
-}
-
-test "scaffold exposes the smoke message" {
-    assert smoke_message() == "NeuraTrade Blood scaffold OK"
+pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Clock } fails { mcp.stdio.Error } {
+    provide {
+        std.sys.Host,
+        http.DnsLookup,
+        tls.Unaudited,
+        std.tasks.Tasks = std.tasks.PoolTasks,
+        http.tls.Live,
+        http.Client.Live,
+    } {
+        let args = std.os.args()
+        if args.len() == 1u64 && args[0u64] == "mcp" {
+            return neuratrade.mcp_server.serve()?
+        }
+        neuratrade.cli.run(move args)
+    }
 }
 
 test "decimal cents follow integer half-away rounding" (seed: u64, mut tape: std.Tape) {

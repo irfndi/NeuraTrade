@@ -195,7 +195,7 @@ native-ship: ## Print the box deploy recipe (set BOX_HOST; prints only)
 	@echo "scp crates/target/x86_64-unknown-linux-gnu/release/nt-cli $${BOX_HOST:?set BOX_HOST}:/opt/neuratrade/bin/nt-cli"
 	@echo "ssh $${BOX_HOST:?set BOX_HOST} 'pm2 restart nt-cli'"
 
-.PHONY: blood-check blood-test blood-build blood-parity blood-grid-parity migration-status
+.PHONY: blood-check blood-test blood-build blood-parity blood-grid-parity blood-e2e migration-status
 
 PARITY_FIXTURES_DIR ?= fixtures/money-risk-parity
 
@@ -236,6 +236,11 @@ blood-parity: ## Compare the isolated Blood port to the frozen TS parity fixture
 		python3 scripts/check-blood-money-risk-parity.py -- "$$PARITY_FIXTURES_DIR" > "$$tmp/inputs"; \
 		"$$tmp/blood-parity" < "$$tmp/inputs" > "$$tmp/observed"; \
 		python3 scripts/check-blood-money-risk-parity.py --observed "$$tmp/observed" -- "$$PARITY_FIXTURES_DIR"
+
+blood-e2e: ## E2E contract harness: real CLI invocations plus an MCP stdio session, envelope parity, fail-closed checks
+	@$(pinned-blood) "$$tool" build neuratrade.main -o ./neuratrade-blood; \
+		cd ..; \
+		python3 scripts/check-blood-interface-e2e.py blood/neuratrade-blood --report blood/e2e-interface-report.json
 
 migration-status: ## Measure progress against the frozen Blood migration baseline
 	@python3 scripts/blood-migration-counter.py
