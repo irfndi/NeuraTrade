@@ -3,11 +3,11 @@ namespace neuratrade.candles
 @derive(Copy)
 pub struct Candle {
     open_ts_ms: i64,
-    open: neuratrade.money.Money,
-    high: neuratrade.money.Money,
-    low: neuratrade.money.Money,
-    close: neuratrade.money.Money,
-    volume_base_micros: i64,
+    open: decimal.Decimal,
+    high: decimal.Decimal,
+    low: decimal.Decimal,
+    close: decimal.Decimal,
+    volume_base: decimal.Decimal,
 }
 
 pub struct Panel { priv candles: Vec<Candle> }
@@ -20,18 +20,35 @@ pub fn Panel.new(move candles: Vec<Candle>) -> Panel {
 pub fn Panel.len(panel: Panel) -> u64 { panel.candles.len() }
 pub fn Panel.is_empty(panel: Panel) -> bool { panel.candles.is_empty() }
 
-pub fn Panel.latest_close(panel: Panel) -> Option<neuratrade.money.Money> {
+pub fn Panel.candles_view(panel: Panel) -> [neuratrade.candles.Candle] {
+    panel.candles.view_of()
+}
+
+pub fn Panel.latest_close(panel: Panel) -> Option<decimal.Decimal> {
     if panel.is_empty() { .None } else { .Some(panel.candles[panel.len() - 1u64].close) }
 }
 
-pub fn Panel.closes(panel: Panel) -> Vec<neuratrade.money.Money> {
-    let closes = Vec.new<neuratrade.money.Money>()
+pub fn Panel.closes(panel: Panel) -> Vec<decimal.Decimal> {
+    let closes = Vec.new<decimal.Decimal>()
     for candle in panel.candles { closes.push(candle.close) }
     closes
 }
 
-pub fn ts_roundtrip_micros(value: neuratrade.money.Money) -> Option<decimal.Decimal> {
-    let price = value.micros.to_f64() / 1_000_000.0
+/// Legacy TypeScript candle conversion oracle. Its input envelope is exact
+/// decimal prices that are representable in integer micro-USDT; other exact
+/// venue prices return None here rather than pretending to be legacy micros.
+/// The integer micros are converted to binary64 before division, matching the
+/// lossy `Number(micros) / 1_000_000` oracle bit-for-bit above 2^53.
+pub fn ts_roundtrip_micros(value: decimal.Decimal) -> Option<decimal.Decimal> {
+    let micros = try {
+        let micro_value = decimal.Decimal.rescale_exact(value, 6u8)?
+        let scaled = micro_value.checked_mul(decimal.Decimal.from_i64(neuratrade.money.MICROS_PER_USDT))?
+        let whole = decimal.Decimal.rescale_exact(scaled, 0u8)?
+        whole.to_i64_trunc()?
+    } catch {
+        _ => return .None,
+    }
+    let price = micros.to_f64() / 1_000_000.0
     let rounded = (price * 1_000_000.0).round()
     let limit = 9_223_372_036_854_775_808.0
     if rounded < -limit || rounded >= limit { return .None }

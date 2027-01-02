@@ -1,0 +1,194 @@
+namespace neuratrade.state
+
+// Local read-only state for Phase 1 interface operations. Carried as one JSON
+// document (decimal-string amounts); resolved from --state, then
+// NEURATRADE_BLOOD_STATE, then $NEURATRADE_HOME/blood/state.json. Missing
+// files degrade to defaults; malformed files fail closed.
+
+@derive(std.Json)
+pub struct EquityState {
+    current: str,
+    peak: str,
+    day_start: str,
+    daily_realized_pnl: str,
+}
+
+@derive(std.Json)
+pub struct LimitsState {
+    min_capital: Option<str> = .None,
+    max_position_size_pct: Option<i64> = .None,
+    max_notional_pct: Option<i64> = .None,
+    max_drawdown_pct: Option<i64> = .None,
+    max_daily_loss_pct: Option<i64> = .None,
+    live_trading_enabled: Option<bool> = .None,
+    max_trades_per_day: Option<u64> = .None,
+    allowed_symbols: Option<Vec<str>> = .None,
+    allowed_product_types: Option<Vec<str>> = .None,
+    max_leverage: Option<i64> = .None,
+}
+
+@derive(std.Json)
+pub struct PositionState {
+    symbol: str,
+    quantity: str,
+    avg_entry: str,
+    mark: Option<str> = .None,
+}
+
+@derive(std.Json)
+pub struct StateFile {
+    connection_id: Option<str> = .None,
+    equity: Option<EquityState> = .None,
+    limits: Option<LimitsState> = .None,
+    positions: Vec<PositionState> = [],
+    kill_switch: bool = false,
+    circuit_breaker: bool = false,
+    drawdown_latch: bool = false,
+}
+
+pub fn StateFile.empty() -> StateFile {
+    StateFile {}
+}
+
+pub struct LoadedState {
+    file: StateFile,
+    /// Path the state came from, or "none" when no file exists.
+    source: str,
+}
+
+pub fn default_path(home: str) -> str {
+    "${home}/blood/state.json"
+}
+
+/// NEURATRADE_HOME override, else $HOME/.neuratrade.
+pub fn home_dir() -> str needs { std.sys.Env } {
+    match std.sys.Env.var("NEURATRADE_HOME") {
+        .Some(home) => home,
+        .None => match std.sys.Env.var("HOME") {
+            .Some(home) => "$home/.neuratrade",
+            .None => ".neuratrade",
+        },
+    }
+}
+
+/// Resolution order: explicit flag, then NEURATRADE_BLOOD_STATE, then the
+/// default path under the home dir.
+pub fn resolve_path(explicit: Option<str>) -> str needs { std.sys.Env } {
+    match explicit {
+        .Some(path) => path.clone(),
+        .None => match std.sys.Env.var("NEURATRADE_BLOOD_STATE") {
+            .Some(path) => path,
+            .None => default_path(home_dir()),
+        },
+    }
+}
+
+/// Reads and validates the state file. A missing file is an empty state with
+/// source "none"; a malformed file is a `state`-category error (fail closed).
+pub fn load(path: str) -> Result<LoadedState, neuratrade.contract.OpError> needs { std.sys.Fs } {
+    let exists = try {
+        std.sys.Fs.exists(path)?
+    } catch {
+        _ => return .Err(neuratrade.contract.OpError.new(.State, "state_unreadable", "cannot stat state file $path")),
+    }
+    if !exists {
+        return .Ok(LoadedState { file: StateFile.empty(), source: "none" })
+    }
+    let text = try {
+        std.sys.Fs.read_text(path)?
+    } catch {
+        _ => return .Err(neuratrade.contract.OpError.new(.State, "state_unreadable", "cannot read state file $path")),
+    }
+    match try std.json.decode<StateFile>(text) {
+        .Ok(file) => .Ok(LoadedState { file: move file, source: path.clone() }),
+        .Err(_) => .Err(neuratrade.contract.OpError.new(.State, "state_malformed", "state file $path is not valid state JSON")),
+    }
+}
+
+priv fn field_money(name: str, text: str) -> neuratrade.money.Money fails { std.Malformed, std.Overflow, decimal.Inexact, decimal.InvalidScale } {
+    neuratrade.contract.money_exact(text)?
+}
+
+/// Converts the optional equity section into the risk core's EquityWindow.
+/// Absent equity means a zeroed window (nothing at risk yet); present equity
+/// must parse exactly or the caller fails closed.
+pub fn equity_window(state: StateFile) -> Result<neuratrade.risk.EquityWindow, neuratrade.contract.OpError> {
+    match state.equity {
+        .Some(equity) => {
+            let converted = try {
+                neuratrade.risk.EquityWindow {
+                    current: field_money("current", equity.current)?,
+                    peak: field_money("peak", equity.peak)?,
+                    day_start: field_money("day_start", equity.day_start)?,
+                    daily_realized_pnl: field_money("daily_realized_pnl", equity.daily_realized_pnl)?,
+                }
+            } catch {
+                _ => return .Err(neuratrade.contract.OpError.new(.State, "state_malformed", "equity amounts must be decimal strings at micro precision")),
+            }
+            .Ok(converted)
+        },
+        .None => .Ok(neuratrade.risk.EquityWindow {
+            current: neuratrade.money.Money.ZERO,
+            peak: neuratrade.money.Money.ZERO,
+            day_start: neuratrade.money.Money.ZERO,
+            daily_realized_pnl: neuratrade.money.Money.ZERO,
+        }),
+    }
+}
+
+/// Live limits as the base posture, overlaid with any configured overrides.
+/// `live_trading_enabled` defaults to false here: this interface never enables
+/// live trading, it only reports the configured gate posture.
+pub fn risk_limits(state: StateFile) -> Result<neuratrade.risk.RiskLimits, neuratrade.contract.OpError> {
+    let base = neuratrade.risk.RiskLimits.live()
+    base.live_trading_enabled = false
+    match state.limits {
+        .Some(overrides) => {
+            match overrides.min_capital {
+                .Some(text) => {
+                    base.min_capital = try {
+                        neuratrade.contract.money_exact(text)?
+                    } catch {
+                        _ => return .Err(neuratrade.contract.OpError.new(.State, "state_malformed", "limits.min_capital must be a decimal string at micro precision")),
+                    }
+                },
+                .None => (),
+            }
+            if overrides.max_position_size_pct is .Some(v) { base.max_position_size_pct = v }
+            if overrides.max_notional_pct is .Some(v) { base.max_notional_pct = .Some(v) }
+            if overrides.max_drawdown_pct is .Some(v) { base.max_drawdown_pct = v }
+            if overrides.max_daily_loss_pct is .Some(v) { base.max_daily_loss_pct = v }
+            if overrides.live_trading_enabled is .Some(v) { base.live_trading_enabled = v }
+            if overrides.max_trades_per_day is .Some(v) { base.max_trades_per_day = v }
+            match overrides.allowed_symbols {
+                .Some(v) => base.allowed_symbols = v.clone(),
+                .None => (),
+            }
+            match overrides.allowed_product_types {
+                .Some(v) => base.allowed_product_types = v.clone(),
+                .None => (),
+            }
+            if overrides.max_leverage is .Some(v) { base.max_leverage = .Some(v) }
+            .Ok(base)
+        },
+        .None => .Ok(base),
+    }
+}
+
+test "missing state degrades to defaults and malformed state fails closed" {
+    provide { std.sys.MemFs } {
+        let missing = load("/absent.json")?
+        assert missing.source == "none"
+        assert missing.file.positions.is_empty()
+        assert !(risk_limits(missing.file)?.live_trading_enabled)
+        std.sys.write_text("/bad.json", "{ not json")?
+        assert load("/bad.json") is .Err(_)
+        std.sys.write_text("/ok.json", "{\"connection_id\":\"paper\",\"kill_switch\":true,\"equity\":{\"current\":\"250.5\",\"peak\":\"300\",\"day_start\":\"260\",\"daily_realized_pnl\":\"-1.25\"}}")?
+        let loaded = load("/ok.json")?
+        assert loaded.source == "/ok.json"
+        assert loaded.file.kill_switch
+        let window = equity_window(loaded.file)?
+        assert window.current.micros == 250_500_000
+        assert window.daily_realized_pnl.micros == -1_250_000
+    }
+}

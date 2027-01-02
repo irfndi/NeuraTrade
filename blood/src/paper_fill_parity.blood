@@ -126,11 +126,11 @@ priv fn observe(line: str) -> str fails {
         bars.push(neuratrade.paper_fills.Bar {
             candle: neuratrade.candles.Candle {
                 open_ts_ms: ts_ms,
-                open: money_field(raw, "open")?,
-                high: money_field(raw, "high")?,
-                low: money_field(raw, "low")?,
-                close: money_field(raw, "close")?,
-                volume_base_micros: 0,
+                open: money_field(raw, "open")?.decimal(),
+                high: money_field(raw, "high")?.decimal(),
+                low: money_field(raw, "low")?.decimal(),
+                close: money_field(raw, "close")?.decimal(),
+                volume_base: decimal.Decimal.ZERO,
             },
             signal: parse_signal(raw.opt_str("signal")?)?,
             close_fill,
@@ -184,7 +184,7 @@ test "paper fill replay conserves capital across seeded scale-out and close path
     }
     let bars = Vec.new<neuratrade.paper_fills.Bar>()
     bars.push(neuratrade.paper_fills.Bar {
-        candle: neuratrade.candles.Candle { open_ts_ms: 0, open: entry_price, high: entry_price, low: entry_price, close: entry_price, volume_base_micros: 0 },
+        candle: neuratrade.candles.Candle { open_ts_ms: 0, open: entry_price.decimal(), high: entry_price.decimal(), low: entry_price.decimal(), close: entry_price.decimal(), volume_base: decimal.Decimal.ZERO },
         signal: .None,
         close_fill: .None,
     })
@@ -194,7 +194,7 @@ test "paper fill replay conserves capital across seeded scale-out and close path
         let high = neuratrade.money.Money { micros: center.micros + 2_000_000 }
         let low = neuratrade.money.Money { micros: center.micros - 2_000_000 }
         bars.push(neuratrade.paper_fills.Bar {
-            candle: neuratrade.candles.Candle { open_ts_ms: i.to_i64(), open: center, high, low, close: center, volume_base_micros: 0 },
+            candle: neuratrade.candles.Candle { open_ts_ms: i.to_i64(), open: center.decimal(), high: high.decimal(), low: low.decimal(), close: center.decimal(), volume_base: decimal.Decimal.ZERO },
             signal: if tape.pick(5u64) == 0u64 { if long { .Sell } else { .Buy } } else { .None },
             close_fill: .None,
         })

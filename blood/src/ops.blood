@@ -1,0 +1,588 @@
+namespace neuratrade.ops
+
+// Phase 1 read-only operations over the Blood money/candles/risk core.
+// Every operation returns the typed contract envelope; adapters only serialize.
+
+pub const SERVICE_NAME: str = "neuratrade-blood"
+pub const SERVICE_VERSION: str = "0.1.0"
+pub const READINESS_SCHEMA_VERSION: str = "1.0.0"
+
+pub const OP_SYSTEM_STATUS: str = "system.status"
+pub const OP_MARKET_CANDLES: str = "market.candles.fetch"
+pub const OP_MARKET_SNAPSHOT: str = "market.snapshot"
+pub const OP_RISK_STATUS: str = "risk.guards.status"
+pub const OP_RISK_READINESS: str = "risk.readiness.check"
+pub const OP_TRADE_PORTFOLIO: str = "trade.portfolio.summary"
+
+pub const MARKET_LIMIT_MIN: u64 = 1u64
+pub const MARKET_LIMIT_MAX: u64 = 200u64
+
+pub fn operation_names() -> Vec<str> {
+    [OP_SYSTEM_STATUS, OP_MARKET_CANDLES, OP_MARKET_SNAPSHOT, OP_RISK_STATUS, OP_RISK_READINESS, OP_TRADE_PORTFOLIO]
+}
+
+@derive(std.Json)
+pub struct SystemStatus {
+    service: str,
+    version: str,
+    contract_version: u64,
+    mode: str,
+    generated_at: str,
+    home: str,
+    state_source: str,
+    state_present: bool,
+    operations: Vec<str>,
+}
+
+pub fn system_status(move mode: str, move home: str, state: neuratrade.state.LoadedState, move generated_at: str) -> SystemStatus {
+    SystemStatus {
+        service: SERVICE_NAME,
+        version: SERVICE_VERSION,
+        contract_version: neuratrade.contract.CONTRACT_VERSION,
+        mode: move mode,
+        generated_at: move generated_at,
+        home: move home,
+        state_present: state.source != "none",
+        state_source: state.source.clone(),
+        operations: operation_names(),
+    }
+}
+
+@derive(std.Json)
+pub struct CandleOut {
+    open_ts_ms: i64,
+    open: str,
+    high: str,
+    low: str,
+    close: str,
+    volume_base: str,
+}
+
+pub fn candle_out(candle: neuratrade.candles.Candle) -> CandleOut {
+    CandleOut {
+        open_ts_ms: candle.open_ts_ms,
+        open: candle.open.to_str(),
+        high: candle.high.to_str(),
+        low: candle.low.to_str(),
+        close: candle.close.to_str(),
+        volume_base: candle.volume_base.to_str(),
+    }
+}
+
+@derive(std.Json)
+pub struct CandlesResult {
+    venue: str,
+    symbol: str,
+    timeframe: str,
+    count: u64,
+    candles: Vec<CandleOut>,
+}
+
+pub fn candles_result(move venue: str, move symbol: str, move timeframe: str, panel: neuratrade.candles.Panel) -> CandlesResult {
+    let rows = Vec.new<CandleOut>()
+    for candle in panel.candles_view() { rows.push(candle_out(candle)) }
+    CandlesResult { venue: move venue, symbol: move symbol, timeframe: move timeframe, count: panel.len(), candles: move rows }
+}
+
+@derive(std.Json)
+pub struct SnapshotResult {
+    venue: str,
+    symbol: str,
+    timeframe: str,
+    candle_count: u64,
+    first_open: str,
+    latest_close: Option<str>,
+    change_pct: Option<str>,
+    high: Option<str>,
+    low: Option<str>,
+    generated_at: str,
+}
+
+pub fn snapshot_result(move venue: str, move symbol: str, move timeframe: str, panel: neuratrade.candles.Panel, move generated_at: str) -> SnapshotResult {
+    let latest = panel.latest_close()
+    if panel.is_empty() || latest is .None {
+        return SnapshotResult {
+            venue: move venue, symbol: move symbol, timeframe: move timeframe,
+            candle_count: 0u64, first_open: "0.000000", latest_close: .None, change_pct: .None,
+            high: .None, low: .None, generated_at: move generated_at,
+        }
+    }
+    let high = decimal.Decimal.MIN
+    let low = decimal.Decimal.MAX
+    for candle in panel.candles_view() {
+        if candle.high.gt(high) { high = candle.high }
+        if candle.low.lt(low) { low = candle.low }
+    }
+    let first = panel.candles_view()[0u64]
+    let closes = panel.closes()
+    let first_open = first.open
+    let last_close = closes[closes.len() - 1u64]
+    let change_pct: Option<str> = if first_open.is_zero() {
+        .None
+    } else {
+        let pct_text = try {
+            let delta = last_close.checked_add(first_open.neg())?
+            let scaled = delta.checked_mul(decimal.Decimal.ONE_HUNDRED)?
+            let pct = scaled.div_rounded(first_open, 4u8, .HalfAwayFromZero)?
+            neuratrade.contract.decimal_text(pct, 4u8)?
+        } catch {
+            _ => "",
+        }
+        if pct_text.is_empty() { .None } else { .Some(move pct_text) }
+    }
+    let close_text = match latest { .Some(close) => close.to_str(), .None => "0.000000" }
+    SnapshotResult {
+        venue: move venue, symbol: move symbol, timeframe: move timeframe,
+        candle_count: panel.len(),
+        first_open: first.open.to_str(),
+        latest_close: .Some(close_text),
+        change_pct: change_pct,
+        high: .Some(high.to_str()),
+        low: .Some(low.to_str()),
+        generated_at: move generated_at,
+    }
+}
+
+/// Parses the Bitget public candle payload shape: {"code":"00000","data":[[ts,open,high,low,close,baseVol,...],...]}.
+/// Rows are decimal strings on the wire; anything else fails closed.
+priv fn candle_cell(row: view std.json.Value, i: u64, j: u64) -> view std.json.Value fails { std.Malformed } {
+    row.at_view(j) ?? fail std.Malformed { at: i }
+}
+
+pub fn parse_bitget_candles(text: str) -> Result<Vec<neuratrade.candles.Candle>, neuratrade.contract.OpError> {
+    let value = match try std.json.Value.parse(text) {
+        .Ok(v) => v,
+        .Err(_) => return .Err(neuratrade.contract.OpError.new(.Venue, "venue_payload_malformed", "candle payload is not valid JSON")),
+    }
+    match value.get_view("code") {
+        .Some(code) => {
+            if (code.as_str() ?? "") != "00000" {
+                let msg = match value.get_view("msg") { .Some(m) => m.as_str() ?? "venue error", .None => "venue error" }
+                return .Err(neuratrade.contract.OpError.retryable(neuratrade.contract.OpError.new(.Venue, "venue_rejected", "venue rejected the candle request: $msg"), true))
+            }
+        },
+        .None => (),
+    }
+    let rows = match value.get_view("data") {
+        .Some(data) => data,
+        .None => return .Err(neuratrade.contract.OpError.new(.Venue, "venue_payload_malformed", "candle payload has no data array")),
+    }
+    if !rows.is_array() {
+        return .Err(neuratrade.contract.OpError.new(.Venue, "venue_payload_malformed", "candle data is not an array"))
+    }
+    let candles = Vec.new<neuratrade.candles.Candle>()
+    let len = rows.len()
+    for i in 0u64..len {
+        let row = match rows.at_view(i) {
+            .Some(r) => r,
+            .None => return .Err(neuratrade.contract.OpError.new(.Venue, "venue_payload_malformed", "candle row $i unreadable")),
+        }
+        if !row.is_array() || row.len() < 6u64 {
+            return .Err(neuratrade.contract.OpError.new(.Venue, "venue_payload_malformed", "candle row $i is not a six-field array"))
+        }
+        let parsed = try {
+            let ts_text = candle_cell(row, i, 0u64)?
+            let ts = match ts_text.as_str() {
+                .Some(s) => std.num.parse_i64(s)?,
+                .None => fail std.Malformed { at: i },
+            }
+            neuratrade.candles.Candle {
+                open_ts_ms: ts,
+                open: neuratrade.money.exact_decimal(candle_cell(row, i, 1u64)?.as_str() ?? "")?,
+                high: neuratrade.money.exact_decimal(candle_cell(row, i, 2u64)?.as_str() ?? "")?,
+                low: neuratrade.money.exact_decimal(candle_cell(row, i, 3u64)?.as_str() ?? "")?,
+                close: neuratrade.money.exact_decimal(candle_cell(row, i, 4u64)?.as_str() ?? "")?,
+                volume_base: neuratrade.money.exact_decimal(candle_cell(row, i, 5u64)?.as_str() ?? "")?,
+            }
+        } catch {
+            _ => return .Err(neuratrade.contract.OpError.new(.Venue, "venue_payload_malformed", "candle row $i holds a non-decimal or out-of-range field")),
+        }
+        candles.push(parsed)
+    }
+    .Ok(move candles)
+}
+
+priv fn supported_bitget_granularity(value: str) -> bool {
+    value == "1m" || value == "3m" || value == "5m" || value == "15m" || value == "30m" ||
+        value == "1H" || value == "4H" || value == "6H" || value == "12H" ||
+        value == "1D" || value == "3D" || value == "1W" || value == "1M" ||
+        value == "6Hutc" || value == "12Hutc" || value == "1Dutc" || value == "3Dutc" ||
+        value == "1Wutc" || value == "1Mutc"
+}
+
+/// Bitget wants minute granularities lowercase (5m) but hour/day/week uppercase
+/// (1H, 1D, 1W). Exact-match validation avoids byte slicing entirely, so
+/// non-ASCII input is rejected as typed usage rather than panicking.
+pub fn bitget_granularity(timeframe: str) -> Result<str, neuratrade.contract.OpError> {
+    let wire = match timeframe {
+        "1h" => "1H",
+        "4h" => "4H",
+        "6h" => "6H",
+        "12h" => "12H",
+        "1d" => "1D",
+        "3d" => "3D",
+        "1w" => "1W",
+        _ => timeframe.clone(),
+    }
+    if supported_bitget_granularity(wire) {
+        .Ok(wire)
+    } else {
+        .Err(neuratrade.contract.usage_error("unsupported timeframe '$timeframe' for bitget candles"))
+    }
+}
+
+pub fn bitget_candles_url(symbol: str, timeframe: str, limit: u64) -> Result<str, neuratrade.contract.OpError> {
+    let granularity = bitget_granularity(timeframe)?
+    .Ok("https://api.bitget.com/api/v2/mix/market/candles?symbol=$symbol&productType=USDT-FUTURES&granularity=$granularity&limit=$limit")
+}
+
+pub fn fetch_bitget_candles(symbol: str, timeframe: str, limit: u64) -> Result<Vec<neuratrade.candles.Candle>, neuratrade.contract.OpError> needs { http.Client } {
+    let url = bitget_candles_url(symbol, timeframe, limit)?
+    let response = match try http.Client.get(url) {
+        .Ok(r) => r,
+        .Err(e) => return .Err(neuratrade.contract.OpError.retryable(neuratrade.contract.OpError.new(.Venue, "venue_unreachable", e.describe()), true)),
+    }
+    if !response.is_ok() {
+        return .Err(neuratrade.contract.OpError.retryable(neuratrade.contract.OpError.new(.Venue, "venue_http_status", "venue answered HTTP ${response.status}"), true))
+    }
+    let text = try {
+        response.text()?
+    } catch {
+        _ => return .Err(neuratrade.contract.OpError.new(.Venue, "venue_payload_malformed", "candle response body is not valid UTF-8")),
+    }
+    parse_bitget_candles(text)
+}
+
+@derive(std.Json)
+pub struct EquityOut { current: str, peak: str, day_start: str, daily_realized_pnl: str }
+
+@derive(std.Json)
+pub struct LimitsOut {
+    min_capital: str,
+    max_position_size_pct: i64,
+    max_notional_pct: Option<i64>,
+    max_drawdown_pct: i64,
+    max_daily_loss_pct: i64,
+    live_trading_enabled: bool,
+    max_trades_per_day: u64,
+    allowed_symbols: Vec<str>,
+    allowed_product_types: Vec<str>,
+    max_leverage: Option<i64>,
+}
+
+pub fn limits_out(limits: neuratrade.risk.RiskLimits) -> LimitsOut {
+    LimitsOut {
+        min_capital: neuratrade.contract.money_text(limits.min_capital),
+        max_position_size_pct: limits.max_position_size_pct,
+        max_notional_pct: limits.max_notional_pct,
+        max_drawdown_pct: limits.max_drawdown_pct,
+        max_daily_loss_pct: limits.max_daily_loss_pct,
+        live_trading_enabled: limits.live_trading_enabled,
+        max_trades_per_day: limits.max_trades_per_day,
+        allowed_symbols: limits.allowed_symbols.clone(),
+        allowed_product_types: limits.allowed_product_types.clone(),
+        max_leverage: limits.max_leverage,
+    }
+}
+
+@derive(std.Json)
+pub struct RiskStatusResult {
+    connection_id: Option<str>,
+    state_source: str,
+    generated_at: str,
+    kill_switch: bool,
+    circuit_breaker: bool,
+    drawdown_latch: bool,
+    equity: EquityOut,
+    limits: LimitsOut,
+    violations: Vec<str>,
+    approved: bool,
+    gate_open: bool,
+}
+
+/// Evaluates the risk core against the loaded equity window with a zero-size,
+/// non-live probe intent: a status report, never an order path.
+pub fn risk_status(state: neuratrade.state.StateFile, move source: str, move generated_at: str) -> Result<RiskStatusResult, neuratrade.contract.OpError> {
+    let window = neuratrade.state.equity_window(state)?
+    let limits = neuratrade.state.risk_limits(state)?
+    let probe_symbol = if limits.allowed_symbols.is_empty() { "PROBE".clone() } else { limits.allowed_symbols[0u64].clone() }
+    let intent = neuratrade.risk.TradeIntent { position_value: neuratrade.money.Money.ZERO, is_live: false, symbol: move probe_symbol }
+    let (approved, violations) = match neuratrade.risk.approve(window, intent, limits) {
+        .Ok(_) => (true, Vec.new<str>()),
+        .Err(details) => (false, move details),
+    }
+    let gate_open = approved && !state.kill_switch && !state.circuit_breaker && !state.drawdown_latch
+    .Ok(RiskStatusResult {
+        connection_id: state.connection_id.clone(),
+        state_source: move source,
+        generated_at: move generated_at,
+        kill_switch: state.kill_switch,
+        circuit_breaker: state.circuit_breaker,
+        drawdown_latch: state.drawdown_latch,
+        equity: EquityOut {
+            current: neuratrade.contract.money_text(window.current),
+            peak: neuratrade.contract.money_text(window.peak),
+            day_start: neuratrade.contract.money_text(window.day_start),
+            daily_realized_pnl: neuratrade.contract.money_text(window.daily_realized_pnl),
+        },
+        limits: limits_out(limits),
+        violations: move violations,
+        approved,
+        gate_open,
+    })
+}
+
+@derive(std.Json)
+pub struct ReadinessCheck { name: str, passed: bool, detail: str }
+
+@derive(std.Json)
+pub struct ReadinessResult {
+    schema_version: str,
+    connection_id: Option<str>,
+    generated_at: str,
+    ready: bool,
+    checks: Vec<ReadinessCheck>,
+    evidence_only: bool,
+    note: str,
+}
+
+/// Read-only readiness evidence (spec: never enables live trading). Exit-kind
+/// gate failure when any check fails, mirrored by the CLI exit code.
+pub fn risk_readiness(state: neuratrade.state.StateFile, move generated_at: str) -> Result<ReadinessResult, neuratrade.contract.OpError> {
+    let window = neuratrade.state.equity_window(state)?
+    let limits = neuratrade.state.risk_limits(state)?
+    let checks = Vec.new<ReadinessCheck>()
+    let capital_ok = window.current.micros >= limits.min_capital.micros
+    checks.push(ReadinessCheck {
+        name: "min_capital",
+        passed: capital_ok,
+        detail: "equity ${neuratrade.contract.money_text(window.current)} vs minimum ${neuratrade.contract.money_text(limits.min_capital)}",
+    })
+    let probe_symbol = if limits.allowed_symbols.is_empty() { "PROBE".clone() } else { limits.allowed_symbols[0u64].clone() }
+    let intent = neuratrade.risk.TradeIntent { position_value: neuratrade.money.Money.ZERO, is_live: false, symbol: move probe_symbol }
+    let guard_details = match neuratrade.risk.approve(window, intent, limits) {
+        .Ok(_) => Vec.new<str>(),
+        .Err(details) => move details,
+    }
+    checks.push(ReadinessCheck {
+        name: "risk_guards",
+        passed: guard_details.is_empty(),
+        detail: if guard_details.is_empty() { "no guard violations" } else { std.text.join(guard_details, "; ") },
+    })
+    checks.push(ReadinessCheck {
+        name: "kill_switch_clear",
+        passed: !state.kill_switch,
+        detail: if state.kill_switch { "kill switch is active" } else { "kill switch clear" },
+    })
+    checks.push(ReadinessCheck {
+        name: "circuit_breaker_clear",
+        passed: !state.circuit_breaker,
+        detail: if state.circuit_breaker { "circuit breaker is tripped" } else { "circuit breaker clear" },
+    })
+    checks.push(ReadinessCheck {
+        name: "drawdown_latch_clear",
+        passed: !state.drawdown_latch,
+        detail: if state.drawdown_latch { "drawdown latch is set" } else { "drawdown latch clear" },
+    })
+    let ready = true
+    for check in checks { if !check.passed { ready = false } }
+    .Ok(ReadinessResult {
+        schema_version: READINESS_SCHEMA_VERSION,
+        connection_id: state.connection_id.clone(),
+        generated_at: move generated_at,
+        ready,
+        checks: move checks,
+        evidence_only: true,
+        note: "read-only evidence; never enables live trading",
+    })
+}
+
+@derive(std.Json)
+pub struct PositionOut {
+    symbol: str,
+    quantity: str,
+    avg_entry: str,
+    mark: Option<str>,
+    value: Option<str>,
+}
+
+@derive(std.Json)
+pub struct PortfolioResult {
+    connection_id: Option<str>,
+    state_source: str,
+    generated_at: str,
+    equity: Option<str>,
+    position_count: u64,
+    positions_value: Option<str>,
+    positions_value_complete: bool,
+    unvalued_position_count: u64,
+    positions: Vec<PositionOut>,
+}
+
+priv enum PositionValue {
+    Exact { micros: i64 },
+    MissingMark,
+    SubMicro,
+}
+
+priv fn position_value(symbol: str, quantity: decimal.Decimal, mark: Option<decimal.Decimal>) -> Result<PositionValue, neuratrade.contract.OpError> {
+    let m = match mark {
+        .Some(mark) => mark,
+        .None => return .Ok(.MissingMark),
+    }
+    let scaled = neuratrade.money.mul_exact(quantity, m) catch {
+        _ => return .Err(neuratrade.contract.OpError.new(.State, "state_out_of_range", "position $symbol exact value cannot be represented exactly")),
+    }
+    let money_value = decimal.Decimal.rescale_exact(scaled, 6u8) catch {
+        decimal.Inexact { .. } => return .Ok(.SubMicro),
+        _ => return .Err(neuratrade.contract.OpError.new(.State, "state_out_of_range", "position $symbol value overflows exact decimal representation")),
+    }
+    let micros_decimal = money_value.checked_mul(decimal.Decimal.from_i64(neuratrade.money.MICROS_PER_USDT)) catch {
+        _ => return .Err(neuratrade.contract.OpError.new(.State, "state_out_of_range", "position $symbol micro-USDT value overflows exact decimal representation")),
+    }
+    let whole = decimal.Decimal.rescale_exact(micros_decimal, 0u8) catch {
+        _ => return .Err(neuratrade.contract.OpError.new(.State, "state_out_of_range", "position $symbol micro-USDT value is not integral")),
+    }
+    let micros = whole.to_i64_trunc() catch {
+        _ => return .Err(neuratrade.contract.OpError.new(.State, "state_out_of_range", "position $symbol value exceeds integer micro-USDT range")),
+    }
+    .Ok(.Exact { micros })
+}
+
+/// Portfolio summary with exact decimal inputs and fixed-point USDT output.
+/// Missing marks and exact sub-micro values make the aggregate explicitly
+/// incomplete; arithmetic representation failures and aggregate overflow fail
+/// closed as typed state errors.
+pub fn portfolio_summary(state: neuratrade.state.StateFile, move source: str, move generated_at: str) -> Result<PortfolioResult, neuratrade.contract.OpError> {
+    let positions = Vec.new<PositionOut>()
+    let total_micros: i64 = 0
+    let unvalued_position_count: u64 = 0
+    for position in state.positions {
+        let parsed = try {
+            let quantity = neuratrade.money.exact_decimal(position.quantity)?
+            let avg_entry = neuratrade.money.exact_decimal(position.avg_entry)?
+            let mark: Option<decimal.Decimal> = match position.mark {
+                .Some(text) => .Some(neuratrade.money.exact_decimal(text)?),
+                .None => .None,
+            }
+            (quantity, avg_entry, mark)
+        } catch {
+            _ => return .Err(neuratrade.contract.OpError.new(.State, "state_malformed", "position ${position.symbol} holds a non-decimal or out-of-range amount")),
+        }
+        let (quantity, avg_entry, mark) = parsed
+        let value = position_value(position.symbol, quantity, mark)?
+        let micros_value: Option<i64> = match value {
+            .Exact { micros } => {
+                let next_total = try {
+                    total_micros.checked_add(micros)?
+                } catch {
+                    _ => return .Err(neuratrade.contract.OpError.new(.State, "state_out_of_range", "portfolio value total exceeds integer micro-USDT range")),
+                }
+                total_micros = next_total
+                .Some(micros)
+            },
+            .MissingMark | .SubMicro => {
+                unvalued_position_count += 1u64
+                .None
+            },
+        }
+        positions.push(PositionOut {
+            symbol: position.symbol.clone(),
+            quantity: quantity.to_str(),
+            avg_entry: avg_entry.to_str(),
+            mark: match mark { .Some(m) => .Some(m.to_str()), .None => .None },
+            value: match micros_value { .Some(v) => .Some(neuratrade.contract.money_text(neuratrade.money.Money { micros: v })), .None => .None },
+        })
+    }
+    let equity: Option<str> = match state.equity {
+        .Some(e) => {
+            let current = try {
+                neuratrade.contract.money_exact(e.current)?
+            } catch {
+                _ => return .Err(neuratrade.contract.OpError.new(.State, "state_malformed", "equity.current must be a decimal string at micro precision")),
+            }
+            .Some(neuratrade.contract.money_text(current))
+        },
+        .None => .None,
+    }
+    .Ok(PortfolioResult {
+        connection_id: state.connection_id.clone(),
+        state_source: move source,
+        generated_at: move generated_at,
+        equity,
+        position_count: positions.len(),
+        positions_value: if unvalued_position_count == 0u64 { .Some(neuratrade.contract.money_text(neuratrade.money.Money { micros: total_micros })) } else { .None },
+        positions_value_complete: unvalued_position_count == 0u64,
+        unvalued_position_count,
+        positions: move positions,
+    })
+}
+
+test "bitget payload parsing fails closed on bad shapes" {
+    let good = "{\"code\":\"00000\",\"msg\":\"success\",\"data\":[[\"1798851300000\",\"46785.8\",\"46839.5\",\"46746\",\"46803.1\",\"123.6565\",\"5787327.37809\"],[\"1798851600000\",\"0.0000034406\",\"0.0000034512\",\"0.0000034399\",\"0.0000034451\",\"123456789.123456789\",\"425.318\"]]}"
+    let candles = parse_bitget_candles(good)?
+    assert candles.len() == 2u64
+    assert candles[0u64].close.to_str() == "46803.1"
+    assert candles[1u64].open.to_str() == "0.0000034406"
+    assert candles[1u64].close.to_str() == "0.0000034451"
+    assert candles[1u64].volume_base.to_str() == "123456789.123456789"
+    assert parse_bitget_candles("not json") is .Err(_)
+    assert parse_bitget_candles("{\"code\":\"40053\",\"msg\":\"parameter error\"}") is .Err(_)
+    assert parse_bitget_candles("{\"code\":\"00000\",\"data\":[[\"1\",\"abc\",\"2\",\"3\",\"4\",\"5\"]]}") is .Err(_)
+    assert parse_bitget_candles("{\"code\":\"00000\",\"data\":{}}") is .Err(_)
+    assert bitget_granularity("4h")? == "4H"
+    assert bitget_granularity("1M")? == "1M"
+    assert bitget_granularity("6Hutc")? == "6Hutc"
+    assert bitget_granularity("å") is .Err(_)
+    assert bitget_granularity("2h") is .Err(_)
+}
+
+test "portfolio values preserve exact inputs and use exact fixed-point multiplication" {
+    let state = neuratrade.state.StateFile {
+        positions: [
+            neuratrade.state.PositionState { symbol: "BTCUSDT", quantity: "0.001", avg_entry: "46000", mark: .Some("47000") },
+            neuratrade.state.PositionState { symbol: "ETHUSDT", quantity: "0.25", avg_entry: "3000", mark: .None },
+            neuratrade.state.PositionState { symbol: "PEPEUSDT", quantity: "123456.123456789", avg_entry: "0.0000034406", mark: .Some("0.0000034451") },
+        ],
+    }
+    let summary = portfolio_summary(state, "fixture", "2027-01-02T00:00:00Z")?
+    assert summary.positions_value is .None
+    assert !summary.positions_value_complete
+    assert summary.unvalued_position_count == 2u64
+    assert summary.positions[0u64].value is .Some("47.000000")
+    assert summary.positions[1u64].value is .None
+    assert summary.positions[2u64].quantity == "123456.123456789"
+    assert summary.positions[2u64].avg_entry == "0.0000034406"
+    assert summary.positions[2u64].mark is .Some("0.0000034451")
+    assert summary.positions[2u64].value is .None
+    let complete = neuratrade.state.StateFile {
+        positions: [neuratrade.state.PositionState { symbol: "BTCUSDT", quantity: "0.001", avg_entry: "46000", mark: .Some("47000") }],
+    }
+    let complete_summary = portfolio_summary(complete, "fixture", "2027-01-02T00:00:00Z")?
+    assert complete_summary.positions_value is .Some("47.000000")
+    assert complete_summary.positions_value_complete
+    assert complete_summary.unvalued_position_count == 0u64
+    let one_point_zero = neuratrade.money.exact_decimal("1.0")?
+    let two = neuratrade.money.exact_decimal("2")?
+    assert neuratrade.money.mul_exact(one_point_zero, two)?.cmp(two) == .Equal
+    let tiny = neuratrade.money.exact_decimal("0.0000000000000000000000000001")?
+    assert try {
+        let _ = neuratrade.money.mul_exact(tiny, tiny)?
+        false
+    } catch {
+        _ => true,
+    }
+    let exact_failure = neuratrade.state.StateFile {
+        positions: [neuratrade.state.PositionState { symbol: "TINY", quantity: "0.0000000000000000000000000001", avg_entry: "1", mark: .Some("0.0000000000000000000000000001") }],
+    }
+    assert portfolio_summary(exact_failure, "fixture", "2027-01-02T00:00:00Z") is .Err(_)
+    let overflow = neuratrade.state.StateFile {
+        positions: [
+            neuratrade.state.PositionState { symbol: "A", quantity: "4611686018427", avg_entry: "1", mark: .Some("2.000000") },
+            neuratrade.state.PositionState { symbol: "B", quantity: "4611686018427", avg_entry: "1", mark: .Some("2.000000") },
+        ],
+    }
+    assert portfolio_summary(overflow, "fixture", "2027-01-02T00:00:00Z") is .Err(_)
+    let bad = neuratrade.state.StateFile { positions: [neuratrade.state.PositionState { symbol: "X", quantity: "oops", avg_entry: "1" }] }
+    assert portfolio_summary(bad, "fixture", "2027-01-02T00:00:00Z") is .Err(_)
+}

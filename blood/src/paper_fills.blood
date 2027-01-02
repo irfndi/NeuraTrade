@@ -156,6 +156,14 @@ priv fn money_min(a: neuratrade.money.Money, b: neuratrade.money.Money) -> neura
     if a.micros <= b.micros { a } else { b }
 }
 
+priv fn exact_money(value: decimal.Decimal) -> neuratrade.money.Money fails { std.Malformed, std.Overflow, decimal.InvalidScale, decimal.Inexact } {
+    let scaled = value.normalize().rescale_exact(6u8)?
+    let (lo, hi, negative, _) = scaled.to_parts()
+    if hi != 0u32 || lo > 9_223_372_036_854_775_807u64 { fail std.Malformed { at: 0u64 } }
+    let magnitude = lo.to_i64()
+    neuratrade.money.Money { micros: if negative { -magnitude } else { magnitude } }
+}
+
 priv fn money_max(a: neuratrade.money.Money, b: neuratrade.money.Money) -> neuratrade.money.Money {
     if a.micros >= b.micros { a } else { b }
 }
@@ -175,19 +183,22 @@ pub fn check_exit_reason(
     hold_until_stop: bool,
 ) -> Option<ExitReason> {
     if !position.scaled_out && position.scale_out_price.micros > 0 {
+        let scale_out = position.scale_out_price.decimal()
         if position.side == .Long {
-            if candle.high.micros >= position.scale_out_price.micros { return .Some(.ScaleOut) }
-        } else if candle.low.micros <= position.scale_out_price.micros {
+            if candle.high >= scale_out { return .Some(.ScaleOut) }
+        } else if candle.low <= scale_out {
             return .Some(.ScaleOut)
         }
     }
 
+    let stop_loss = position.stop_loss.decimal()
+    let take_profit = position.take_profit.decimal()
     if position.side == .Long {
-        if candle.low.micros <= position.stop_loss.micros { return .Some(.StopLoss) }
-        if candle.high.micros >= position.take_profit.micros { return .Some(.TakeProfit) }
+        if candle.low <= stop_loss { return .Some(.StopLoss) }
+        if candle.high >= take_profit { return .Some(.TakeProfit) }
     } else {
-        if candle.high.micros >= position.stop_loss.micros { return .Some(.StopLoss) }
-        if candle.low.micros <= position.take_profit.micros { return .Some(.TakeProfit) }
+        if candle.high >= stop_loss { return .Some(.StopLoss) }
+        if candle.low <= take_profit { return .Some(.TakeProfit) }
     }
 
     if !hold_until_stop && is_opposite(position.side, signal) { return .Some(.Signal) }
@@ -198,8 +209,8 @@ pub fn fallback_exit_price(
     position: Position,
     candle: neuratrade.candles.Candle,
     reason: ExitReason,
-) -> neuratrade.money.Money {
-    let open = candle.open
+) -> neuratrade.money.Money fails { std.Malformed, std.Overflow, decimal.InvalidScale, decimal.Inexact } {
+    let open = exact_money(candle.open)?
     match reason {
         .StopLoss => if position.side == .Long {
             money_min(open, position.stop_loss)
@@ -216,7 +227,7 @@ pub fn fallback_exit_price(
         } else {
             money_min(open, position.scale_out_price)
         },
-        .Signal => candle.close,
+        .Signal => exact_money(candle.close)?,
     }
 }
 
@@ -351,7 +362,7 @@ pub fn replay(config: Config, bars: [Bar]) -> Replay fails { std.Overflow, std.D
                 match reason {
                     .None => events.push(StepOutcome { step, action: .Hold, capital, position: .Some(open) }),
                     .Some(.ScaleOut) => {
-                        let exit_price = fallback_exit_price(open, bars[step].candle, .ScaleOut)
+                        let exit_price = fallback_exit_price(open, bars[step].candle, .ScaleOut)?
                         let result = scale_out_position(open, exit_price, config.scale_out_pct, capital, config.fee_pct, step)?
                         capital = result.capital_after
                         position = .Some(result.updated_position)
@@ -362,7 +373,7 @@ pub fn replay(config: Config, bars: [Bar]) -> Replay fails { std.Overflow, std.D
                         let result = match bars[step].close_fill {
                             .Some(fill) => close_position_with_fee(open, fill.price, fill.fee, capital, step, close_reason)?,
                             .None => {
-                                let fallback = fallback_exit_price(open, bars[step].candle, close_reason)
+                                let fallback = fallback_exit_price(open, bars[step].candle, close_reason)?
                                 close_position(open, fallback, capital, config.fee_pct, step, close_reason)?
                             },
                         }

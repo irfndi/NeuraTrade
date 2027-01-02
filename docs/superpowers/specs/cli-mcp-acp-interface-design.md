@@ -19,9 +19,9 @@ Every operator and agent action flows through a single typed operation boundary 
 
 ### Shared Envelope & Conventions
 - **Identifiers:** Every stateful command accepts opaque `connection_id` (DEX/CEX/wallet) and `profile_id` (strategy config) owned by the profiles/templates workstream. Risk caps are loaded from a separate risk policy, never merged into strategy parameters.
-- **Money & Precision:** All monetary amounts, prices, and quantities are serialized as decimal strings (never JSON floats), preserving the `decimal.js` invariant from `services/neuratrade-cli-ts/src/utils/money.ts`.
+- **Money & Precision:** All monetary amounts, prices, and quantities are serialized as decimal strings (never JSON floats), preserving the `decimal.js` invariant from `services/neuratrade-cli-ts/src/utils/money.ts`. Monetary USDT amounts use fixed micro-USDT internally; prices, quantities, marks, and market-data volumes use scale-preserving exact decimals rather than micro rounding. `portfolio.summary.positions_value` is null whenever any position lacks a mark or has an exact value outside micro-USDT precision; `positions_value_complete` and `unvalued_position_count` make that incompleteness explicit, while exact-arithmetic range failures are typed `state` errors.
 - **Execution Modes:** `read` | `backtest` | `paper` | `testnet` | `live`. Default is `read` or `paper`; `live` is never implicit.
-- **Error Envelope:** Structured `{ code, category, message, retryable, details }` across all three interfaces (`category`: `usage` | `auth` | `risk_gate` | `venue` | `state` | `internal`).
+- **Error Envelope:** Structured `{ code, category, message, retryable, details }` across all three interfaces (`category`: `usage` | `auth` | `risk_gate` | `venue` | `state` | `internal`). Usage/input failures are CLI exit 2 and MCP `isError:true`; a closed risk gate is CLI exit 1 and MCP `isError:true` while preserving the successful typed result envelope for the gate evaluation.
 - **Advisory Isolation:** Research sidecars (e.g., TimesFM in `services/timesfm-forecast/`) are exposed only as optional advisory operations, never on the order-placement or risk-guard path.
 - **Venue Attribution:** Order/execution requests carry optional `builder_code` / `broker_id` pass-through fields for venue adapters.
 

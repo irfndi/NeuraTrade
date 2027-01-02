@@ -1,0 +1,118 @@
+namespace neuratrade.contract
+
+// Phase 1 typed operation contract shared by the CLI and MCP adapters
+// (docs/superpowers/specs/cli-mcp-acp-interface-design.md). Both adapters
+// serialize the same envelope; monetary amounts are decimal strings.
+
+pub const CONTRACT_VERSION: u64 = 1u64
+
+pub enum ErrorCategory { Usage, Auth, RiskGate, Venue, State, Internal }
+
+pub fn ErrorCategory.to_str(category: ErrorCategory) -> str {
+    match category {
+        .Usage => "usage",
+        .Auth => "auth",
+        .RiskGate => "risk_gate",
+        .Venue => "venue",
+        .State => "state",
+        .Internal => "internal",
+    }
+}
+
+@derive(std.Json)
+pub struct OpError {
+    code: str,
+    category: str,
+    message: str,
+    retryable: bool,
+    details: Vec<str> = [],
+}
+
+pub fn OpError.new(category: ErrorCategory, move code: str, move message: str) -> OpError {
+    OpError { code: move code, category: ErrorCategory.to_str(category), message: move message, retryable: false }
+}
+
+pub fn OpError.retryable(move e: OpError, on: bool) -> OpError {
+    e.retryable = on
+    e
+}
+
+@derive(std.Json)
+pub struct Envelope<T: std.Json> {
+    v: u64,
+    op: str,
+    mode: str,
+    ok: bool,
+    result: Option<T> = .None,
+    error: Option<OpError> = .None,
+}
+
+pub fn Envelope.ok<T: std.Json>(move op: str, move mode: str, move result: T) -> Envelope<T> {
+    Envelope { v: CONTRACT_VERSION, op: move op, mode: move mode, ok: true, result: .Some(move result) }
+}
+
+pub fn Envelope.err<T: std.Json>(move op: str, move mode: str, move error: OpError) -> Envelope<T> {
+    Envelope { v: CONTRACT_VERSION, op: move op, mode: move mode, ok: false, error: .Some(move error) }
+}
+
+/// CLI exit-code kind shared by both adapters (spec section 3).
+pub enum ExitKind { Success, GateFailure, UsageError }
+
+pub fn ExitKind.code(kind: ExitKind) -> u8 {
+    match kind {
+        .Success => 0u8,
+        .GateFailure => 1u8,
+        .UsageError => 2u8,
+    }
+}
+
+pub fn usage_error(move message: str) -> OpError {
+    OpError.new(.Usage, "usage", move message)
+}
+
+/// Exact decimal-string -> Money conversion: rejects anything beyond micro
+/// precision instead of silently rounding (spec: amounts are decimal strings).
+pub fn money_exact(text: str) -> neuratrade.money.Money fails { std.Malformed, std.Overflow, decimal.Inexact, decimal.InvalidScale } {
+    let value = neuratrade.money.money(text)?
+    let scaled = value.checked_mul(decimal.Decimal.from_i64(neuratrade.money.MICROS_PER_USDT))?
+    let whole = decimal.Decimal.rescale_exact(scaled, 0u8)?
+    let micros = whole.to_i64_trunc()?
+    neuratrade.money.Money { micros }
+}
+
+/// Money -> fixed 6-decimal string. Infallible for i64 micros: at most 20
+/// significant digits plus sign, point and six decimals fit the 59-byte buffer.
+pub fn money_text(value: neuratrade.money.Money) -> str {
+    neuratrade.money.to_fixed(value.decimal(), 6u8) ?? "0.000000"
+}
+
+pub fn decimal_text(value: decimal.Decimal, places: u8) -> str fails { decimal.InvalidScale, std.Overflow, std.Malformed } {
+    neuratrade.money.to_fixed(value, places)?
+}
+
+priv fn rejection_tag(text: str) -> str {
+    let _ = money_exact(text) catch {
+        decimal.Inexact { .. } | decimal.InvalidScale { .. } => return "inexact",
+        std.Malformed { .. } => return "malformed",
+        std.Overflow { .. } => return "overflow",
+    }
+    "ok"
+}
+
+test "money_exact round-trips micro precision and rejects finer input" (seed: u64, mut tape: std.Tape) {
+    let whole = tape.pick(1_000_000u64).to_i64()
+    let money = neuratrade.money.Money.usdt(whole)
+    assert money_exact(money_text(money))? == money
+    assert money_text(neuratrade.money.Money { micros: -5_000 }) == "-0.005000"
+    assert rejection_tag("1.0000001") == "inexact"
+    assert rejection_tag("not-a-number") == "malformed"
+}
+
+test "envelope serializes the spec error shape" {
+    let envelope: Envelope<str> = Envelope.err("risk.readiness", "read", OpError.new(.RiskGate, "readiness_failed", "not ready"))
+    let encoded = std.json.encode(envelope)
+    assert encoded.contains("\"category\":\"risk_gate\"")
+    assert encoded.contains("\"ok\":false")
+    assert encoded.contains("\"retryable\":false")
+    assert encoded.contains("\"v\":1")
+}

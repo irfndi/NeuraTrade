@@ -1,0 +1,185 @@
+namespace neuratrade.cli
+
+// CLI adapter: thin parsing/dispatch over neuratrade.ops. Emits the shared
+// envelope (spec section 3) with --json, one-line human summaries otherwise.
+
+pub const VALID_MODES: [str; 5] = ["read", "backtest", "paper", "testnet", "live"]
+
+priv fn valid_mode(value: str) -> bool {
+    value == "read" || value == "backtest" || value == "paper" || value == "testnet" || value == "live"
+}
+
+pub struct CliRequest {
+    op: str,
+    json: bool = false,
+    mode: str = "read",
+    state_path: Option<str> = .None,
+    connection: Option<str> = .None,
+    symbol: Option<str> = .None,
+    venue: str = "bitget",
+    timeframe: str = "5m",
+    limit: u64 = 100u64,
+    input: Option<str> = .None,
+}
+
+pub fn usage_text() -> str {
+    "neuratrade — read-only operator interface (Phase 1)
+usage:
+  neuratrade system status [--json]
+  neuratrade market candles --symbol <SYM> [--venue bitget] [--timeframe 5m] [--limit N] [--input FILE] [--json]
+  neuratrade market snapshot --symbol <SYM> [--venue bitget] [--timeframe 5m] [--limit N] [--input FILE] [--json]
+  neuratrade risk status [--state FILE] [--json]
+  neuratrade risk readiness [--state FILE] [--json]
+  neuratrade trade portfolio [--state FILE] [--json]
+  neuratrade mcp                    run the MCP stdio server
+global flags: --json --mode read|backtest|paper|testnet|live --state FILE --connection ID --profile ID"
+}
+
+priv fn op_for(group: str, leaf: str) -> Option<str> {
+    match (group, leaf) {
+        ("system", "status") => .Some(neuratrade.ops.OP_SYSTEM_STATUS),
+        ("market", "candles") => .Some(neuratrade.ops.OP_MARKET_CANDLES),
+        ("market", "snapshot") => .Some(neuratrade.ops.OP_MARKET_SNAPSHOT),
+        ("risk", "status") => .Some(neuratrade.ops.OP_RISK_STATUS),
+        ("risk", "readiness") => .Some(neuratrade.ops.OP_RISK_READINESS),
+        ("trade", "portfolio") => .Some(neuratrade.ops.OP_TRADE_PORTFOLIO),
+        _ => .None,
+    }
+}
+
+pub enum ParseOutcome { Help, Run { request: CliRequest }, Invalid { message: str } }
+
+priv fn take_value(args: Vec<str>, i: u64, inline: Option<str>) -> Result<(str, u64), str> {
+    match inline {
+        .Some(v) => .Ok((v.clone(), i)),
+        .None => {
+            if i + 1u64 >= args.len() { .Err("missing value") } else { .Ok((args[i + 1u64].clone(), i + 1u64)) }
+        },
+    }
+}
+
+/// Parses argv (already stripped of the program name). Unknown flags,
+/// positionals and modes fail closed as usage errors.
+pub fn parse(move args: Vec<str>) -> ParseOutcome {
+    if args.is_empty() { return .Help }
+    if args[0u64] == "help" || args[0u64] == "--help" || args[0u64] == "-h" { return .Help }
+    if args.len() < 2u64 { return .Invalid { message: "expected a command pair like 'system status'; run 'neuratrade help'" } }
+    let group = args[0u64]
+    let leaf = args[1u64]
+    let op = match op_for(group, leaf) {
+        .Some(op) => op,
+        .None => return .Invalid { message: "unknown command '$group $leaf'; run 'neuratrade help'" },
+    }
+    let request = CliRequest { op: move op }
+    let i = 2u64
+    while i < args.len() {
+        let flag = args[i]
+        let inline: Option<u64> = try {
+            .Some(flag.find("=")?)
+        } catch {
+            std.NotFound { .. } => .None,
+        }
+        let parts: (str, Option<str>) = if inline is .Some(at) && flag.starts_with("--") {
+            (flag[0u64..at].clone(), .Some(flag[at + 1u64..flag.len()].clone()))
+        } else {
+            (flag.clone(), .None)
+        }
+        let name = parts.0
+        let inline_value = parts.1
+        if name == "--json" {
+            request.json = true
+            i += 1u64
+            continue
+        }
+        let pair = match take_value(args, i, inline_value) {
+            .Ok(pair) => pair,
+            .Err(_) => return .Invalid { message: "flag $name needs a value" },
+        }
+        let value = pair.0
+        i = pair.1
+        match name {
+            "--mode" => {
+                if !valid_mode(value) { return .Invalid { message: "unknown mode '$value'" } }
+                request.mode = move value
+            },
+            "--state" => request.state_path = .Some(move value),
+            "--connection" => request.connection = .Some(move value),
+            "--profile" => (),
+            "--symbol" => request.symbol = .Some(move value),
+            "--venue" => request.venue = move value,
+            "--timeframe" => request.timeframe = move value,
+            "--limit" => {
+                let parsed = std.num.parse_u64(value) catch {
+                    _ => return .Invalid { message: "--limit must be between 1 and 200" },
+                }
+                if parsed < neuratrade.ops.MARKET_LIMIT_MIN || parsed > neuratrade.ops.MARKET_LIMIT_MAX { return .Invalid { message: "--limit must be between 1 and 200" } }
+                request.limit = parsed
+            },
+            "--input" => request.input = .Some(move value),
+            _ => return .Invalid { message: "unknown argument '$flag'" },
+        }
+        i += 1u64
+    }
+    .Run { request: move request }
+}
+
+pub fn exit_kind_for(op: str, ok: bool, gate_open_or_ready: bool) -> neuratrade.contract.ExitKind {
+    if !ok { return .UsageError }
+    match op {
+        "risk.readiness.check" => if gate_open_or_ready { .Success } else { .GateFailure },
+        "risk.guards.status" => if gate_open_or_ready { .Success } else { .GateFailure },
+        _ => .Success,
+    }
+}
+
+priv fn write_out(text: str) needs { std.sys.Stdio } {
+    std.sys.Stdio.write_out(text) ?? ()
+}
+
+priv fn write_err(text: str) needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln(text)
+}
+
+/// Runs one CLI invocation end to end and returns the process exit code.
+pub fn run(move args: Vec<str>) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Clock, http.Client } {
+    match parse(move args) {
+        .Help => {
+            write_out(neuratrade.cli.usage_text())
+            write_out("\n")
+            0
+        },
+        .Invalid { message } => {
+            let error = neuratrade.contract.usage_error(move message)
+            let envelope: neuratrade.contract.Envelope<std.json.Value> = neuratrade.contract.Envelope.err("cli.parse", "read", move error.clone())
+            write_err("error [${error.category}/${error.code}]: ${error.message}")
+            write_out("${std.json.encode(envelope)}\n")
+            neuratrade.contract.ExitKind.UsageError.code()
+        },
+        .Run { request } => {
+            let op_request = neuratrade.runtime.OpRequest {
+                op: request.op.clone(),
+                mode: request.mode.clone(),
+                connection: request.connection.clone(),
+                state_path: request.state_path.clone(),
+                symbol: request.symbol.clone(),
+                venue: request.venue.clone(),
+                timeframe: request.timeframe.clone(),
+                limit: request.limit,
+                input: request.input.clone(),
+            }
+            let outcome = neuratrade.runtime.execute(op_request)
+            if request.json {
+                write_out(outcome.envelope_json)
+                write_out("\n")
+            } else if outcome.ok {
+                write_out(outcome.human)
+                write_out("\n")
+            } else {
+                write_err(outcome.human)
+                write_out(outcome.envelope_json)
+                write_out("\n")
+            }
+            outcome.exit.code()
+        },
+    }
+}

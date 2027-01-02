@@ -246,5 +246,6 @@ __pycache__/
 
 .blood/
 /blood/neuratrade-blood
+/blood/e2e-interface-report.json
 /blood/neuratrade-blood-subprocess
 /blood/neuratrade-blood.h

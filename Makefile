@@ -196,7 +196,7 @@ native-ship: ## Print the box deploy recipe (set BOX_HOST; prints only)
 	@echo "scp crates/target/x86_64-unknown-linux-gnu/release/nt-cli $${BOX_HOST:?set BOX_HOST}:/opt/neuratrade/bin/nt-cli"
 	@echo "ssh $${BOX_HOST:?set BOX_HOST} 'pm2 restart nt-cli'"
 
-.PHONY: blood-check blood-test blood-build blood-bridge-build blood-bridge-subprocess-build blood-bridge-check-binary blood-bridge-import-boundary blood-bridge-parity blood-bridge-bench blood-bridge-package blood-grid-parity blood-parity blood-orderbook-parity blood-indicators-parity blood-ladder-parity blood-paper-fill-parity migration-status parity-typecheck scalping-signal-fixtures zig-toolchain
+.PHONY: blood-check blood-test blood-build blood-bridge-build blood-bridge-subprocess-build blood-bridge-check-binary blood-bridge-import-boundary blood-bridge-parity blood-bridge-bench blood-bridge-package blood-grid-parity blood-parity blood-e2e blood-paper-fill-parity blood-orderbook-parity blood-indicators-parity blood-ladder-parity migration-status parity-typecheck scalping-signal-fixtures zig-toolchain
 
 PARITY_FIXTURES_DIR ?= fixtures/money-risk-parity
 PAPER_FILL_FUZZ_SEEDS ?= 0:100
@@ -248,6 +248,11 @@ blood-parity: zig-toolchain ## Compare the isolated Blood port to the frozen TS 
 		python3 scripts/check-blood-money-risk-parity.py -- "$$PARITY_FIXTURES_DIR" > "$$tmp/inputs"; \
 		"$$tmp/blood-parity" < "$$tmp/inputs" > "$$tmp/observed"; \
 		python3 scripts/check-blood-money-risk-parity.py --observed "$$tmp/observed" -- "$$PARITY_FIXTURES_DIR"
+
+blood-e2e: ## E2E contract harness: real CLI invocations plus an MCP stdio session, envelope parity, fail-closed checks
+	@$(pinned-blood) "$$tool" build neuratrade.main -o ./neuratrade-blood && \
+		cd .. && \
+		python3 scripts/check-blood-interface-e2e.py blood/neuratrade-blood --report blood/e2e-interface-report.json
 
 blood-paper-fill-parity: zig-toolchain ## Compare Blood paper fills to TS goldens and seeded differential fuzz
 	@$(pinned-blood) tmp=$$(mktemp -d); trap 'rm -rf "$$tmp"' EXIT; \

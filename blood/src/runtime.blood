@@ -1,0 +1,256 @@
+namespace neuratrade.runtime
+
+// Shared operation execution used by both the CLI and MCP adapters: one op in,
+// one serialized contract envelope out, plus the CLI exit kind. Bad input is
+// always a typed error envelope, never a panic.
+
+pub struct OpRequest {
+    op: str,
+    mode: str = "read",
+    connection: Option<str> = .None,
+    state_path: Option<str> = .None,
+    symbol: Option<str> = .None,
+    venue: str = "bitget",
+    timeframe: str = "5m",
+    limit: u64 = 100u64,
+    input: Option<str> = .None,
+}
+
+pub struct OpOutcome {
+    envelope_json: str,
+    ok: bool,
+    exit: neuratrade.contract.ExitKind,
+    human: str,
+}
+
+pub fn exit_kind_for(op: str, ok: bool, gate_passed: bool) -> neuratrade.contract.ExitKind {
+    if !ok { return .UsageError }
+    match op {
+        "risk.readiness.check" => if gate_passed { .Success } else { .GateFailure },
+        "risk.guards.status" => if gate_passed { .Success } else { .GateFailure },
+        _ => .Success,
+    }
+}
+
+priv fn encode<T: std.Json>(envelope: neuratrade.contract.Envelope<T>) -> str {
+    std.json.encode(envelope)
+}
+
+priv fn err_outcome(op: str, mode: str, move error: neuratrade.contract.OpError) -> OpOutcome {
+    let human = "error [${error.category}/${error.code}]: ${error.message}"
+    let envelope: neuratrade.contract.Envelope<std.json.Value> = neuratrade.contract.Envelope.err(op.clone(), mode.clone(), move error)
+    OpOutcome { envelope_json: encode(envelope), ok: false, exit: .UsageError, human: move human }
+}
+
+priv fn usage(op: str, mode: str, move message: str) -> OpOutcome {
+    err_outcome(op, mode, neuratrade.contract.usage_error(move message))
+}
+
+pub fn usage_failure_json(op: str, move message: str) -> str {
+    usage(op, "read", move message).envelope_json
+}
+
+priv fn read_input(path: str) -> Result<str, neuratrade.contract.OpError> needs { std.sys.Fs } {
+    let text = try {
+        std.sys.Fs.read_text(path)?
+    } catch {
+        _ => return .Err(neuratrade.contract.OpError.new(.State, "input_unreadable", "cannot read input file $path")),
+    }
+    .Ok(text)
+}
+
+priv fn market_candles(request: OpRequest) -> Result<Vec<neuratrade.candles.Candle>, neuratrade.contract.OpError> needs { std.sys.Fs, http.Client } {
+    if request.venue != "bitget" {
+        return .Err(neuratrade.contract.usage_error("unsupported venue '${request.venue}'; Phase 1 supports bitget"))
+    }
+    if request.limit < neuratrade.ops.MARKET_LIMIT_MIN || request.limit > neuratrade.ops.MARKET_LIMIT_MAX {
+        return .Err(neuratrade.contract.usage_error("--limit must be between 1 and 200"))
+    }
+    let _ = neuratrade.ops.bitget_granularity(request.timeframe)?
+    match request.symbol {
+        .Some(symbol) if !symbol.is_empty() => {
+            match request.input {
+                .Some(path) => {
+                    let text = read_input(path)?
+                    neuratrade.ops.parse_bitget_candles(text)
+                },
+                .None => neuratrade.ops.fetch_bitget_candles(symbol, request.timeframe, request.limit),
+            }
+        },
+        _ => .Err(neuratrade.contract.usage_error("missing required --symbol")),
+    }
+}
+
+priv fn sort_and_cap_candles(move candles: Vec<neuratrade.candles.Candle>, limit: u64) -> Vec<neuratrade.candles.Candle> {
+    std.sort.sort_by_key(mut candles.items.slice_mut(0u64, candles.len()), { c => c.open_ts_ms })
+    if candles.len() <= limit { return move candles }
+    let start = candles.len() - limit
+    let out = Vec.new<neuratrade.candles.Candle>()
+    for i in start..candles.len() { out.push(candles[i]) }
+    move out
+}
+
+/// A --connection selection must match the state file's connection identity;
+/// silently serving another connection's state is worse than failing closed.
+priv fn connection_check(request: OpRequest, file: neuratrade.state.StateFile) -> Result<(), neuratrade.contract.OpError> {
+    match request.connection {
+        .Some(wanted) => {
+            match file.connection_id {
+                .Some(actual) => {
+                    if actual != wanted {
+                        return .Err(neuratrade.contract.usage_error("state file belongs to connection '$actual', not '$wanted'"))
+                    }
+                },
+                .None => (),
+            }
+        },
+        .None => (),
+    }
+    .Ok(())
+}
+
+pub fn execute(request: OpRequest) -> OpOutcome needs { std.sys.Env, std.sys.Fs, std.sys.Clock, http.Client } {
+    let op = request.op.clone()
+    let mode = request.mode.clone()
+    let now = std.time.format_rfc3339(std.sys.Clock.wall())
+    let home = neuratrade.state.home_dir()
+    let state_path = neuratrade.state.resolve_path(request.state_path)
+
+    if op == "system.status" {
+        return match neuratrade.state.load(state_path) {
+            .Ok(loaded) => {
+                let source = loaded.source.clone()
+                let result = neuratrade.ops.system_status(mode.clone(), home.clone(), loaded, now.clone())
+                let envelope = neuratrade.contract.Envelope.ok(op.clone(), mode.clone(), move result)
+                OpOutcome {
+                    envelope_json: encode(envelope),
+                    ok: true,
+                    exit: .Success,
+                    human: "neuratrade-blood ${neuratrade.ops.SERVICE_VERSION} contract v${neuratrade.contract.CONTRACT_VERSION} state=$source",
+                }
+            },
+            .Err(e) => err_outcome(op, mode, move e),
+        }
+    }
+
+    if op == "market.candles.fetch" || op == "market.snapshot" {
+        return match market_candles(request) {
+            .Ok(raw) => {
+                let panel = neuratrade.candles.Panel.new(sort_and_cap_candles(move raw, request.limit))
+                if op == "market.snapshot" {
+                    let result = neuratrade.ops.snapshot_result(request.venue.clone(), request.symbol.clone() ?? "", request.timeframe.clone(), panel, now.clone())
+                    let latest = result.latest_close.clone() ?? "none"
+                    let change = result.change_pct.clone() ?? "n/a"
+                    let envelope = neuratrade.contract.Envelope.ok(op.clone(), mode.clone(), move result)
+                    OpOutcome {
+                        envelope_json: encode(envelope),
+                        ok: true,
+                        exit: .Success,
+                        human: "${request.venue} ${request.symbol.clone() ?? ""} ${request.timeframe}: close $latest change ${change}%",
+                    }
+                } else {
+                    let count = panel.len()
+                    let latest = match panel.latest_close() {
+                        .Some(close) => close.to_str(),
+                        .None => "none",
+                    }
+                    let result = neuratrade.ops.candles_result(request.venue.clone(), request.symbol.clone() ?? "", request.timeframe.clone(), panel)
+                    let envelope = neuratrade.contract.Envelope.ok(op.clone(), mode.clone(), move result)
+                    OpOutcome {
+                        envelope_json: encode(envelope),
+                        ok: true,
+                        exit: .Success,
+                        human: "${request.venue} ${request.symbol.clone() ?? ""} ${request.timeframe}: $count candles, latest close $latest",
+                    }
+                }
+            },
+            .Err(e) => err_outcome(op, mode, move e),
+        }
+    }
+
+    if op == "risk.guards.status" {
+        return match neuratrade.state.load(state_path) {
+            .Ok(loaded) => {
+                match connection_check(request, loaded.file) {
+                    .Err(e) => return err_outcome(op, mode, move e),
+                    .Ok(()) => (),
+                }
+                match neuratrade.ops.risk_status(loaded.file, loaded.source.clone(), now.clone()) {
+                    .Ok(result) => {
+                        let gate = result.gate_open
+                        let violations = result.violations.len()
+                        let approved = result.approved
+                        let kill = result.kill_switch
+                        let breaker = result.circuit_breaker
+                        let latch = result.drawdown_latch
+                        let human = if gate {
+                            "risk gate open: guards approve, no halts active".clone()
+                        } else {
+                            "risk gate closed: approved=$approved violations=$violations kill_switch=$kill circuit_breaker=$breaker drawdown_latch=$latch"
+                        }
+                        let envelope = neuratrade.contract.Envelope.ok(op.clone(), mode.clone(), move result)
+                        OpOutcome { envelope_json: encode(envelope), ok: true, exit: exit_kind_for(op, true, gate), human: move human }
+                    },
+                    .Err(e) => err_outcome(op, mode, move e),
+                }
+            },
+            .Err(e) => err_outcome(op, mode, move e),
+        }
+    }
+
+    if op == "risk.readiness.check" {
+        return match neuratrade.state.load(state_path) {
+            .Ok(loaded) => {
+                match connection_check(request, loaded.file) {
+                    .Err(e) => return err_outcome(op, mode, move e),
+                    .Ok(()) => (),
+                }
+                match neuratrade.ops.risk_readiness(loaded.file, now.clone()) {
+                    .Ok(result) => {
+                        let ready = result.ready
+                        let failing = 0u64
+                        for check in result.checks { if !check.passed { failing += 1u64 } }
+                        let envelope = neuratrade.contract.Envelope.ok(op.clone(), mode.clone(), move result)
+                        OpOutcome {
+                            envelope_json: encode(envelope),
+                            ok: true,
+                            exit: exit_kind_for(op, true, ready),
+                            human: "readiness ready=$ready ($failing checks failing) — evidence only, never enables live trading",
+                        }
+                    },
+                    .Err(e) => err_outcome(op, mode, move e),
+                }
+            },
+            .Err(e) => err_outcome(op, mode, move e),
+        }
+    }
+
+    if op == "trade.portfolio.summary" {
+        return match neuratrade.state.load(state_path) {
+            .Ok(loaded) => {
+                match connection_check(request, loaded.file) {
+                    .Err(e) => return err_outcome(op, mode, move e),
+                    .Ok(()) => (),
+                }
+                match neuratrade.ops.portfolio_summary(loaded.file, loaded.source.clone(), now.clone()) {
+                    .Ok(result) => {
+                        let count = result.position_count
+                        let value = result.positions_value.clone() ?? "incomplete"
+                        let equity = result.equity.clone() ?? "unknown"
+                        let envelope = neuratrade.contract.Envelope.ok(op.clone(), mode.clone(), move result)
+                        OpOutcome {
+                            envelope_json: encode(envelope),
+                            ok: true,
+                            exit: .Success,
+                            human: "$count positions value $value equity $equity",
+                        }
+                    },
+                    .Err(e) => err_outcome(op, mode, move e),
+                }
+            },
+            .Err(e) => err_outcome(op, mode, move e),
+        }
+    }
+
+    usage(op, mode, "unknown operation '$op'")
+}
