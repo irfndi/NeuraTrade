@@ -5,4 +5,5 @@ Package {
     src: "src"
     deps: [Dep { name: "decimal", source: .Blood }, Dep { name: "toml", source: .Blood }, Dep { name: "yaml", source: .Blood }, Dep { name: "semver", source: .Blood }]
     toolchain: "0.0.30"
+    ffi: Ffi { symbols: ["neuratrade_blood_abi_version", "neuratrade_blood_calculate_sma"] }
 }

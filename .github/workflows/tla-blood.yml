@@ -5,6 +5,8 @@ on:
     paths: &tla-model-paths
       - '.github/workflows/tla-blood.yml'
       - '.blood-version'
+      - 'scripts/install-blood-toolchain.sh'
+      - 'scripts/blood-toolchain-pins.txt'
       - '.tla-blood-version'
       - 'verification/tla/**'
       - 'crates/nt-risk/**'
@@ -68,7 +70,7 @@ jobs:
 
       - name: Build tla-blood
         working-directory: tla-blood
-        run: BLOOD_CC="$PWD/scripts/blood-cc.sh" blood build tla_blood.main -o ./tla-blood
+        run: BLOOD_CC="$GITHUB_WORKSPACE/scripts/zig/blood-cc-zig.sh" blood build tla_blood.main -o ./tla-blood
 
       - name: Check risk model
         run: |

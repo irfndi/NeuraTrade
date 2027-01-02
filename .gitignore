@@ -246,3 +246,5 @@ __pycache__/
 
 .blood/
 /blood/neuratrade-blood
+/blood/neuratrade-blood-subprocess
+/blood/neuratrade-blood.h
