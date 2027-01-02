@@ -218,6 +218,8 @@ pub struct Attribution {
 }
 
 pub struct SignalDecision {
+    exchange: str
+    symbol: str
     direction: Direction
     confidence: f64
     components: Vec<SignalComponent>
@@ -960,7 +962,7 @@ priv fn push_component(mut components: Vec<SignalComponent>, mut attribution: Ve
     components.push(move component)
 }
 
-pub fn compose_signal(synthetic: bool, move timeframe: str, candles: Vec<Candle>, ob: OrderBook, input_config: ComposerConfig, snapshot: IndicatorSnapshot, funding_rates: Vec<FundingRate>) -> Option<SignalDecision> {
+pub fn compose_signal(synthetic: bool, move exchange: str, move symbol: str, move timeframe: str, candles: Vec<Candle>, ob: OrderBook, input_config: ComposerConfig, snapshot: IndicatorSnapshot, funding_rates: Vec<FundingRate>) -> Option<SignalDecision> {
     let enabled_config = apply_enabled_weights(input_config)
     let config = if synthetic { without_order_book_weights(enabled_config) } else { enabled_config }
     if !validate_weights(config.weights) { return .None }
@@ -1038,7 +1040,7 @@ pub fn compose_signal(synthetic: bool, move timeframe: str, candles: Vec<Candle>
     }
 
     let .Some(vote) = validate_signal_components(candles, components, snapshot, thresholds) else { return .None }
-    .Some(SignalDecision { direction: vote.direction, confidence: vote.confidence, components: components, attribution: attribution, microstructure: ob, timeframe: timeframe, candle_count: candles.len() })
+    .Some(SignalDecision { exchange: exchange, symbol: symbol, direction: vote.direction, confidence: vote.confidence, components: components, attribution: attribution, microstructure: ob, timeframe: timeframe, candle_count: candles.len() })
 }
 
 priv fn true_range(candle: Candle, previous: Candle) -> f64 {

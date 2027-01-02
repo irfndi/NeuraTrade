@@ -53,6 +53,8 @@ type ComposerInput = {
   timeframe: string;
   candles: CandleRow[];
   orderbook: {
+    exchange?: string;
+    symbol?: string;
     spread: number;
     spreadPercent: number;
     bidDepth: number;
@@ -124,8 +126,8 @@ function candles(rows: readonly CandleRow[]): CandleLike[] {
 
 function orderbook(input: ComposerInput): OrderBookMetricsInput {
   return {
-    exchange: input.exchange,
-    symbol: input.symbol,
+    exchange: input.orderbook.exchange ?? input.exchange,
+    symbol: input.orderbook.symbol ?? input.symbol,
     spread: input.orderbook.spread,
     spreadPercent: input.orderbook.spreadPercent,
     bidDepth: input.orderbook.bidDepth,
@@ -283,8 +285,8 @@ function effectiveThresholds(
     breakoutLookback: thresholds.breakoutLookback ?? 20,
     breakoutVolumeMinRatio: thresholds.breakoutVolumeMinRatio ?? 1.2,
     breakoutAdxMin: thresholds.breakoutAdxMin ?? 20,
-    trendFilterFastPeriod: thresholds.trendFilterFastPeriod ?? 50,
-    trendFilterSlowPeriod: thresholds.trendFilterSlowPeriod ?? 100,
+    trendFilterFastPeriod: thresholds.trendFilterFastPeriod ?? 0,
+    trendFilterSlowPeriod: thresholds.trendFilterSlowPeriod ?? 0,
     trendFilterPeriod: thresholds.trendFilterPeriod ?? 200,
     entryRsiLongThreshold: thresholds.entryRsiLongThreshold ?? 10,
     entryRsiShortThreshold: thresholds.entryRsiShortThreshold ?? 90,
@@ -439,7 +441,11 @@ function snapshotForComposer(input: ComposerInput): JsonObject {
 function composerWire(input: ComposerInput): JsonObject {
   return {
     type: "composer",
-    synthetic: input.exchange === "synthetic",
+    synthetic:
+      input.exchange === "synthetic" ||
+      (input.orderbook.exchange ?? input.exchange) === "synthetic",
+    exchange: input.exchange,
+    symbol: input.symbol,
     timeframe: input.timeframe,
     candles: input.candles,
     orderbook: input.orderbook,
@@ -509,6 +515,15 @@ function expandConfig(overrides: {
     },
     enabled: overrides.enabled ?? defaultComposerConfig.enabled,
   };
+}
+
+function omitDirectionalTrendFilterPeriods(
+  config: ComposerConfig,
+): ComposerConfig {
+  const thresholds = { ...config.thresholds };
+  delete thresholds.trendFilterFastPeriod;
+  delete thresholds.trendFilterSlowPeriod;
+  return { ...config, thresholds };
 }
 
 type ComparisonPathSegment = string | number;
@@ -1098,22 +1113,11 @@ function readToken(
   return cell;
 }
 
-function composerCore(expected: unknown): unknown {
-  if (expected === null) return null;
-  const signal = expected as {
-    direction: unknown;
-    confidence: unknown;
-    components: unknown;
-    attributionWeights: unknown;
-  };
-  return {
-    direction: signal.direction,
-    confidence: signal.confidence,
-    components: signal.components,
-    attributionWeights: signal.attributionWeights,
-    microstructure: (expected as { microstructure: unknown }).microstructure,
-    metadata: (expected as { metadata: unknown }).metadata,
-  };
+function readText(cell: string, label: string): string {
+  if (cell.length % 2 !== 0 || !/^[0-9a-f]*$/.test(cell)) {
+    throw new Error(`bad Blood ${label}: ${cell}`);
+  }
+  return Buffer.from(cell, "hex").toString("utf8");
 }
 
 function parseBloodComposer(line: string): unknown {
@@ -1130,6 +1134,8 @@ function parseBloodComposer(line: string): unknown {
     throw new Error(`bad Blood composer row: ${line}`);
 
   let index = 1;
+  const exchange = readText(rowCell(cells, index++, "composer"), "exchange");
+  const symbol = readText(rowCell(cells, index++, "composer"), "symbol");
   const direction = readToken(
     rowCell(cells, index++, "composer"),
     ["buy", "sell", "hold"],
@@ -1158,7 +1164,7 @@ function parseBloodComposer(line: string): unknown {
       `bad Blood composer row: attribution count ${attributionCount} exceeds row length`,
     );
   }
-  const expectedCells = 14 + componentCount * 6 + attributionCount * 2;
+  const expectedCells = 16 + componentCount * 6 + attributionCount * 2;
   if (cells.length !== expectedCells) {
     throw new Error(
       `bad Blood composer row: expected ${expectedCells} cells, got ${cells.length}`,
@@ -1172,8 +1178,11 @@ function parseBloodComposer(line: string): unknown {
     componentIndex++
   ) {
     components.push({
-      name: rowCell(cells, index++, "composer"),
-      description: rowCell(cells, index++, "composer"),
+      name: readText(rowCell(cells, index++, "composer"), "component name"),
+      description: readText(
+        rowCell(cells, index++, "composer"),
+        "component description",
+      ),
       value: readBits(rowCell(cells, index++, "composer")),
       signal: readToken(
         rowCell(cells, index++, "composer"),
@@ -1195,7 +1204,10 @@ function parseBloodComposer(line: string): unknown {
     attributionIndex < attributionCount;
     attributionIndex++
   ) {
-    const name = rowCell(cells, index++, "composer");
+    const name = readText(
+      rowCell(cells, index++, "composer"),
+      "attribution name",
+    );
     attributionWeights[name] = readBits(rowCell(cells, index++, "composer"));
   }
   const microstructure = {
@@ -1208,13 +1220,15 @@ function parseBloodComposer(line: string): unknown {
     timestamp: readBits(rowCell(cells, index++, "composer")),
   };
   const metadata = {
-    timeframe: rowCell(cells, index++, "composer"),
+    timeframe: readText(rowCell(cells, index++, "composer"), "timeframe"),
     candleCount: readCount(
       rowCell(cells, index++, "composer"),
       "composer candle count",
     ),
   };
   return {
+    exchange,
+    symbol,
     direction,
     confidence,
     components,
@@ -1285,7 +1299,16 @@ function runBloodParity(cases: BloodCase[], tolerance: number): string[] {
     const binary = join(scratch, "scalping-parity");
     const build = Bun.spawnSync(
       [blood, "build", "neuratrade.scalping_parity.main", "-o", binary],
-      { cwd: join(root, "blood"), stdout: "inherit", stderr: "inherit" },
+      {
+        cwd: join(root, "blood"),
+        env: {
+          ...process.env,
+          BLOOD_CC:
+            process.env.BLOOD_CC ?? join(root, "scripts", "blood-cc.sh"),
+        },
+        stdout: "inherit",
+        stderr: "inherit",
+      },
     );
     if (build.exitCode !== 0)
       throw new Error("Blood scalping parity build failed");
@@ -1367,21 +1390,19 @@ function fuzzComposerInput(index: number): ComposerInput {
     index % 5 === 0 ? random() : 0,
   ];
   const weightSum = rawWeights.reduce((sum, weight) => sum + weight, 0);
-  const weights = Object.fromEntries(
-    [
-      "spread",
-      "imbalance",
-      "volatility",
-      "trend",
-      "liquidity",
-      "rsi",
-      "rsiPullback",
-      "emaPullback",
-      "regime",
-      "funding",
-      "connorsRsi2",
-    ].map((key, weightIndex) => [key, rawWeights[weightIndex] / weightSum]),
-  ) as ComposerWeights;
+  const weights: ComposerWeights = {
+    spread: rawWeights[0] / weightSum,
+    imbalance: rawWeights[1] / weightSum,
+    volatility: rawWeights[2] / weightSum,
+    trend: rawWeights[3] / weightSum,
+    liquidity: rawWeights[4] / weightSum,
+    rsi: rawWeights[5] / weightSum,
+    rsiPullback: rawWeights[6] / weightSum,
+    emaPullback: rawWeights[7] / weightSum,
+    regime: rawWeights[8] / weightSum,
+    funding: rawWeights[9] / weightSum,
+    connorsRsi2: rawWeights[10] / weightSum,
+  };
   const spreadTight = random() * 0.001;
   const spreadModerate = spreadTight + random() * 0.002;
   const spreadWide = spreadModerate + random() * 0.003;
@@ -1769,6 +1790,72 @@ function targetedComposerInputs(): ComposerInput[] {
       [fundingCandles[fundingCandles.length - 1][0] - 60_000, 0.00045],
     ],
   });
+
+  const mixedIdentityCloses = Array.from(
+    { length: 80 },
+    (_, index) => 100 * 1.001 ** index,
+  );
+  const mixedIdentityCandles = shapedCandles(mixedIdentityCloses);
+  inputs.push({
+    exchange: "bitget",
+    symbol: "BTC/USDT:USDT",
+    timeframe: "5m",
+    candles: mixedIdentityCandles,
+    orderbook: {
+      ...defaultOrderbook(mixedIdentityCandles),
+      exchange: "synthetic",
+      symbol: "synthetic",
+    },
+    config: expandConfig({
+      weights: {
+        spread: 0.5,
+        imbalance: 0,
+        volatility: 0,
+        trend: 0.5,
+        liquidity: 0,
+        rsi: 0,
+        rsiPullback: 0,
+        emaPullback: 0,
+        regime: 0,
+        funding: 0,
+        connorsRsi2: 0,
+      },
+      thresholds: {
+        trendFilterFastPeriod: 0,
+        trendFilterSlowPeriod: 0,
+      },
+    }),
+  });
+
+  const omittedFilterCloses = Array.from(
+    { length: 120 },
+    (_, index) => 100 * 0.998 ** index,
+  );
+  const omittedFilterCandles = shapedCandles(omittedFilterCloses);
+  inputs.push({
+    exchange: "fixture",
+    symbol: "BTC/USDT:USDT",
+    timeframe: "5m",
+    candles: omittedFilterCandles,
+    orderbook: defaultOrderbook(omittedFilterCandles),
+    config: omitDirectionalTrendFilterPeriods(
+      expandConfig({
+        weights: {
+          spread: 1,
+          imbalance: 0,
+          volatility: 0,
+          trend: 0,
+          liquidity: 0,
+          rsi: 0,
+          rsiPullback: 0,
+          emaPullback: 0,
+          regime: 0,
+          funding: 0,
+          connorsRsi2: 0,
+        },
+      }),
+    ),
+  });
   return inputs;
 }
 
@@ -1776,7 +1863,7 @@ function targetedBloodCases(): BloodCase[] {
   return targetedComposerInputs().map((input, index) => ({
     label: `targeted-composer/${index}`,
     wire: composerWire(input),
-    expected: composerCore(observeComposer(input)),
+    expected: observeComposer(input),
   }));
 }
 
@@ -1787,7 +1874,7 @@ function fuzzBloodCases(runs: number): BloodCase[] {
     cases.push({
       label: `fuzz-composer/${index}`,
       wire: composerWire(input),
-      expected: composerCore(observeComposer(input)),
+      expected: observeComposer(input),
     });
   }
   for (let index = 0; index < runs; index++) {
@@ -1806,7 +1893,7 @@ function fixtureBloodCases(fixtures: FixtureFile): BloodCase[] {
     ...fixtures.composer.map((entry) => ({
       label: `composer/${entry.name}`,
       wire: composerWire(entry.input),
-      expected: composerCore(entry.expected),
+      expected: entry.expected,
     })),
     ...fixtures.exit.map((entry) => ({
       label: `exit/${entry.name}`,
@@ -1914,8 +2001,24 @@ function main(): void {
       ).map((component) => component.name),
     ),
   );
+  const expectedComponentKinds = Object.keys(
+    defaultComposerConfig.weights,
+  ).sort();
+  const actualComponentKinds = [...componentCoverage].sort();
+  const missingComponentKinds = expectedComponentKinds.filter(
+    (name) => !componentCoverage.has(name),
+  );
+  const unexpectedComponentKinds = actualComponentKinds.filter(
+    (name) => !expectedComponentKinds.includes(name),
+  );
+  if (missingComponentKinds.length > 0 || unexpectedComponentKinds.length > 0) {
+    console.error(
+      `Blood scalping component coverage mismatch: missing ${missingComponentKinds.join("/") || "none"}, unexpected ${unexpectedComponentKinds.join("/") || "none"}`,
+    );
+    process.exit(1);
+  }
   console.log(
-    `scalping signal fixtures: ${fixtures.composer.length} composer + ${fixtures.exit.length} exit golden cases match TypeScript and Blood; ${fuzzCases.length} seeded/targeted fuzz cases match (${emittedComposerSignals.length}/${composerCases.length} composer signals emitted, ${componentCoverage.size}/11 component kinds: ${[...componentCoverage].sort().join("/")})`,
+    `scalping signal fixtures: ${fixtures.composer.length} composer + ${fixtures.exit.length} exit golden cases match TypeScript and Blood; ${fuzzCases.length} seeded/targeted fuzz cases match (${emittedComposerSignals.length}/${composerCases.length} composer signals emitted, ${componentCoverage.size}/${expectedComponentKinds.length} component kinds: ${actualComponentKinds.join("/")})`,
   );
 }
 

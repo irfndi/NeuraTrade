@@ -41,6 +41,12 @@ priv fn req_bool(n: std.json.DocNode, key: str) -> bool fails { InvalidFixture }
     v
 }
 
+priv fn req_str(n: std.json.DocNode, key: str) -> str fails { InvalidFixture } {
+    let x = field(n, key)?
+    let .Some(v) = x.as_str() else { fail InvalidFixture {} }
+    v
+}
+
 priv fn opt_f64(n: std.json.DocNode, key: str) -> Option<f64> {
     match n.get(key) {
         .Some(x) => x.as_f64()
@@ -304,6 +310,21 @@ priv fn parse_funding(root: std.json.DocNode) -> Vec<neuratrade.scalping.Funding
     funding
 }
 
+priv fn hex_digit(nibble: u8) -> u8 {
+    if nibble < 10u8 { return 0x30u8 + nibble }
+    0x61u8 + nibble - 10u8
+}
+
+priv fn write_text(mut out: std.text.Builder, text: str) {
+    let bytes: [u8] = text
+    for i in 0..bytes.len {
+        let byte = bytes[i]
+        out.push_byte(hex_digit(byte / 16u8))
+        out.push_byte(hex_digit(byte % 16u8))
+    }
+    out.push_byte(',')
+}
+
 priv fn write_number(mut out: std.text.Builder, x: f64) {
     out.push_u64(std.f64.to_bits(x))
     out.push_byte(',')
@@ -336,16 +357,16 @@ priv fn write_decision(mut out: std.text.Builder, decision: Option<neuratrade.sc
     match decision {
         .Some(signal) => {
             out.push_str("decision,")
+            write_text(mut out, signal.exchange)
+            write_text(mut out, signal.symbol)
             out.push_str(direction_name(signal.direction))
             out.push_byte(',')
             write_number(mut out, signal.confidence)
             out.push_u64(signal.components.len())
             out.push_byte(',')
             for component in signal.components {
-                out.push_str(component.name)
-                out.push_byte(',')
-                out.push_str(component.description)
-                out.push_byte(',')
+                write_text(mut out, component.name)
+                write_text(mut out, component.description)
                 write_number(mut out, component.value)
                 out.push_str(direction_name(component.signal))
                 out.push_byte(',')
@@ -356,8 +377,7 @@ priv fn write_decision(mut out: std.text.Builder, decision: Option<neuratrade.sc
             out.push_u64(signal.attribution.len())
             out.push_byte(',')
             for attribution in signal.attribution {
-                out.push_str(attribution.name)
-                out.push_byte(',')
+                write_text(mut out, attribution.name)
                 write_number(mut out, attribution.weight)
             }
             write_number(mut out, signal.microstructure.spread)
@@ -367,8 +387,7 @@ priv fn write_decision(mut out: std.text.Builder, decision: Option<neuratrade.sc
             write_number(mut out, signal.microstructure.imbalance)
             write_number(mut out, signal.microstructure.mid_price)
             write_number(mut out, signal.microstructure.timestamp_ms.to_f64())
-            out.push_str(signal.timeframe)
-            out.push_byte(',')
+            write_text(mut out, signal.timeframe)
             out.push_u64(signal.candle_count)
             out.push_byte(',')
         }
@@ -383,9 +402,10 @@ priv fn evaluate_composer(root: std.json.DocNode, mut out: std.text.Builder) fai
     let config = parse_config(root)?
     let snapshot = parse_snapshot(root)?
     let funding = parse_funding(root)?
-    let type_timeframe = field(root, "timeframe")?
-    let .Some(timeframe) = type_timeframe.as_str() else { fail InvalidFixture {} }
-    write_decision(mut out, neuratrade.scalping.compose_signal(synthetic, move timeframe, candles, ob, config, snapshot, funding))
+    let exchange = req_str(root, "exchange")?
+    let symbol = req_str(root, "symbol")?
+    let timeframe = req_str(root, "timeframe")?
+    write_decision(mut out, neuratrade.scalping.compose_signal(synthetic, move exchange, move symbol, move timeframe, candles, ob, config, snapshot, funding))
 }
 
 priv fn evaluate_levels(root: std.json.DocNode, mut out: std.text.Builder) fails { InvalidFixture } {
