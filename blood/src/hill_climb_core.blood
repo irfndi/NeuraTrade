@@ -552,6 +552,11 @@ pub fn evaluate_checkpoint(stages: [neuratrade.config_schema.HillClimbStage], ca
         state.pending_advance = 0u64
         if state.tier == 0u64 { return .HaltBottom }
         state.tier -= 1u64
+        // The active tier must never require more equity than the portfolio
+        // has: a breach that dropped equity across bands demotes further, to
+        // the tier eligible for the current equity.
+        let eligible = tier_of(stages, equity.micros)
+        if eligible < state.tier { state.tier = eligible }
         return .Demote { to: state.tier }
     }
 
