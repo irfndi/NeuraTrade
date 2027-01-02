@@ -21,8 +21,8 @@
     },
     {"path": "crates/nt-ladder/src/stats.rs", "loc": 81, "status": "remaining"},
     {"path": "crates/nt-ledger/src/lib.rs", "loc": 53, "status": "remaining"},
-    {"path": "crates/nt-market/src/lib.rs", "loc": 37, "status": "remaining"},
-    {"path": "crates/nt-risk/src/lib.rs", "loc": 402, "status": "remaining"},
+    {"path": "crates/nt-market/src/lib.rs", "loc": 37, "status": "shadow-only"},
+    {"path": "crates/nt-risk/src/lib.rs", "loc": 402, "status": "shadow-only"},
     {"path": "services/neuratrade-cli-ts/index.ts", "loc": 132, "status": "remaining"},
     {"path": "services/neuratrade-cli-ts/src/cli/bitget-futures.ts", "loc": 652, "status": "remaining"},
     {"path": "services/neuratrade-cli-ts/src/cli/bitget.ts", "loc": 324, "status": "remaining"},
@@ -161,7 +161,7 @@
     },
     {"path": "services/neuratrade-cli-ts/src/paper-trading/types.ts", "loc": 513, "status": "remaining"},
     {"path": "services/neuratrade-cli-ts/src/risk/circuit-breaker.ts", "loc": 1100, "status": "remaining"},
-    {"path": "services/neuratrade-cli-ts/src/risk/guards.ts", "loc": 335, "status": "remaining"},
+    {"path": "services/neuratrade-cli-ts/src/risk/guards.ts", "loc": 335, "status": "shadow-only"},
     {"path": "services/neuratrade-cli-ts/src/risk/kill-switch.ts", "loc": 182, "status": "remaining"},
     {"path": "services/neuratrade-cli-ts/src/rules/attribution.ts", "loc": 137, "status": "remaining"},
     {"path": "services/neuratrade-cli-ts/src/rules/registry.ts", "loc": 262, "status": "remaining"},
@@ -262,7 +262,7 @@
     {"path": "services/neuratrade-cli-ts/src/services/sqlite.ts", "loc": 332, "status": "remaining"},
     {"path": "services/neuratrade-cli-ts/src/services/timesfm-client.ts", "loc": 340, "status": "remaining"},
     {"path": "services/neuratrade-cli-ts/src/utils/env.ts", "loc": 118, "status": "remaining"},
-    {"path": "services/neuratrade-cli-ts/src/utils/money.ts", "loc": 21, "status": "remaining"},
+    {"path": "services/neuratrade-cli-ts/src/utils/money.ts", "loc": 21, "status": "shadow-only"},
     {"path": "services/neuratrade-cli-ts/src/utils/signal.ts", "loc": 51, "status": "remaining"}
   ]
 }

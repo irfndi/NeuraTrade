@@ -1,0 +1,270 @@
+namespace neuratrade.risk
+
+pub struct RiskLimits {
+    min_capital: neuratrade.money.Money,
+    max_position_size_pct: i64,
+    max_notional_pct: Option<i64> = .None,
+    max_drawdown_pct: i64,
+    max_daily_loss_pct: i64,
+    live_trading_enabled: bool,
+    max_trades_per_day: u64,
+    allowed_symbols: Vec<str> = [],
+    allowed_product_types: Vec<str> = [],
+    max_leverage: Option<i64> = .None,
+}
+
+pub fn RiskLimits.live() -> RiskLimits {
+    RiskLimits {
+        min_capital: neuratrade.money.Money.usdt(100),
+        max_position_size_pct: 10,
+        max_notional_pct: .Some(100),
+        max_drawdown_pct: 5,
+        max_daily_loss_pct: 2,
+        live_trading_enabled: true,
+        max_trades_per_day: 10u64,
+        allowed_product_types: ["USDT-FUTURES"],
+        max_leverage: .Some(10),
+    }
+}
+
+@derive(Copy)
+pub struct EquityWindow {
+    current: neuratrade.money.Money,
+    peak: neuratrade.money.Money,
+    day_start: neuratrade.money.Money,
+    daily_realized_pnl: neuratrade.money.Money,
+}
+
+pub struct TradeIntent {
+    is_live: bool = false,
+    trades_today: u64 = 0u64,
+    symbol: str = "PAPER",
+    product_type: Option<str> = .Some("USDT-FUTURES"),
+    leverage: Option<i64> = .None,
+    position_value: neuratrade.money.Money,
+    notional_value: Option<neuratrade.money.Money> = .None,
+    min_orderable: Option<neuratrade.money.Money> = .None,
+}
+
+@derive(Copy)
+pub struct ThroughputWindow {
+    trades: u64 = 0u64,
+    gross_micros: i64 = 0,
+    fees_micros: i64 = 0,
+}
+
+@derive(Copy)
+pub struct ThroughputLimits {
+    max_trades_per_window: Option<u64> = .None,
+    max_fee_share_bp: Option<i64> = .None,
+}
+
+pub fn ThroughputLimits.strict() -> ThroughputLimits {
+    ThroughputLimits { max_trades_per_window: .Some(25u64), max_fee_share_bp: .Some(5_000) }
+}
+
+@derive(Copy)
+priv struct Fill { ts_ms: i64, gross_micros: i64, fee_micros: i64 }
+
+pub struct ThroughputTracker { priv fills: Map<str, Vec<Fill>> }
+
+pub fn ThroughputTracker.new() -> ThroughputTracker {
+    ThroughputTracker { fills: Map.new<str, Vec<Fill>>() }
+}
+
+pub fn ThroughputTracker.key(exchange: str, symbol: str, timeframe: str) -> str {
+    "${exchange}:${symbol}:${timeframe}"
+}
+
+pub fn ThroughputTracker.record(mut tracker: ThroughputTracker, key: str, ts_ms: i64, gross_micros: i64, fee_micros: i64) {
+    let fills = tracker.fills.remove(key) ?? Vec.new<Fill>()
+    fills.push(Fill { ts_ms, gross_micros, fee_micros })
+    tracker.fills.insert(key.clone(), move fills)
+}
+
+priv fn in_window(ts: i64, now: i64, duration: i64) -> bool {
+    if now >= ts {
+        duration > 0 && now.cast_unsigned().wrapping_sub(ts.cast_unsigned()) < duration.to_u64()
+    } else {
+        duration >= 0 || ts.cast_unsigned().wrapping_sub(now.cast_unsigned()) > duration.unsigned_abs()
+    }
+}
+
+pub fn ThroughputTracker.window(mut tracker: ThroughputTracker, key: str, now_ms: i64, window_ms: i64) -> ThroughputWindow {
+    let window = ThroughputWindow {}
+    if tracker.fills.remove(key) is .Some(fills) {
+        fills.retain { fill => in_window(fill.ts_ms, now_ms, window_ms) }
+        for fill in fills {
+            window.trades += 1u64
+            window.gross_micros = window.gross_micros.saturating_add(fill.gross_micros)
+            window.fees_micros = window.fees_micros.saturating_add(fill.fee_micros)
+        }
+        tracker.fills.insert(key.clone(), move fills)
+    }
+    window
+}
+
+priv fn fixed_number(value: f64) -> str {
+    let text = ""
+    std.text.push_f64(mut text, value, 2u8)
+    text
+}
+
+priv fn number_text(value: f64) -> str {
+    let text = "$value"
+    if text.ends_with(".0") { text[0u64..text.len() - 2u64].clone() } else { text }
+}
+
+pub fn basic_risk_violations(capital: neuratrade.money.Money, limits: RiskLimits) -> Vec<str> {
+    let value = capital.decimal().to_f64()
+    let floor = limits.min_capital.decimal().to_f64()
+    if value < floor {
+        ["capital ${fixed_number(value)} is below minimum ${number_text(floor)}"]
+    } else { [] }
+}
+
+pub fn live_trading_violations(is_live: bool, limits: RiskLimits) -> Vec<str> {
+    if is_live && !limits.live_trading_enabled { ["live trading is disabled"] } else { [] }
+}
+
+pub fn trade_count_violations(trades_today: u64, limits: RiskLimits) -> Vec<str> {
+    if trades_today >= limits.max_trades_per_day {
+        ["trades today $trades_today meets or exceeds max ${limits.max_trades_per_day}"]
+    } else { [] }
+}
+
+pub fn allowlist_violations(intent: TradeIntent, limits: RiskLimits) -> Vec<str> {
+    let out = Vec.new<str>()
+    if !limits.allowed_symbols.is_empty() && !limits.allowed_symbols.contains(intent.symbol) {
+        out.push("symbol ${intent.symbol} is not in the allowed list")
+    }
+    if !limits.allowed_product_types.is_empty() {
+        match intent.product_type {
+            .Some(product) => {
+                if !limits.allowed_product_types.contains(product) {
+                    out.push("product type $product is not allowed")
+                }
+            },
+            .None => out.push("product type unknown is not allowed"),
+        }
+    }
+    match (limits.max_leverage, intent.leverage) {
+        (.Some(cap), .Some(leverage)) if leverage > cap => out.push("leverage ${leverage}x exceeds max ${cap}x"),
+        _ => (),
+    }
+    out
+}
+
+priv fn compare_scaled(negative: bool, amount: u64, whole: u64, cap: i64) -> Ordering {
+    let left = std.u64.mul_wide(amount, 100u64)
+    let right = std.u64.mul_wide(whole, cap.unsigned_abs())
+    let cap_negative = cap < 0
+    if negative != cap_negative {
+        return if negative { .Less } else { .Greater }
+    }
+    let order = if left.hi == right.hi { left.lo.cmp(right.lo) } else { left.hi.cmp(right.hi) }
+    if negative {
+        match order { .Less => .Greater, .Greater => .Less, .Equal => .Equal }
+    } else { order }
+}
+
+priv fn risk_pct(amount: u64, whole: u64) -> str fails { std.Overflow, std.DivByZero, decimal.InvalidScale, std.Malformed } {
+    let scaled = decimal.Decimal.from_u64(amount).checked_mul(decimal.Decimal.ONE_HUNDRED)?
+    let pct = scaled.div_rounded(decimal.Decimal.from_u64(whole), 2u8, .HalfAwayFromZero)?
+    neuratrade.money.to_fixed(pct, 2u8)?
+}
+
+pub fn drawdown_violations(w: EquityWindow, limits: RiskLimits) -> Vec<str> fails { std.Overflow, std.DivByZero, decimal.InvalidScale, std.Malformed } {
+    let out = Vec.new<str>()
+    let peak = w.peak.micros
+    let current = w.current.micros
+    if peak > 0 {
+        let negative = current > peak
+        let hi = std.num.max(peak, current).cast_unsigned()
+        let lo = std.num.min(peak, current).cast_unsigned()
+        let delta = hi.wrapping_sub(lo)
+        if compare_scaled(negative, delta, peak.to_u64(), limits.max_drawdown_pct) is .Greater {
+            let sign = if negative { "-" } else { "" }
+            let pct = risk_pct(delta, peak.to_u64())?
+            out.push("drawdown ${sign}${pct}% exceeds max ${limits.max_drawdown_pct}%")
+        }
+    }
+    let day_start = w.day_start.micros
+    let pnl = w.daily_realized_pnl.micros
+    if day_start <= 0 {
+        let start = fixed_number(w.day_start.decimal().to_f64())
+        out.push("start-of-day capital $start is not positive")
+    } else if pnl < 0 {
+        let loss = pnl.unsigned_abs()
+        if !(compare_scaled(false, loss, day_start.to_u64(), limits.max_daily_loss_pct) is .Less) {
+            let pct = risk_pct(loss, day_start.to_u64())?
+            out.push("daily loss ${pct}% reaches or exceeds max ${limits.max_daily_loss_pct}%")
+        }
+    }
+    out
+}
+
+pub fn position_risk_violations(capital: neuratrade.money.Money, intent: TradeIntent, limits: RiskLimits) -> Vec<str> {
+    let out = Vec.new<str>()
+    let balance = capital.decimal().to_f64()
+    let leverage = std.num.max(1i64, intent.leverage ?? 1i64).to_f64()
+    let position = intent.position_value.decimal().to_f64()
+    let position_pct = if balance > 0.0 { position / leverage / balance * 100.0 } else { 0.0 }
+    if position_pct > limits.max_position_size_pct.to_f64() {
+        out.push("position size ${fixed_number(position_pct)}% exceeds max ${limits.max_position_size_pct}%")
+    }
+    if balance > 0.0 {
+        match (intent.notional_value, limits.max_notional_pct) {
+            (.Some(notional), .Some(cap)) => {
+                let pct = notional.decimal().to_f64() / balance * 100.0
+                if pct > cap.to_f64() { out.push("notional size ${fixed_number(pct)}% exceeds max ${cap}%") }
+            },
+            _ => (),
+        }
+        if intent.min_orderable is .Some(minimum) {
+            if minimum.micros > 0 {
+                let pct = minimum.decimal().to_f64() / leverage / balance * 100.0
+                if pct > limits.max_position_size_pct.to_f64() {
+                    out.push("minimum orderable position ${fixed_number(pct)}% exceeds max ${limits.max_position_size_pct}%")
+                }
+            }
+        }
+    }
+    out
+}
+
+pub fn throughput_violations(w: ThroughputWindow, limits: ThroughputLimits) -> Vec<str> {
+    let out = Vec.new<str>()
+    if limits.max_trades_per_window is .Some(count) {
+        if w.trades > count { out.push("throughput ${w.trades} trades exceeds max $count per window") }
+    }
+    if limits.max_fee_share_bp is .Some(cap) {
+        let gross = neuratrade.money.Money { micros: w.gross_micros }.decimal().to_f64()
+        let fees = neuratrade.money.Money { micros: w.fees_micros }.decimal().to_f64()
+        let activity = gross.abs() + fees
+        if activity > 0.0 {
+            let share = (fees * 10_000.0 / activity).floor()
+            if share > cap.to_f64() { out.push("fee share ${number_text(share)}bp exceeds max ${cap}bp") }
+        }
+    }
+    out
+}
+
+@derive(Copy)
+pub struct RiskApproval { priv seal: () }
+
+pub fn approve(w: EquityWindow, intent: TradeIntent, limits: RiskLimits) -> Result<RiskApproval, Vec<str>> {
+    approve_full(w, intent, limits, ThroughputWindow {}, ThroughputLimits {})
+}
+
+pub fn approve_full(w: EquityWindow, intent: TradeIntent, limits: RiskLimits, window: ThroughputWindow, throughput_limits: ThroughputLimits) -> Result<RiskApproval, Vec<str>> {
+    let out = live_trading_violations(intent.is_live, limits)
+    for detail in move basic_risk_violations(w.current, limits) { out.push(move detail) }
+    let drawdown = drawdown_violations(w, limits) ?? ["risk arithmetic failed"]
+    for detail in move drawdown { out.push(move detail) }
+    for detail in move trade_count_violations(intent.trades_today, limits) { out.push(move detail) }
+    for detail in move position_risk_violations(w.current, intent, limits) { out.push(move detail) }
+    for detail in move throughput_violations(window, throughput_limits) { out.push(move detail) }
+    for detail in move allowlist_violations(intent, limits) { out.push(move detail) }
+    if out.is_empty() { .Ok(RiskApproval { seal: () }) } else { .Err(move out) }
+}

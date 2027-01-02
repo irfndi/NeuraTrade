@@ -1,0 +1,47 @@
+namespace neuratrade.money
+
+pub const MICROS_PER_USDT: i64 = 1_000_000
+
+@derive(Copy, Eq, Ord)
+pub struct Money { micros: i64 }
+
+pub const Money.ZERO: Money = Money { micros: 0 }
+
+pub fn Money.usdt(whole: i64) -> Money {
+    Money { micros: whole.saturating_mul(MICROS_PER_USDT) }
+}
+
+pub fn Money.render(value: Money) -> str {
+    let magnitude = value.micros.unsigned_abs()
+    let units = magnitude / 1_000_000u64
+    let cents = magnitude % 1_000_000u64 / 10_000u64
+    let sign = if value.micros < 0 { "-" } else { "" }
+    let pad = if cents < 10u64 { "0" } else { "" }
+    "${sign}${units}.${pad}${cents}"
+}
+
+pub fn Money.decimal(value: Money) -> decimal.Decimal {
+    decimal.Decimal.from_i64_scale(value.micros, 6u8) ?? decimal.Decimal.ZERO
+}
+
+pub fn money(value: str) -> decimal.Decimal fails { std.Malformed, std.Overflow, decimal.Inexact } {
+    decimal.Decimal.parse_exact(value)?
+}
+
+pub fn money_or_zero(value: Option<str>) -> decimal.Decimal fails { std.Malformed, std.Overflow, decimal.Inexact } {
+    match value {
+        .Some(text) => money(text)?,
+        .None => decimal.Decimal.ZERO,
+    }
+}
+
+pub fn to_fixed(value: decimal.Decimal, places: u8) -> str fails { decimal.InvalidScale, std.Overflow, std.Malformed } {
+    let bytes: [u8; 59] = [0u8; 59]
+    let length = value.format_fixed_into(places, .HalfAwayFromZero, mut bytes)?
+    let text = std.text.from_utf8_slice(bytes[0u64..length])?
+    if value.is_negative() && !text.starts_with("-") { "-$text" } else { text }
+}
+
+pub fn to_number(value: decimal.Decimal, places: u8 = 8u8) -> f64 fails { decimal.InvalidScale, std.Overflow, std.Malformed } {
+    std.num.parse_f64(to_fixed(value, places)?)?
+}
