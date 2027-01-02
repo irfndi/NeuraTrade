@@ -81,6 +81,16 @@ jobs:
       - name: Install TypeScript CLI dependencies
         run: cd services/neuratrade-cli-ts && bun install --frozen-lockfile
 
+      - name: Install pinned Blood
+        run: |
+          blood_version="$(<.blood-version)"
+          [[ "$blood_version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]
+          installer="$RUNNER_TEMP/blood-install.sh"
+          curl -fsSL "https://raw.githubusercontent.com/anomalyco/blood/v${blood_version}/tools/install/install.sh" -o "$installer"
+          sh "$installer" --version "$blood_version"
+          "$HOME/.blood/bin/blood" --version
+          echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
+
       - name: Verify scalping signal fixtures
         run: make scalping-signal-fixtures
 
