@@ -395,7 +395,10 @@ describe("PaperTradingRepositorySQLite", () => {
       updatedAt: closedAt,
     } satisfies GridPaperState;
 
-    await Effect.runPromise(repository.recordGridExit(trade, flatState));
+    const firstBooking = await Effect.runPromise(
+      repository.recordGridExit(trade, flatState),
+    );
+    expect(firstBooking.outcome).toBe("booked");
 
     // Both writes are visible together, so a replayed bar cannot re-close.
     const state = await Effect.runPromise(
@@ -413,18 +416,47 @@ describe("PaperTradingRepositorySQLite", () => {
     );
     expect(trades).toHaveLength(1);
 
-    // A duplicate id (a replay) fails the whole unit, leaving one row and the
-    // state untouched: the two writes cannot diverge.
+    // A duplicate id (an exact replay) succeeds idempotently, leaving one row
+    // and the already-advanced state untouched: the two writes cannot diverge.
     const replay = await Effect.runPromise(
-      repository
-        .recordGridExit(trade, { ...flatState, capital: money("1004") })
-        .pipe(Effect.result),
+      repository.recordGridExit(trade, flatState).pipe(Effect.result),
     );
-    expect(replay._tag).toBe("Failure");
+    expect(replay._tag).toBe("Success");
+    if (replay._tag === "Success") {
+      expect(replay.success.outcome).toBe("already_booked");
+    }
     const afterReplay = await Effect.runPromise(
       repository.getGridState(trade.exchange, trade.symbol, trade.timeframe),
     );
     expect(afterReplay?.capital.toString()).toBe("1002");
+    // The same id with a divergent post-exit snapshot is not a benign replay:
+    // it fails rather than silently accepting a different booking payload.
+    const divergentReplay = await Effect.runPromise(
+      repository
+        .recordGridExit(trade, { ...flatState, capital: money("1004") })
+        .pipe(Effect.result),
+    );
+    expect(divergentReplay._tag).toBe("Failure");
+    const divergentTradeReplay = await Effect.runPromise(
+      repository
+        .recordGridExit({ ...trade, exitPrice: money("70101") }, flatState)
+        .pipe(Effect.result),
+    );
+    expect(divergentTradeReplay._tag).toBe("Failure");
+    const afterDivergentReplay = await Effect.runPromise(
+      repository.getGridState(trade.exchange, trade.symbol, trade.timeframe),
+    );
+    expect(afterDivergentReplay?.capital.toString()).toBe("1002");
+    expect(
+      await Effect.runPromise(
+        repository.listRecentGridTrades(
+          trade.exchange,
+          trade.symbol,
+          trade.timeframe,
+          10,
+        ),
+      ),
+    ).toHaveLength(1);
     db.close();
   });
 

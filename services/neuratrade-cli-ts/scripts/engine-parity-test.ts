@@ -101,6 +101,11 @@ class InMemRepo implements PaperTradingRepositoryService {
   ensureTables() {
     return Effect.void;
   }
+
+  /** In-memory replay/test fake: no persisted ledger, explicit no-op fence. */
+  acquireGridLedgerWriter() {
+    return Effect.void;
+  }
   resetGridState() {
     this.state = null;
     return Effect.void;
@@ -184,13 +189,19 @@ class InMemRepo implements PaperTradingRepositoryService {
 
   recordGridExit(trade: GridPaperTrade, state: GridPaperState) {
     return Effect.sync(() => {
-      this.trades.push(trade);
-      this.state = state;
+      const alreadyBooked = this.trades.some((t) => t.id === trade.id);
+      if (!alreadyBooked) {
+        this.trades.push(trade);
+        this.state = state;
+      }
       return {
         id: trade.id,
         realizedPnl: trade.capitalAfter.minus(trade.capitalBefore),
         startOfDayCapital: trade.capitalBefore,
         date: trade.closedAt.toISOString().slice(0, 10),
+        outcome: alreadyBooked
+          ? ("already_booked" as const)
+          : ("booked" as const),
       };
     });
   }
