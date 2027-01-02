@@ -676,7 +676,9 @@ pub fn promotion_preserves_profile(before: neuratrade.config_schema.ProfileConfi
     let before_some = before.hill_climb.is_some()
     let after_some = after.hill_climb.is_some()
     if before_some != after_some { return false }
-    if !before_some { return true }
+    // A champion promotion requires a hill_climb section: without one there is
+    // no lineage to advance, so no edit can be a valid promotion.
+    if !before_some { return false }
     let .Some(b) = before.hill_climb else { return false }
     let .Some(a) = after.hill_climb else { return false }
     if a.lineage_generation != b.lineage_generation + 1 { return false }

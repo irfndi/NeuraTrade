@@ -457,6 +457,12 @@ test "champion promotion: replacement rules, single lineage bump, profile invari
     let capital_touched = mk_profile_with_hill(4)
     capital_touched.capital.allocated = neuratrade.config_schema.Money { micros: 1 }
     assert !neuratrade.hill_climb_core.promotion_preserves_profile(before, capital_touched)
+    // Profiles without a hill_climb section have no lineage to advance: not a promotion.
+    let no_hill_before = mk_profile_with_hill(3)
+    no_hill_before.hill_climb = .None
+    let no_hill_after = mk_profile_with_hill(4)
+    no_hill_after.hill_climb = .None
+    assert !neuratrade.hill_climb_core.promotion_preserves_profile(no_hill_before, no_hill_after)
 }
 
 fn mk_profile_with_hill(generation: i64) -> neuratrade.config_schema.ProfileConfig {
