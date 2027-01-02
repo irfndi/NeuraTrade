@@ -516,9 +516,7 @@ function deepEqual(a: unknown, b: unknown, tolerance = 0): boolean {
     return (
       Object.is(a, b) ||
       (a === 0 && b === 0) ||
-      (Number.isFinite(a) &&
-        Number.isFinite(b) &&
-        Math.abs(a - b) <= tolerance)
+      (Number.isFinite(a) && Number.isFinite(b) && Math.abs(a - b) <= tolerance)
     );
   }
   if (Array.isArray(a) && Array.isArray(b)) {
@@ -576,9 +574,7 @@ function coverageFailures(
     );
   }
   if (entryDuplicates.length > 0) {
-    failures.push(
-      `${kind} fixture duplicates: ${entryDuplicates.join(", ")}`,
-    );
+    failures.push(`${kind} fixture duplicates: ${entryDuplicates.join(", ")}`);
   }
 
   const specByName = new Map<string, CaseCoverage>();
@@ -995,11 +991,52 @@ type BloodCase = {
   expected: unknown;
 };
 
+function bloodRowCells(line: string): string[] {
+  return line.endsWith(",") ? line.slice(0, -1).split(",") : line.split(",");
+}
+
+function rowCell(cells: readonly string[], index: number, row: string): string {
+  const cell: string | undefined = cells[index];
+  if (cell === undefined) {
+    throw new Error(`bad Blood ${row} row: missing cell ${index}`);
+  }
+  return cell;
+}
+
 function readBits(cell: string): number {
+  if (!/^\d+$/.test(cell)) {
+    throw new Error(`bad Blood numeric cell: ${cell}`);
+  }
+  const bits = BigInt(cell);
+  if (bits > 18_446_744_073_709_551_615n) {
+    throw new Error(`Blood numeric cell exceeds u64: ${cell}`);
+  }
   const buffer = new ArrayBuffer(8);
   const view = new DataView(buffer);
-  view.setBigUint64(0, BigInt(cell), false);
+  view.setBigUint64(0, bits, false);
   return view.getFloat64(0);
+}
+
+function readCount(cell: string, label: string): number {
+  if (!/^\d+$/.test(cell)) {
+    throw new Error(`bad Blood ${label}: ${cell}`);
+  }
+  const count = Number(cell);
+  if (!Number.isSafeInteger(count)) {
+    throw new Error(`bad Blood ${label}: ${cell}`);
+  }
+  return count;
+}
+
+function readToken(
+  cell: string,
+  values: readonly string[],
+  label: string,
+): string {
+  if (!values.includes(cell)) {
+    throw new Error(`bad Blood ${label}: ${cell}`);
+  }
+  return cell;
 }
 
 function composerCore(expected: unknown): unknown {
@@ -1021,16 +1058,54 @@ function composerCore(expected: unknown): unknown {
 }
 
 function parseBloodComposer(line: string): unknown {
-  const cells = line.endsWith(",")
-    ? line.slice(0, -1).split(",")
-    : line.split(",");
-  if (cells[0] === "none") return null;
+  const cells = bloodRowCells(line);
+  if (cells[0] === "none") {
+    if (cells.length !== 1) {
+      throw new Error(
+        `bad Blood composer row: none expects 1 cell, got ${cells.length}`,
+      );
+    }
+    return null;
+  }
   if (cells[0] !== "decision")
     throw new Error(`bad Blood composer row: ${line}`);
+
   let index = 1;
-  const direction = cells[index++];
-  const confidence = readBits(cells[index++]);
-  const componentCount = Number(cells[index++]);
+  const direction = readToken(
+    rowCell(cells, index++, "composer"),
+    ["buy", "sell", "hold"],
+    "composer direction",
+  );
+  const confidence = readBits(rowCell(cells, index++, "composer"));
+  const componentCount = readCount(
+    rowCell(cells, index++, "composer"),
+    "composer component count",
+  );
+  if (componentCount > cells.length) {
+    throw new Error(
+      `bad Blood composer row: component count ${componentCount} exceeds row length`,
+    );
+  }
+  const attributionCountIndex = index + componentCount * 6;
+  if (attributionCountIndex >= cells.length) {
+    throw new Error("bad Blood composer row: missing attribution count");
+  }
+  const attributionCount = readCount(
+    rowCell(cells, attributionCountIndex, "composer"),
+    "composer attribution count",
+  );
+  if (attributionCount > cells.length) {
+    throw new Error(
+      `bad Blood composer row: attribution count ${attributionCount} exceeds row length`,
+    );
+  }
+  const expectedCells = 14 + componentCount * 6 + attributionCount * 2;
+  if (cells.length !== expectedCells) {
+    throw new Error(
+      `bad Blood composer row: expected ${expectedCells} cells, got ${cells.length}`,
+    );
+  }
+
   const components: JsonObject[] = [];
   for (
     let componentIndex = 0;
@@ -1038,42 +1113,48 @@ function parseBloodComposer(line: string): unknown {
     componentIndex++
   ) {
     components.push({
-      name: cells[index++],
-      description: cells[index++],
-      value: readBits(cells[index++]),
-      signal: cells[index++],
-      strength: cells[index++],
-      weight: readBits(cells[index++]),
+      name: rowCell(cells, index++, "composer"),
+      description: rowCell(cells, index++, "composer"),
+      value: readBits(rowCell(cells, index++, "composer")),
+      signal: readToken(
+        rowCell(cells, index++, "composer"),
+        ["buy", "sell", "hold"],
+        "component signal",
+      ),
+      strength: readToken(
+        rowCell(cells, index++, "composer"),
+        ["weak", "medium", "strong"],
+        "component strength",
+      ),
+      weight: readBits(rowCell(cells, index++, "composer")),
     });
   }
-  const attributionCount = Number(cells[index++]);
+  index += 1;
   const attributionWeights: JsonObject = {};
   for (
     let attributionIndex = 0;
     attributionIndex < attributionCount;
     attributionIndex++
   ) {
-    const name = cells[index++];
-    attributionWeights[name] = readBits(cells[index++]);
+    const name = rowCell(cells, index++, "composer");
+    attributionWeights[name] = readBits(rowCell(cells, index++, "composer"));
   }
   const microstructure = {
-    spread: readBits(cells[index++]),
-    spreadPercent: readBits(cells[index++]),
-    bidDepth: readBits(cells[index++]),
-    askDepth: readBits(cells[index++]),
-    imbalance: readBits(cells[index++]),
-    midPrice: readBits(cells[index++]),
-    timestamp: readBits(cells[index++]),
+    spread: readBits(rowCell(cells, index++, "composer")),
+    spreadPercent: readBits(rowCell(cells, index++, "composer")),
+    bidDepth: readBits(rowCell(cells, index++, "composer")),
+    askDepth: readBits(rowCell(cells, index++, "composer")),
+    imbalance: readBits(rowCell(cells, index++, "composer")),
+    midPrice: readBits(rowCell(cells, index++, "composer")),
+    timestamp: readBits(rowCell(cells, index++, "composer")),
   };
   const metadata = {
-    timeframe: cells[index++],
-    candleCount: Number(cells[index++]),
+    timeframe: rowCell(cells, index++, "composer"),
+    candleCount: readCount(
+      rowCell(cells, index++, "composer"),
+      "composer candle count",
+    ),
   };
-  if (index !== cells.length) {
-    throw new Error(
-      `Blood composer row has ${cells.length - index} extra cells`,
-    );
-  }
   return {
     direction,
     confidence,
@@ -1085,15 +1166,30 @@ function parseBloodComposer(line: string): unknown {
 }
 
 function parseBloodExit(line: string): unknown {
-  const cells = line.endsWith(",")
-    ? line.slice(0, -1).split(",")
-    : line.split(",");
-  if (cells[0] === "rsi") return { exit: cells[1] === "true" };
+  const cells = bloodRowCells(line);
+  if (cells[0] === "rsi") {
+    if (cells.length !== 2) {
+      throw new Error(
+        `bad Blood exit row: rsi expects 2 cells, got ${cells.length}`,
+      );
+    }
+    const value = rowCell(cells, 1, "exit");
+    if (value !== "true" && value !== "false") {
+      throw new Error(`bad Blood exit row: rsi cell must be true or false`);
+    }
+    return { exit: value === "true" };
+  }
   if (cells[0] !== "levels") throw new Error(`bad Blood exit row: ${line}`);
+  if (cells.length !== 4) {
+    throw new Error(
+      `bad Blood exit row: levels expects 4 cells, got ${cells.length}`,
+    );
+  }
+  const scaleOutPrice = rowCell(cells, 3, "exit");
   return {
-    stopLoss: readBits(cells[1]),
-    takeProfit: readBits(cells[2]),
-    scaleOutPrice: cells[3] === "null" ? null : readBits(cells[3]),
+    stopLoss: readBits(rowCell(cells, 1, "exit")),
+    takeProfit: readBits(rowCell(cells, 2, "exit")),
+    scaleOutPrice: scaleOutPrice === "null" ? null : readBits(scaleOutPrice),
   };
 }
 
