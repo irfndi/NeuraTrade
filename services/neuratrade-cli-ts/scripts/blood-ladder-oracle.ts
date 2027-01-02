@@ -4,6 +4,7 @@ import {
   freshWorkingState,
   type LadderPaperTradingOptions,
 } from "../src/paper-trading/ladder-engine.ts";
+import { calculateSMA } from "../src/scalping/indicators.ts";
 import type { LadderPaperRungState } from "../src/paper-trading/types.ts";
 import { Decimal, money } from "../src/utils/money.ts";
 
@@ -41,7 +42,7 @@ function replayLadder(input: LadderInputs) {
     gridMaxGrids: c.grid_max_grids,
     gridPauseAfterLossBars: c.grid_pause_after_loss_bars,
     targetRatio: c.target_ratio_x100 / 100,
-    trendFilterPeriod: 0,
+    trendFilterPeriod: c.trend_filter_period,
     onlyWithTrend: c.only_with_trend,
     chopGateAdxThreshold: c.chop_gate_adx,
     maxHoldBars: c.max_hold_bars,
@@ -49,6 +50,9 @@ function replayLadder(input: LadderInputs) {
     conservativeIntrabar: c.conservative_intrabar,
     maxDrawdownPct: c.max_drawdown_pct,
     slippageBps: c.slippage_bps,
+    fundingRatePct8h: c.funding_rate_pct8h,
+    maxPositionDrawdownPct: c.max_position_drawdown_pct,
+    maintenanceMarginRate: c.maintenance_margin_rate,
     maxPositionPct: s.max_position_pct,
     leverage: s.leverage,
     maxLeverage: s.max_leverage,
@@ -56,6 +60,7 @@ function replayLadder(input: LadderInputs) {
     feePct: s.maker_fee_bp / 100,
     takerExitFeePct: s.taker_fee_bp / 100,
     liveEntryCrossBps: s.entry_cross_bps,
+    maxNotionalPct: s.max_notional_pct < 0 ? undefined : s.max_notional_pct,
   };
   const state = freshWorkingState(input.initial_capital);
   state.capital = money(input.starting_capital);
@@ -67,11 +72,25 @@ function replayLadder(input: LadderInputs) {
     ),
   }));
   const candles = [...prefix, ...bars];
+  const trendSeries =
+    c.trend_filter_period > 0
+      ? calculateSMA(
+          candles.map((bar) => bar.close),
+          c.trend_filter_period,
+        )
+      : null;
   const fills = [];
   const ledger = [];
   const bar_state = [];
+  // The ledger `fee` is the modeled fee's capital impact reconstructed for
+  // comparison. Inputs are clamped exactly like the TS engine: position
+  // percent in [0, 100], leverage >= 1, integer rungs >= 1. Pass-through
+  // liquidation exits carry zero fee.
+  const feePctClamped = Math.max(0, Math.min(100, s.max_position_pct));
+  const leverageClamped = Math.max(1, s.leverage);
+  const rungsClamped = Math.max(1, Math.floor(c.rungs));
   for (let i = input.first_bar_index; i < candles.length; i++) {
-    const events = advanceLadderBar(state, candles, i, options);
+    const events = advanceLadderBar(state, candles, i, options, trendSeries);
     const ts_ms = candles[i].timestamp.getTime();
     for (const fill of events.fills) {
       fills.push({
@@ -104,10 +123,10 @@ function replayLadder(input: LadderInputs) {
         realized_pnl: decimal(close.pnl),
         fee: decimal(
           money(close.capitalBefore)
-            .times(s.max_position_pct)
-            .times(s.leverage)
+            .times(feePctClamped)
+            .times(leverageClamped)
             .times(feeBps)
-            .div(c.rungs * 1_000_000),
+            .div(rungsClamped * 1_000_000),
         ),
       });
     }

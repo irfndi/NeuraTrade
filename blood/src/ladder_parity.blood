@@ -114,20 +114,40 @@ pub fn encode(replay: neuratrade.ladder.Replay) -> str fails { std.Malformed, st
     out.to_str()
 }
 
-priv fn parse_config(cursor: std.json.Cursor) -> neuratrade.ladder.Config fails { std.json.Bad } {
+priv fn bounded_u64(cursor: std.json.Cursor, key: str, max: u64) -> u64 fails { std.json.Bad, neuratrade.ladder.InvalidInput } {
+    let raw = cursor.field(key)?.as_f64()?
+    if std.f64.is_nan(raw) || raw < 0.0 || raw > max.to_f64() || std.f64.floor(raw) != raw {
+        fail neuratrade.ladder.InvalidInput {}
+    }
+    raw.to_u64()
+}
+
+priv fn bounded_u64_or(cursor: std.json.Cursor, key: str, fallback: u64, max: u64) -> u64 fails { std.json.Bad, neuratrade.ladder.InvalidInput } {
+    let raw = cursor.f64_or(key, fallback.to_f64())?
+    if std.f64.is_nan(raw) || raw < 0.0 || raw > max.to_f64() || std.f64.floor(raw) != raw {
+        fail neuratrade.ladder.InvalidInput {}
+    }
+    raw.to_u64()
+}
+
+priv fn parse_config(cursor: std.json.Cursor) -> neuratrade.ladder.Config fails { std.json.Bad, neuratrade.ladder.InvalidInput } {
     neuratrade.ladder.Config {
         step_bp: cursor.field("step_bp")?.as_f64()?,
-        grid_max_grids: cursor.field("grid_max_grids")?.as_u64()?,
-        grid_pause_after_loss_bars: cursor.field("grid_pause_after_loss_bars")?.as_u64()?,
-        rungs: cursor.field("rungs")?.as_u64()?,
+        grid_max_grids: bounded_u64(cursor, "grid_max_grids", 1_000_000u64)?,
+        grid_pause_after_loss_bars: bounded_u64(cursor, "grid_pause_after_loss_bars", 1_000_000u64)?,
+        rungs: bounded_u64(cursor, "rungs", 1_000_000u64)?,
         target_ratio_x100: cursor.field("target_ratio_x100")?.as_f64()?,
         only_with_trend: cursor.bool_or("only_with_trend", false)?,
         chop_gate_adx: cursor.field("chop_gate_adx")?.as_f64()?,
-        max_hold_bars: cursor.field("max_hold_bars")?.as_u64()?,
+        max_hold_bars: bounded_u64(cursor, "max_hold_bars", 1_000_000u64)?,
         stop_ratio_x100: cursor.field("stop_ratio_x100")?.as_f64()?,
         conservative_intrabar: cursor.bool_or("conservative_intrabar", true)?,
         max_drawdown_pct: cursor.field("max_drawdown_pct")?.as_f64()?,
         slippage_bps: cursor.field("slippage_bps")?.as_f64()?,
+        funding_rate_pct8h: cursor.f64_or("funding_rate_pct8h", 0.0)?,
+        max_position_drawdown_pct: cursor.f64_or("max_position_drawdown_pct", 0.0)?,
+        maintenance_margin_rate: cursor.f64_or("maintenance_margin_rate", 0.0)?,
+        trend_filter_period: bounded_u64_or(cursor, "trend_filter_period", 0u64, 1_000_000u64)?,
     }
 }
 
@@ -140,19 +160,21 @@ priv fn parse_sizing(cursor: std.json.Cursor) -> neuratrade.ladder.Sizing fails 
         maker_fee_bp: cursor.field("maker_fee_bp")?.as_f64()?,
         taker_fee_bp: cursor.field("taker_fee_bp")?.as_f64()?,
         entry_cross_bps: cursor.field("entry_cross_bps")?.as_f64()?,
+        max_notional_pct: cursor.f64_or("max_notional_pct", -1.0)?,
     }
 }
 
-priv fn parse_candles(move cursor: std.json.Cursor) -> Vec<neuratrade.ladder.Candle> fails { std.json.Bad } {
+priv fn parse_candles(move cursor: std.json.Cursor) -> Vec<neuratrade.ladder.Candle> fails { std.json.Bad, neuratrade.ladder.InvalidInput } {
     let candles = Vec.new<neuratrade.ladder.Candle>()
     while cursor.next_elem()? is .Some(row) {
+        if candles.len() >= 100_000u64 { fail neuratrade.ladder.InvalidInput {} }
         candles.push(neuratrade.ladder.Candle {
             ts_ms: row.field("ts_ms")?.as_i64()?,
             open: row.field("open")?.as_f64()?,
             high: row.field("high")?.as_f64()?,
             low: row.field("low")?.as_f64()?,
             close: row.field("close")?.as_f64()?,
-            volume: row.f64_or("volume", 1.0)?,
+            volume: row.field("volume")?.as_f64()?,
         })
     }
     move candles
@@ -188,16 +210,24 @@ pub struct Inputs {
     candles: Vec<neuratrade.ladder.Candle>,
 }
 
-pub fn parse_inputs(text: str) -> Inputs fails { std.json.Bad, std.Malformed, std.Overflow, decimal.Inexact } {
+pub fn parse_inputs(text: str) -> Inputs fails { std.json.Bad, std.Malformed, std.Overflow, decimal.Inexact, neuratrade.ladder.InvalidInput } {
     let bytes = std.bytes.of_str(text)
     let root = std.json.Cursor.new(bytes.view_of())
     let market = root.field("market")?
     let timeframe = market.str_or("timeframe", "15m")?
+    let first_bar_raw = root.field("first_bar_index")?.as_f64()?
+    if std.f64.is_nan(first_bar_raw) || first_bar_raw < 0.0 || first_bar_raw > 4096.0 || std.f64.floor(first_bar_raw) != first_bar_raw {
+        fail neuratrade.ladder.InvalidInput {}
+    }
+    let bar_ms = root.field("bar_ms")?.as_i64()?
+    if bar_ms < 0i64 || bar_ms > 10_000_000_000i64 { fail neuratrade.ladder.InvalidInput {} }
+    let initial_capital = neuratrade.ladder.number(root.field("initial_capital")?.as_f64()?)?
+    let starting_capital = neuratrade.ladder.number(root.field("starting_capital")?.as_f64()?)?
     Inputs {
-        initial_capital: neuratrade.ladder.number(root.field("initial_capital")?.as_f64()?)?,
-        starting_capital: neuratrade.ladder.number(root.field("starting_capital")?.as_f64()?)?,
-        first_bar_index: root.field("first_bar_index")?.as_u64()?,
-        bar_ms: root.field("bar_ms")?.as_i64()?,
+        initial_capital: initial_capital,
+        starting_capital: starting_capital,
+        first_bar_index: first_bar_raw.to_u64(),
+        bar_ms,
         milliseconds_per_bar: timeframe_ms(timeframe),
         config: parse_config(root.field("config")?)?,
         sizing: parse_sizing(root.field("sizing")?)?,

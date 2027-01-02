@@ -40,3 +40,37 @@ Run `make blood-parity` against [PR #503's frozen fixtures](https://github.com/i
 - **Money:** `Money` stores signed integer micro-USDT, with Rust's saturating whole-unit constructor and truncating cent display. The separate decimal API uses the locked Blood decimal package for TS half-away rounding and explicit number conversion. It accepts exact finite decimal strings within a 96-bit mantissa and scales 0–28; unrepresentable input fails rather than rounding silently. It does not claim parity with arbitrary Decimal.js values outside that envelope.
 - **Candles:** `Panel` stably sorts by timestamp and retains the original micro prices. Only the TS-compatible observation round-trips them through binary64. The TS `i64-price-extrema` fixture turns `i64::MAX` into `i64::MAX + 1`; the exact panel does not. TS money number round-trips likewise lose micros on large balances. These conversions are not suitable for exact ledger state.
 - **Risk:** The pure approval uses TS live defaults, hard-denies upon throughput violations, skips an absent leverage cap input, and uses strict drawdown and inclusive realized-loss boundaries (including the zero-limit policy). It denies nonpositive day starts. The percentage comparisons for drawdown and daily realized loss use widened integer cross-products with no intermediate division. The floor, position, notional, minimum orderable, and window fee-share checks reproduce the TS binary64 comparisons; that arithmetic is not a guarantee of exact threshold behavior. A realized-loss cap alone does not catch an unrealized equity loss, and omitting leverage does not prove that the venue leverage is within limits.
+
+## Shadow ladder replay
+
+Run `make blood-ladder-parity` against `fixtures/parity/ladder-parity.json`.
+Set `LADDER_PARITY_FIXTURE` to use another copy, or pass its path as a
+positional argument via `LADDER_PARITY_ARGS`. With the CLI's locked Bun
+dependencies installed, `make blood-ladder-parity
+LADDER_PARITY_ARGS='--fuzz-seeds 20270102:128'` also checks generated candle
+paths against the offline TypeScript ladder engine through
+`services/neuratrade-cli-ts/scripts/blood-ladder-oracle.ts`.
+
+The oracle drives the pure TypeScript `advanceLadderBar` state machine and the
+Blood replay mirrors it field for field: rung arming and fills, target/stop/
+liquidation/max-hold exits, per-position drawdown exits, funding accrued at
+close for whole 8h intervals, the `maxNotionalPct` sizing cap, maintenance-
+margin liquidation pricing, and SMA trend filtering (including warmup bars,
+where an NaN trend skips the bar unless entries are blocked). Inputs carry the
+ladder config and sizing knobs explicitly, including `trend_filter_period`,
+`funding_rate_pct8h`, `max_position_drawdown_pct`, `maintenance_margin_rate`
+and `max_notional_pct` (`< 0` means no cap). Candle volume is required, not
+defaulted.
+
+The ledger `fee` is not a booked debit: both engines model fees inside the
+closed rung's return. The harness reconstructs that capital impact as
+`capital_before * clamp(max_position_pct, 0, 100) * max(1, leverage) *
+fee_bps / (max(1, floor(rungs)) * 1_000_000)`, with zero fee on liquidation,
+so the clamps are applied exactly like the TypeScript engine.
+
+Exact Decimal.js parity is only claimed inside Blood's fixed-scale envelope:
+nonzero monetary values must be at least `1e-9` and below `1e20`. The checker
+rejects inputs or observations outside that envelope instead of comparing them
+silently, rejects duplicate JSON keys, bounds `first_bar_index` (<= 4096),
+candle counts and integer config fields, and applies a subprocess timeout.
+The shadow module remains isolated from the runtime, deploy, and order paths.
