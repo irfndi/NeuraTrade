@@ -12,7 +12,7 @@ enabled = true
 [auth]
 api_key_ref = "env:BITGET_API_KEY"
 api_secret_ref = "env:BITGET_API_SECRET"
-passphrase_ref = "env:BITGET_API_PASSPHRASE"
+passphrase_ref = "env:BITGET_PASSPHRASE"
 
 [limits]
 max_total_capital_usdt = "500.00"
