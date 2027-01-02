@@ -2,7 +2,7 @@
 set -euo pipefail
 
 root="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
-version="$(tr -d '[:space:]' < "$root/.zig-version")"
+version="$(tr -d '[:space:]' <"$root/.zig-version")"
 if [ -z "$version" ]; then
   echo "ensure-zig: empty .zig-version" >&2
   exit 1

@@ -16,7 +16,7 @@ fi
 cc="$root/scripts/zig/blood-cc-zig.sh"
 zig="$("$root/scripts/zig/ensure-zig.sh")"
 zig_version="$("$zig" version)"
-pinned_zig_version="$(tr -d '[:space:]' < "$root/.zig-version")"
+pinned_zig_version="$(tr -d '[:space:]' <"$root/.zig-version")"
 if [ "$zig_version" != "$pinned_zig_version" ]; then
   echo "build-blood-cdylib: expected Zig $pinned_zig_version, found $zig_version" >&2
   exit 1
