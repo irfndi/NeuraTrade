@@ -15,6 +15,11 @@ function sameSmaValue(actual: number, expected: number): boolean {
   return bitsOf(actual) === bitsOf(expected);
 }
 
+function withSpoofedFloat64Tag<T extends ArrayBufferView>(view: T): T {
+  Object.defineProperty(view, Symbol.toStringTag, { value: "Float64Array" });
+  return view;
+}
+
 describe.skipIf(process.env.NEURATRADE_BLOOD_BRIDGE_INTEGRATION !== "1")(
   "Blood bridge integration",
   () => {
@@ -123,6 +128,8 @@ describe.skipIf(process.env.NEURATRADE_BLOOD_BRIDGE_INTEGRATION !== "1")(
         [new Float64Array(2), new Uint8Array(16)],
         [new Float64Array(2), new Float32Array(4)],
         [new Float64Array(2), new DataView(new ArrayBuffer(16))],
+        [withSpoofedFloat64Tag(new Uint8Array(16)), new Float64Array(16)],
+        [new Float64Array(4), withSpoofedFloat64Tag(new Uint8Array(16))],
         [[1, 2], new Float64Array(2)],
         [new Float64Array(2), { length: 2 }],
       ];
@@ -142,6 +149,41 @@ describe.skipIf(process.env.NEURATRADE_BLOOD_BRIDGE_INTEGRATION !== "1")(
         }
         expect(failure.code).toBe("invalid_request");
       }
+    });
+
+    it("rejects Symbol.toStringTag-spoofed views without poisoning the bridge", () => {
+      const bridge = new BloodBridge();
+      const spoofedInput = withSpoofedFloat64Tag(new Uint8Array(16));
+      const spoofedOutput = withSpoofedFloat64Tag(new Uint8Array(16));
+      const cases = [
+        [spoofedInput, new Float64Array(16)],
+        [new Float64Array(4), spoofedOutput],
+      ] as const;
+
+      for (const [input, output] of cases) {
+        let failure: unknown;
+        try {
+          bridge.calculateSma(
+            input as unknown as Float64Array,
+            1,
+            output as unknown as Float64Array,
+          );
+        } catch (error) {
+          failure = error;
+        }
+        if (!(failure instanceof BloodBridgeError)) {
+          throw new Error(
+            `Expected a Blood bridge error, got ${String(failure)}`,
+          );
+        }
+        expect(failure.code).toBe("invalid_request");
+      }
+
+      expect(calculateSmaThroughBlood([1, 2, 3], 2, bridge)).toEqual([
+        Number.NaN,
+        1.5,
+        2.5,
+      ]);
     });
 
     it("rejects undersized output without poisoning the bridge", () => {

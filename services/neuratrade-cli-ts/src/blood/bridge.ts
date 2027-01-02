@@ -1,6 +1,7 @@
 import { existsSync } from "node:fs";
 import { dirname, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
+import { types } from "node:util";
 import { dlopen, FFIType, ptr } from "bun:ffi";
 
 export const bloodLibraryFileName = "libneuratrade-blood.so";
@@ -79,10 +80,7 @@ export function resolveBloodLibraryPath(
 }
 
 function isFloat64Array<T extends object>(value: T): value is T & Float64Array {
-  return (
-    ArrayBuffer.isView(value) &&
-    Object.prototype.toString.call(value) === "[object Float64Array]"
-  );
+  return types.isFloat64Array(value);
 }
 
 function requireFloat64Array<T extends object>(

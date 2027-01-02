@@ -163,6 +163,18 @@ function expectWrongTypedArrayRejections(): void {
     [new Float64Array(2), new Uint8Array(16)],
     [new Float64Array(2), new Float32Array(4)],
     [new Float64Array(2), new DataView(new ArrayBuffer(16))],
+    [
+      Object.defineProperty(new Uint8Array(16), Symbol.toStringTag, {
+        value: "Float64Array",
+      }),
+      new Float64Array(16),
+    ],
+    [
+      new Float64Array(4),
+      Object.defineProperty(new Uint8Array(16), Symbol.toStringTag, {
+        value: "Float64Array",
+      }),
+    ],
   ];
   for (const [input, output] of wrongViews) {
     const bridge = new BloodBridge();
@@ -183,6 +195,52 @@ function expectWrongTypedArrayRejections(): void {
   }
   console.log(
     "blood bridge typed-array contract: non-Float64Array inputs and outputs reject before entering Blood",
+  );
+}
+
+function expectSpoofedTagRejectedWithoutPoisoning(): void {
+  const bridge = new BloodBridge();
+  for (const [input, output] of [
+    [
+      Object.defineProperty(new Uint8Array(16), Symbol.toStringTag, {
+        value: "Float64Array",
+      }),
+      new Float64Array(16),
+    ],
+    [
+      new Float64Array(4),
+      Object.defineProperty(new Uint8Array(16), Symbol.toStringTag, {
+        value: "Float64Array",
+      }),
+    ],
+  ] as const) {
+    let failure: unknown;
+    try {
+      bridge.calculateSma(
+        input as unknown as Float64Array,
+        1,
+        output as unknown as Float64Array,
+      );
+    } catch (error) {
+      failure = error;
+    }
+    if (
+      !(failure instanceof BloodBridgeError) ||
+      failure.code !== "invalid_request"
+    ) {
+      throw new Error(
+        `Blood bridge accepted a Symbol.toStringTag-spoofed view: ${String(failure)}`,
+      );
+    }
+  }
+  const recovered = calculateSmaThroughBlood([1, 2, 3], 2, bridge);
+  if (recovered.length !== 3 || Number.isNaN(recovered[0]) === false) {
+    throw new Error(
+      `Bridge stayed poisoned after a spoofed-view rejection: ${String(recovered)}`,
+    );
+  }
+  console.log(
+    "blood bridge spoof guard: Symbol.toStringTag-spoofed views reject without poisoning later calls",
   );
 }
 
@@ -218,4 +276,5 @@ console.log(`blood bridge library: ${resolveBloodLibraryPath()}`);
 checkParity();
 expectBufferContractRejections();
 expectWrongTypedArrayRejections();
+expectSpoofedTagRejectedWithoutPoisoning();
 expectUndersizedOutputRejectedWithoutPoisoning();
