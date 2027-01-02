@@ -223,10 +223,14 @@ blood-test: ## Run the isolated Blood smoke test and seeded properties
 blood-build: ## Build and smoke-run the isolated Blood scaffold
 	@$(pinned-blood) "$$tool" build neuratrade.main -o ./neuratrade-blood && ./neuratrade-blood
 
+blood-parity: override export PARITY_FIXTURES_DIR := $(value PARITY_FIXTURES_DIR)
 blood-parity: ## Compare the isolated Blood port to the frozen TS parity fixtures
 	@$(pinned-blood) tmp=$$(mktemp -d); trap 'rm -rf "$$tmp"' EXIT; \
 		"$$tool" build neuratrade.parity.main -o "$$tmp/blood-parity"; \
-		cd ..; python3 scripts/check-blood-money-risk-parity.py "$$tmp/blood-parity" "$(PARITY_FIXTURES_DIR)"
+		cd ..; \
+		python3 scripts/check-blood-money-risk-parity.py -- "$$PARITY_FIXTURES_DIR" > "$$tmp/inputs"; \
+		"$$tmp/blood-parity" < "$$tmp/inputs" > "$$tmp/observed"; \
+		python3 scripts/check-blood-money-risk-parity.py --observed "$$tmp/observed" -- "$$PARITY_FIXTURES_DIR"
 
 migration-status: ## Measure progress against the frozen Blood migration baseline
 	@python3 scripts/blood-migration-counter.py
