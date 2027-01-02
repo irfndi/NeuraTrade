@@ -68,6 +68,9 @@ jobs:
           "$HOME/.blood/bin/blood" --version
           echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
 
+      - name: Install pinned Zig
+        run: scripts/zig/ensure-zig.sh >/dev/null
+
       - name: Build tla-blood
         working-directory: tla-blood
         run: BLOOD_CC="$GITHUB_WORKSPACE/scripts/zig/blood-cc-zig.sh" blood build tla_blood.main -o ./tla-blood
