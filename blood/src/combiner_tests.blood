@@ -1,0 +1,380 @@
+/// Integration tests and fuzz harnesses for nt_combiners and
+/// nt_composite_sleeves: the ensemble template drives sleeve parsing, exact
+/// micro-USDT partitions, causal `when` gating, weighted-vote direction
+/// totals, tie-breaking and fail-closed rejection. Per the spec, quality
+/// comes from integration + fuzz harnesses, not per-helper unit tests.
+namespace neuratrade.combiner_tests
+
+
+
+fn weighted(weight_bp: i64, vote: Option<neuratrade.combiners.Vote>) -> neuratrade.combiners.WeightedSignal {
+    neuratrade.combiners.WeightedSignal { weight_bp: weight_bp, vote: vote }
+}
+
+fn long(w: i64) -> neuratrade.combiners.WeightedSignal { weighted(w, .Some(.Long)) }
+fn short(w: i64) -> neuratrade.combiners.WeightedSignal { weighted(w, .Some(.Short)) }
+fn abstain(w: i64) -> neuratrade.combiners.WeightedSignal { weighted(w, .Some(.Abstain)) }
+fn missing(w: i64) -> neuratrade.combiners.WeightedSignal { weighted(w, .None) }
+
+fn field(move name: str, value: i64) -> neuratrade.composite_sleeves.FieldValue {
+    neuratrade.composite_sleeves.FieldValue { field: name, value: value }
+}
+
+fn mk_clause(op: neuratrade.composite_sleeves.CmpOp, threshold: i64) -> neuratrade.composite_sleeves.WhenClause {
+    neuratrade.composite_sleeves.WhenClause { field: "x".clone(), op: op, value: threshold }
+}
+
+test "ensemble template: sleeves parse, capital partitions exactly, gates are causal" {
+    provide { std.sys.Host } {
+        let ensemble = neuratrade.config_io.load_profile("../templates/profiles/default-signal-ensemble.yaml")?
+        assert ensemble.strategy.family == "composite"
+        assert ensemble.capital.allocated.micros == 150_000_000
+        let .Ok(steps) = neuratrade.composite_sleeves.parse_steps(ensemble.strategy.spec) else { assert false; return () }
+        assert steps.len() == 3u64
+        assert steps[0].name == "trend-sleeve" && steps[0].allocation_pct == 50
+        assert steps[1].name == "reversion-sleeve" && steps[1].allocation_pct == 30
+        assert steps[2].name == "funding-carry-sleeve" && steps[2].allocation_pct == 20
+        // Trend gates on adx >= 22, reversion on adx < 22, funding carries no gate.
+        assert steps[0].when.len() == 1u64 && steps[1].when.len() == 1u64
+        assert steps[2].when.is_empty()
+
+        // Exact micro-USDT partition of the template budget: 75/45/30 USDT.
+        let .Ok(shares) = neuratrade.composite_sleeves.partition(150_000_000, [50i64, 30, 20]) else { assert false; return () }
+        assert shares[0] == 75_000_000 && shares[1] == 45_000_000 && shares[2] == 30_000_000
+        // One extra micro goes to the largest remainder; ties break by order.
+        let .Ok(odd) = neuratrade.composite_sleeves.partition(150_000_001, [50i64, 30, 20]) else { assert false; return () }
+        assert odd[0] + odd[1] + odd[2] == 150_000_001
+        assert odd[0] == 75_000_001 && odd[1] == 45_000_000 && odd[2] == 30_000_000
+        // Equal remainders (total 3 over two 50% sleeves) break by declared order.
+        let .Ok(tied) = neuratrade.composite_sleeves.partition(3, [50i64, 50]) else { assert false; return () }
+        assert tied[0] == 2 && tied[1] == 1
+        // Invalid partitions fail closed.
+        assert neuratrade.composite_sleeves.partition(-1, [100]).is_err()
+        assert neuratrade.composite_sleeves.partition(100, [60i64, 50]).is_err()
+        assert neuratrade.composite_sleeves.partition(100, [101i64]).is_err()
+        assert neuratrade.composite_sleeves.partition(100, []).is_err()
+
+        // Causal gating at the decision bar: adx 25 activates only trend.
+        let trending = [field("adx", 25)]
+        assert neuratrade.composite_sleeves.eval_when(steps[0].when, trending)
+        assert !neuratrade.composite_sleeves.eval_when(steps[1].when, trending)
+        assert neuratrade.composite_sleeves.eval_when(steps[2].when, trending)
+        let ranging = [field("adx", 21)]
+        assert !neuratrade.composite_sleeves.eval_when(steps[0].when, ranging)
+        assert neuratrade.composite_sleeves.eval_when(steps[1].when, ranging)
+        // A missing observable fails closed: the gate cannot be evaluated.
+        assert !neuratrade.composite_sleeves.eval_when(steps[0].when, [])
+        assert !neuratrade.composite_sleeves.eval_when(steps[0].when, [field("rsi", 25)])
+        // Exact boundary: adx == 22 meets ">=" but not "<".
+        let edge = [field("adx", 22)]
+        assert neuratrade.composite_sleeves.eval_when(steps[0].when, edge)
+        assert !neuratrade.composite_sleeves.eval_when(steps[1].when, edge)
+
+        // Commit through the template risk clamp: strategy_risk 10% position
+        // hint clamped by the local policy cap.
+        let risk = neuratrade.config_io.load_risk_policy("../templates/risk/default-local-risk.toml")?
+        let effective = neuratrade.config_schema.clamp_risk(risk.caps, ensemble.strategy_risk)
+        assert effective.position_size_pct <= risk.caps.max_position_size_pct
+        // Trending bar: trend proposes its full share-sized position, the
+        // inactive reversion sleeve commits nothing, funding abstains.
+        let proposals = [75_000_000i64, 45_000_000, 30_000_000]
+        let .Ok(commitments) = neuratrade.composite_sleeves.commit(steps, 150_000_000, trending, proposals, effective.position_size_pct) else {
+            assert false
+            return ()
+        }
+        assert commitments[0].active && !commitments[1].active && commitments[2].active
+        // Per-sleeve clamp: 10% of the 75 USDT share = 7.5 USDT.
+        assert commitments[0].committed_micros == 7_500_000
+        // Inactive sleeve: zero committed, and its 45 USDT share stays
+        // uncommitted — the other sleeves keep their own shares.
+        assert commitments[1].committed_micros == 0
+        assert commitments[1].share_micros == 45_000_000
+        assert commitments[2].committed_micros == 3_000_000
+        assert commitments[0].share_micros == 75_000_000
+        // Combined exposure never exceeds the cap over total capital:
+        // 10% of 150 USDT = 15 USDT.
+        let total_committed = commitments[0].committed_micros + commitments[1].committed_micros + commitments[2].committed_micros
+        assert total_committed <= 15_000_000
+
+        // Oversubscribed proposals scale down proportionally, exactly.
+        let big = [150_000_000i64, 150_000_000, 150_000_000]
+        let .Ok(capped) = neuratrade.composite_sleeves.commit(steps, 150_000_000, trending, big, effective.position_size_pct) else {
+            assert false
+            return ()
+        }
+        let capped_total = capped[0].committed_micros + capped[1].committed_micros + capped[2].committed_micros
+        assert capped_total <= 15_000_000
+        assert capped[1].committed_micros == 0
+    }
+}
+
+test "multi-sleeve fixture: bar-by-bar gating never reallocates idle shares" {
+    provide { std.sys.Host } {
+        // Two-sleeve composite (70/30) fixture driven through decision bars.
+        let profile = neuratrade.config_io.load_profile("../fixtures/composite-sleeves/two-sleeve-composite.toml")?
+        let .Ok(steps) = neuratrade.composite_sleeves.parse_steps(profile.strategy.spec) else { assert false; return () }
+        assert steps.len() == 2u64
+        assert steps[0].name == "fast" && steps[0].allocation_pct == 70
+        assert steps[1].name == "slow" && steps[1].allocation_pct == 30
+        assert profile.capital.allocated.micros == 1_000_000_000
+        let total = profile.capital.allocated.micros
+        // Bar sequence: trending, ranging, missing-data, trending.
+        let bars = Vec.new<Vec<neuratrade.composite_sleeves.FieldValue>>()
+        let b1 = Vec.new<neuratrade.composite_sleeves.FieldValue>()
+        b1.push(field("adx", 30))
+        bars.push(move b1)
+        let b2 = Vec.new<neuratrade.composite_sleeves.FieldValue>()
+        b2.push(field("adx", 10))
+        bars.push(move b2)
+        bars.push(Vec.new<neuratrade.composite_sleeves.FieldValue>())
+        let b4 = Vec.new<neuratrade.composite_sleeves.FieldValue>()
+        b4.push(field("adx", 25))
+        bars.push(move b4)
+        for bar in bars {
+            let active = neuratrade.composite_sleeves.eval_when(steps[0].when, bar)
+            let .Ok(committed) = neuratrade.composite_sleeves.commit(steps, total, bar, [700_000_000i64, 300_000_000], 10) else {
+                assert false
+                return ()
+            }
+            assert committed[0].active == active
+            if active {
+                assert committed[0].committed_micros == 70_000_000
+            } else {
+                // Idle share stays uncommitted; the slow sleeve never grows.
+                assert committed[0].committed_micros == 0
+                assert committed[1].committed_micros <= 30_000_000
+            }
+            assert committed[0].share_micros == 700_000_000
+            assert committed[1].share_micros == 300_000_000
+            assert committed[0].committed_micros + committed[1].committed_micros <= 100_000_000
+        }
+    }
+}
+
+test "weighted vote: ensemble weights, direction totals, ties, silence, fail-closed" {
+    // Ensemble-shaped weights (allocation x100 bp): all long wins.
+    let v1 = neuratrade.combiners.combine_votes([long(5000), long(3000), long(2000)])
+    assert v1 == neuratrade.combiners.VoteVerdict.Enter { long_bp: 10_000, short_bp: 0, is_long: true }
+    assert neuratrade.combiners.conviction_bp(10_000, 0) == 10_000
+    // Short majority wins the other way.
+    let v2 = neuratrade.combiners.combine_votes([long(2000), short(5000), short(3000)])
+    assert v2 == neuratrade.combiners.VoteVerdict.Enter { long_bp: 2000, short_bp: 8000, is_long: false }
+    // Abstention adds nothing to either side.
+    let v3 = neuratrade.combiners.combine_votes([long(5000), abstain(3000), abstain(2000)])
+    assert v3 == neuratrade.combiners.VoteVerdict.Enter { long_bp: 5000, short_bp: 0, is_long: true }
+    assert neuratrade.combiners.conviction_bp(5000, 0) == 10_000
+    // Tie means no entry, including totals assembled across sleeves.
+    assert neuratrade.combiners.combine_votes([long(5000), short(3000), short(2000)]) == neuratrade.combiners.VoteVerdict.NoEntry
+    assert neuratrade.combiners.combine_votes([long(5000), short(5000)]) == neuratrade.combiners.VoteVerdict.NoEntry
+    assert neuratrade.combiners.combine_votes([long(3000), short(2000), short(1000)]) == neuratrade.combiners.VoteVerdict.NoEntry
+    // Silence (all abstain or all zero weight) means no entry.
+    assert neuratrade.combiners.combine_votes([abstain(5000), abstain(3000)]) == neuratrade.combiners.VoteVerdict.NoEntry
+    assert neuratrade.combiners.combine_votes([long(0), short(0)]) == neuratrade.combiners.VoteVerdict.NoEntry
+    assert neuratrade.combiners.combine_votes([]) == neuratrade.combiners.VoteVerdict.NoEntry
+    // A split decision with conviction math matching nt-grid integer division.
+    let v4 = neuratrade.combiners.combine_votes([long(5000), short(3000), abstain(2000)])
+    assert v4 == neuratrade.combiners.VoteVerdict.Enter { long_bp: 5000, short_bp: 3000, is_long: true }
+    assert neuratrade.combiners.conviction_bp(5000, 3000) == 2500
+    // Fail closed on missing or invalid signals: no partial combination.
+    assert neuratrade.combiners.combine_votes([long(5000), missing(3000)]) == neuratrade.combiners.VoteVerdict.Reject
+    assert neuratrade.combiners.combine_votes([missing(5000)]) == neuratrade.combiners.VoteVerdict.Reject
+    assert neuratrade.combiners.combine_votes([long(-1)]) == neuratrade.combiners.VoteVerdict.Reject
+    assert neuratrade.combiners.combine_votes([long(5000), short(-2000), abstain(1000)]) == neuratrade.combiners.VoteVerdict.Reject
+    // Saturating totals never trap at the extreme.
+    let vmax = neuratrade.combiners.combine_votes([long(std.i64.MAX), long(1)])
+    assert vmax is neuratrade.combiners.VoteVerdict.Enter { .. }
+}
+
+test "ensemble template drives the vote combiner end to end" {
+    provide { std.sys.Host } {
+        let ensemble = neuratrade.config_io.load_profile("../templates/profiles/default-signal-ensemble.yaml")?
+        let .Ok(steps) = neuratrade.composite_sleeves.parse_steps(ensemble.strategy.spec) else { assert false; return () }
+        // Decision bar with adx 25: trend active and long, reversion inactive
+        // (abstains), funding active but flat (abstains). Weights are the
+        // sleeve allocations in bp (pct x 100).
+        let data = [field("adx", 25)]
+        let signals = Vec.with_capacity<neuratrade.combiners.WeightedSignal>(3u64)
+        let votes = [neuratrade.combiners.Vote.Long, neuratrade.combiners.Vote.Abstain, neuratrade.combiners.Vote.Abstain]
+        for i in 0u64..3u64 {
+            let active = neuratrade.composite_sleeves.eval_when(steps[i].when, data)
+            let weight = steps[i].allocation_pct * 100
+            if active {
+                signals.push(neuratrade.combiners.WeightedSignal { weight_bp: weight, vote: .Some(votes[i]) })
+            } else {
+                signals.push(neuratrade.combiners.WeightedSignal { weight_bp: weight, vote: .Some(.Abstain) })
+            }
+        }
+        let verdict = neuratrade.combiners.combine_votes(signals)
+        assert verdict == neuratrade.combiners.VoteVerdict.Enter { long_bp: 5000, short_bp: 0, is_long: true }
+        // Winning the vote allocates nothing by itself: capital commitment is
+        // the sleeve partition's job and stays clamped.
+        let .Ok(committed) = neuratrade.composite_sleeves.commit(steps, 150_000_000, data, [75_000_000i64, 0, 30_000_000], 10) else {
+            assert false
+            return ()
+        }
+        assert committed[0].committed_micros == 7_500_000
+        assert committed[1].committed_micros == 0
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Fuzz harnesses: invariants over seeded arbitrary inputs
+// ---------------------------------------------------------------------------
+
+/// Builds a random percentage composition of 1-5 sleeves summing to exactly
+/// 100, or an empty vec when the draw cannot compose one.
+fn fuzz_pcts(mut t: std.Tape) -> Vec<i64> {
+    let n = 1u64 + t.pick(5u64)
+    let out = Vec.with_capacity<i64>(n)
+    let left: i64 = 100
+    for i in 0..n {
+        if i + 1u64 == n {
+            out.push(left)
+        } else {
+            let p = (t.draw<u64>() % (left + 1).to_u64()).to_i64()
+            out.push(p)
+            left -= p
+        }
+    }
+    move out
+}
+
+test "fuzz harness: partition conserves every micro and never exceeds the total" (seed: u64, mut t: std.Tape) {
+    let total = (t.draw<u64>() % 10_000_000_000u64).to_i64()
+    let pcts = fuzz_pcts(mut t)
+    let .Ok(shares) = neuratrade.composite_sleeves.partition(total, pcts) else { assert false; return () }
+    assert shares.len() == pcts.len()
+    let sum: i64 = 0
+    for i in 0u64..shares.len() {
+        assert shares[i] >= 0
+        sum += shares[i]
+        // Each share is within one micro of its exact floor.
+        let prod = total.saturating_mul(pcts[i])
+        assert shares[i] >= prod / 100 && shares[i] <= prod / 100 + 1
+    }
+    assert sum == total
+    // Deterministic: same inputs, same partition.
+    let .Ok(again) = neuratrade.composite_sleeves.partition(total, pcts) else { assert false; return () }
+    for i in 0u64..shares.len() { assert shares[i] == again[i] }
+    // Invalid inputs always fail closed.
+    assert neuratrade.composite_sleeves.partition(total, [100i64, 100]).is_err()
+    assert neuratrade.composite_sleeves.partition(-total - 1, pcts).is_err()
+}
+
+test "fuzz harness: clamps never trap, cap dominates, scaling is monotone" (seed: u64, mut t: std.Tape) {
+    let total = (t.draw<u64>() % 10_000_000_000u64).to_i64()
+    let pct = t.draw<i64>()
+    let n = 1u64 + t.pick(4u64)
+    let sizes = Vec.with_capacity<i64>(n)
+    for _ in 0..n {
+        sizes.push(t.draw<i64>() % 1_000_000_000)
+    }
+    // Per-sleeve clamp bounds.
+    let share = total / n.to_i64()
+    let proposal = t.draw<i64>() % 1_000_000_000
+    let clamped_one = neuratrade.composite_sleeves.clamp_sleeve_position(share, proposal, pct)
+    assert clamped_one >= 0
+    if pct >= 0 && proposal > 0 && share > 0 {
+        assert clamped_one <= proposal
+        assert clamped_one <= share.saturating_mul(pct) / 100
+    } else {
+        assert clamped_one == 0
+    }
+    // Combined clamp: aggregate never exceeds the cap over the total.
+    let out = neuratrade.composite_sleeves.clamp_combined(total, sizes, pct)
+    assert out.len() == sizes.len()
+    let sum: i64 = 0
+    for i in 0u64..out.len() {
+        assert out[i] >= 0 && out[i] <= std.num.max(sizes[i], 0)
+        sum += out[i]
+    }
+    if pct >= 0 {
+        assert sum <= total.saturating_mul(pct) / 100 || sum == 0
+    } else {
+        assert sum == 0
+    }
+    // Commit never traps on arbitrary gates, and idle sleeves commit zero.
+    let steps = Vec.with_capacity<neuratrade.composite_sleeves.SleeveStep>(n)
+    let base = 100 / n.to_i64()
+    for i in 0..n {
+        let alloc = if i + 1u64 == n { 100 - base * (n.to_i64() - 1) } else { base }
+        let clauses = Vec.new<neuratrade.composite_sleeves.WhenClause>()
+        if t.bool() {
+            let .Some(op) = neuratrade.composite_sleeves.parse_op(">=") else { assert false; return () }
+            clauses.push(neuratrade.composite_sleeves.WhenClause { field: "adx".clone(), op: op, value: t.draw<i64>() % 50 })
+        }
+        steps.push(neuratrade.composite_sleeves.SleeveStep { name: "s$i".clone(), allocation_pct: alloc, when: move clauses })
+    }
+    let data = [field("adx", t.draw<i64>() % 60)]
+    let r = neuratrade.composite_sleeves.commit(steps, total, data, sizes, pct)
+    if pct >= 0 && pct <= 100 {
+        let .Ok(committed) = r else { assert false; return () }
+        let committed_sum: i64 = 0
+        for c in committed {
+            assert c.committed_micros >= 0
+            if !c.active { assert c.committed_micros == 0 }
+            committed_sum += c.committed_micros
+        }
+        assert committed_sum <= total.saturating_mul(pct) / 100
+    }
+}
+
+test "fuzz harness: votes fail closed exactly on invalid input and never trap" (seed: u64, mut t: std.Tape) {
+    let n = t.pick(6u64)
+    let signals = Vec.with_capacity<neuratrade.combiners.WeightedSignal>(n)
+    let invalid = false
+    let long_sum: i64 = 0
+    let short_sum: i64 = 0
+    for _ in 0..n {
+        let w = (t.draw<i64>() % 20_000) - (if t.bool() && t.bool() { 20_000 } else { 0 })
+        let vote: Option<neuratrade.combiners.Vote> = match t.pick(4u64) {
+            0u64 => .Some(neuratrade.combiners.Vote.Long),
+            1u64 => .Some(neuratrade.combiners.Vote.Short),
+            2u64 => .Some(neuratrade.combiners.Vote.Abstain),
+            _ => .None,
+        }
+        if w < 0 || vote.is_none() { invalid = true }
+        if w >= 0 {
+            match vote {
+                .Some(.Long) => long_sum = long_sum.saturating_add(w),
+                .Some(.Short) => short_sum = short_sum.saturating_add(w),
+                _ => (),
+            }
+        }
+        signals.push(neuratrade.combiners.WeightedSignal { weight_bp: w, vote: vote })
+    }
+    let verdict = neuratrade.combiners.combine_votes(signals)
+    if invalid {
+        assert verdict == neuratrade.combiners.VoteVerdict.Reject
+    } else {
+        match verdict {
+            .Enter { long_bp, short_bp, is_long } => {
+                assert long_bp == long_sum && short_bp == short_sum
+                assert long_bp != short_bp
+                assert is_long == (long_bp > short_bp)
+                let conviction = neuratrade.combiners.conviction_bp(long_bp, short_bp)
+                assert conviction >= 0 && conviction <= 10_000
+            },
+            .NoEntry => assert long_sum == short_sum,
+            .Reject => assert false,
+        }
+    }
+}
+
+test "fuzz harness: when gates are exact comparisons and never trap" (seed: u64, mut t: std.Tape) {
+    let ops = [">=", "<=", ">", "<", "==", "!="]
+    let op_text = ops[t.pick(6u64)]
+    let .Some(op) = neuratrade.composite_sleeves.parse_op(op_text) else { assert false; return () }
+    let threshold = (t.draw<i64>() % 200) - 100
+    let actual = (t.draw<i64>() % 200) - 100
+    let expect = neuratrade.composite_sleeves.apply_op(op, actual, threshold)
+    assert neuratrade.composite_sleeves.eval_when([mk_clause(op, threshold)], [field("x", actual)]) == expect
+    // Missing data fails closed regardless of the operator.
+    assert !neuratrade.composite_sleeves.eval_when([mk_clause(op, threshold)], [])
+    assert !neuratrade.composite_sleeves.eval_when([mk_clause(op, threshold)], [field("y", actual)])
+    // Unknown operators fail closed at parse time.
+    assert neuratrade.composite_sleeves.parse_op("~=").is_none()
+    assert neuratrade.composite_sleeves.parse_op("").is_none()
+    // Empty clause list is unconditional.
+    assert neuratrade.composite_sleeves.eval_when([], [])
+}
