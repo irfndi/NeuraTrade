@@ -7,6 +7,7 @@
  */
 
 import { Effect } from "effect";
+import { createHash } from "node:crypto";
 import type { Candle } from "../market-data/types.js";
 import { makeCausalSymbolStats } from "../scalping/symbol-stats.js";
 import {
@@ -146,8 +147,70 @@ function sma(
   return sum / period;
 }
 
-function makeId(): string {
-  return `grid-paper-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
+function fillIdentityPart(value: string | Decimal | undefined): string {
+  return value === undefined ? "" : value.toString();
+}
+
+function entryEvidenceIdentityParts(
+  evidence: GridFillEvidence | null,
+): readonly string[] {
+  if (evidence === null) return ["", "", "", ""];
+  return [
+    evidence.orderId,
+    fillIdentityPart(evidence.clientOid),
+    evidence.filledQty.toString(),
+    evidence.fee.toString(),
+  ];
+}
+
+function exitFillIdentityParts(
+  fill: FuturesOrderFill | null,
+): readonly string[] {
+  if (fill === null) return ["", "", "", "", ""];
+  return [
+    fill.orderId,
+    fillIdentityPart(fill.clientOid),
+    fill.filledQty.toString(),
+    fill.filledPrice.toString(),
+    fill.fee.toString(),
+  ];
+}
+
+/**
+ * Stable identity of one logical close fill. It intentionally excludes wall
+ * clock time, randomness, and accounting outputs (capitalAfter/PnL):
+ * recomputing the same close after a crash must produce the same ledger row
+ * id, while a different venue order or market input produces a different one.
+ */
+function makeGridCloseTradeId(
+  input: GridCloseTradeInput,
+  openedAt: Date,
+  closedAt: Date,
+): string {
+  const identity = [
+    "grid-close-v1",
+    input.options.exchange,
+    input.options.symbol,
+    input.options.timeframe,
+    fillIdentityPart(input.options.productType),
+    fillIdentityPart(input.options.marginMode),
+    input.side,
+    input.exitReason,
+    openedAt.toISOString(),
+    closedAt.toISOString(),
+    input.entryPrice.toString(),
+    input.exitPrice.toString(),
+    input.stateCapital.toString(),
+    input.maxPositionPct.toString(),
+    input.leverage.toString(),
+    fillIdentityPart(input.state.entryFilledQty),
+    ...entryEvidenceIdentityParts(input.entryEvidence),
+    ...exitFillIdentityParts(input.exitFill),
+  ];
+  const digest = createHash("sha256")
+    .update(JSON.stringify(identity))
+    .digest("hex");
+  return `grid-paper-${digest}`;
 }
 
 /**
@@ -955,6 +1018,8 @@ export interface GridCloseTradeInput {
   readonly maxPositionPct: number;
   readonly leverage: number;
   readonly openedAt: Date;
+  /** Triggering candle timestamp. A confirmed live close uses its fill time. */
+  readonly closedAt: Date;
   readonly entryEvidence: GridFillEvidence | null;
   readonly exitFill: FuturesOrderFill | null;
   readonly fee: number;
@@ -1076,11 +1141,13 @@ function simulatedGridCloseAccounting(
 export function buildGridCloseTrade(
   input: GridCloseTradeInput,
 ): GridCloseTradeResult {
-  const { options, state, side, entryPrice, exitPrice, openedAt } = input;
+  const { options, state, side, entryPrice, exitPrice } = input;
+  const openedAt = state.entryOpenedAt ?? input.openedAt;
   const liveAccounting = liveGridCloseAccounting(input);
+  const closedAt = input.exitFill?.timestamp ?? input.closedAt;
   const accounting = liveAccounting ?? simulatedGridCloseAccounting(input);
   const trade: GridPaperTrade = {
-    id: makeId(),
+    id: makeGridCloseTradeId(input, openedAt, closedAt),
     exchange: options.exchange,
     symbol: options.symbol,
     timeframe: options.timeframe,
@@ -1092,7 +1159,7 @@ export function buildGridCloseTrade(
     pnlPct: accounting.pnlPct,
     exitReason: input.exitReason,
     openedAt,
-    closedAt: new Date(),
+    closedAt,
     fillSource: liveAccounting !== null ? "live" : "simulated",
     entryOrderId: input.entryEvidence?.orderId,
     entryClientOid: input.entryEvidence?.clientOid,
@@ -1123,6 +1190,7 @@ interface GridClosePositionInput {
   readonly side: GridPaperPositionSide;
   readonly exitReason: GridPaperTrade["exitReason"];
   readonly theoreticalExitPrice: Decimal;
+  readonly closedAt: Date;
   readonly isLive: boolean;
   readonly productType: FuturesProductType;
   readonly marginMode: FuturesMarginMode;
@@ -1222,6 +1290,7 @@ function closeGridPosition(
       side,
       exitReason,
       theoreticalExitPrice,
+      closedAt,
       isLive,
       productType,
       marginMode,
@@ -1309,7 +1378,8 @@ function closeGridPosition(
       peakCapital: state.peakCapital,
       maxPositionPct: state.maxPositionPct,
       leverage: state.leverage,
-      openedAt: state.updatedAt,
+      openedAt: state.entryOpenedAt ?? closedAt,
+      closedAt,
       entryEvidence: gridEntryEvidence(state),
       exitFill,
       fee,
@@ -2397,6 +2467,13 @@ export function runGridPaperTradingIteration(
     const services = yield* loadGridServices();
     const { repo, gateway, killSwitch, circuitBreaker } = services;
     yield* repo.ensureTables();
+    if (repo.acquireGridLedgerWriter !== undefined) {
+      yield* repo.acquireGridLedgerWriter(
+        options.exchange,
+        options.symbol,
+        options.timeframe,
+      );
+    }
     const executionEnvironment = gridExecutionEnvironment(options);
     const strategyFingerprint = fingerprintStrategyManifest(
       strategyManifestFor(options, executionEnvironment),
@@ -2602,6 +2679,7 @@ function processGridBar(
           side,
           exitReason,
           theoreticalExitPrice,
+          closedAt: current.timestamp,
           isLive,
           productType,
           marginMode,

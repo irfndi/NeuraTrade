@@ -1,0 +1,341 @@
+import { describe, expect, it } from "bun:test";
+import { Database } from "bun:sqlite";
+import { mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { Effect, Layer } from "effect";
+import {
+  MarketDataGateway,
+  type MarketDataGatewayService,
+} from "../../src/market-data/gateway.js";
+import type { Candle } from "../../src/market-data/types.js";
+import {
+  FuturesExchangeAdapter,
+  type FuturesExchangeAdapterService,
+} from "../../src/exchange/futures-adapter.js";
+import {
+  CircuitBreaker,
+  type CircuitBreakerService,
+} from "../../src/risk/circuit-breaker.js";
+import { RiskGuard, type RiskGuardService } from "../../src/risk/guards.js";
+import {
+  KillSwitch,
+  type KillSwitchService,
+} from "../../src/risk/kill-switch.js";
+import {
+  buildGridCloseTrade,
+  runGridPaperTradingIteration,
+  type GridCloseTradeInput,
+  type GridPaperTradingOptions,
+} from "../../src/paper-trading/grid-engine.js";
+import {
+  PaperTradingRepository,
+  PaperTradingRepositoryError,
+  PaperTradingRepositorySQLite,
+} from "../../src/paper-trading/repository.js";
+import type { GridPaperState } from "../../src/paper-trading/types.js";
+import { money } from "../../src/utils/money.js";
+
+const exchange = "bitget-futures";
+const symbol = "BTC/USDT:USDT";
+const timeframe = "15m";
+const openedAt = new Date("2026-08-01T00:00:00.000Z");
+const closedAt = new Date("2026-08-01T00:15:00.000Z");
+
+const options: GridPaperTradingOptions = {
+  exchange,
+  symbol,
+  timeframe,
+  gridStepPct: 1,
+  gridMaxGrids: 1,
+  gridPauseAfterLossBars: 0,
+  feePct: 0.02,
+  slippageBps: 1,
+  trendFilterPeriod: 1,
+  initialCapital: 1000,
+  maxPositionPct: 100,
+  maxDrawdownPct: 100,
+  leverage: 1,
+  productType: "USDT-FUTURES",
+  marginMode: "isolated",
+};
+
+function openGridState(): GridPaperState {
+  return {
+    exchange,
+    symbol,
+    timeframe,
+    initialCapital: 1000,
+    capital: money(1000),
+    peakCapital: money(1000),
+    paused: 0,
+    side: "long",
+    entryPrice: money(100),
+    gridStepPct: 1,
+    gridMaxGrids: 1,
+    gridPauseAfterLossBars: 0,
+    feePct: 0.02,
+    slippageBps: 1,
+    trendFilterPeriod: 1,
+    maxPositionPct: 100,
+    maxDrawdownPct: 100,
+    leverage: 1,
+    killed: false,
+    entryOpenedAt: openedAt,
+    entryFilledQty: money(10),
+    entryFee: money(0),
+    entryFillSource: "simulated",
+    lastTimestamp: openedAt,
+    updatedAt: openedAt,
+  };
+}
+
+function closeInput(): GridCloseTradeInput {
+  return {
+    options,
+    state: openGridState(),
+    side: "long",
+    entryPrice: money(100),
+    exitPrice: money(101),
+    exitReason: "target",
+    stateCapital: money(1000),
+    peakCapital: money(1000),
+    maxPositionPct: 100,
+    leverage: 1,
+    openedAt,
+    closedAt,
+    entryEvidence: null,
+    exitFill: null,
+    fee: 0.0004,
+    stopFee: 0.0004,
+    fundingCost: money(0),
+  };
+}
+
+function flatState(
+  capital: GridPaperState["capital"],
+  peakCapital: GridPaperState["peakCapital"],
+): GridPaperState {
+  return {
+    ...openGridState(),
+    side: null,
+    entryPrice: money(0),
+    capital,
+    peakCapital,
+    entryOpenedAt: undefined,
+    lastTimestamp: closedAt,
+    updatedAt: closedAt,
+  };
+}
+
+function candles(): Candle[] {
+  return [
+    {
+      exchange,
+      symbol,
+      timeframe,
+      open: 100,
+      high: 101,
+      low: 99,
+      close: 100,
+      volume: 10,
+      timestamp: openedAt,
+    },
+    {
+      exchange,
+      symbol,
+      timeframe,
+      open: 100,
+      high: 102,
+      low: 99,
+      close: 101,
+      volume: 10,
+      timestamp: closedAt,
+    },
+  ];
+}
+
+function gateway(): MarketDataGatewayService {
+  return {
+    fetchTick: () => Effect.fail({ reason: "not used" } as never),
+    fetchOHLCV: () => Effect.succeed(candles()),
+    fetchOrderBook: () =>
+      Effect.succeed({
+        exchange,
+        symbol,
+        bids: [],
+        asks: [],
+        timestamp: closedAt,
+      }),
+    fetchSymbols: () => Effect.fail({ reason: "not used" } as never),
+    fetchDemoSymbols: () => Effect.fail({ reason: "not used" } as never),
+    fetch24hrVolumes: () => Effect.succeed({}),
+    fetchFundingRates: () => Effect.succeed([]),
+  };
+}
+
+function adapter(): FuturesExchangeAdapterService {
+  return {
+    placeOrder: () => Effect.fail({ reason: "not used" } as never),
+    closePosition: () => Effect.succeed(null),
+    getPosition: () => Effect.succeed(null),
+    getBalance: () =>
+      Effect.succeed({
+        marginCoin: "USDT",
+        available: money(1000),
+        locked: money(0),
+        equity: money(1000),
+        usdtEquity: money(1000),
+      }),
+    setLeverage: () => Effect.void,
+    setMarginMode: () => Effect.void,
+    setPositionMode: () => Effect.void,
+  };
+}
+
+const riskGuard: RiskGuardService = {
+  check: () => Effect.void,
+};
+
+const killSwitch: KillSwitchService = {
+  isEngaged: () => Effect.succeed(false),
+  getReason: () => Effect.succeed(""),
+  engage: () => Effect.void,
+  disengage: () => Effect.void,
+};
+
+const circuitBreaker: CircuitBreakerService = {
+  isOpen: () => Effect.succeed(false),
+  getReason: () => Effect.succeed(""),
+  currentDailyLossPct: () => Effect.succeed(0),
+  recordTradeResult: () => Effect.void,
+  reset: () => Effect.void,
+};
+
+const serviceLayers = Layer.mergeAll(
+  Layer.succeed(MarketDataGateway, gateway()),
+  Layer.succeed(FuturesExchangeAdapter, adapter()),
+  Layer.succeed(RiskGuard, riskGuard),
+  Layer.succeed(KillSwitch, killSwitch),
+  Layer.succeed(CircuitBreaker, circuitBreaker),
+);
+
+describe("paper ledger writer integration", () => {
+  it("refuses a second writer and dedupes the deterministic crash-restart replay", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "neura-paper-ledger-writer-"));
+    const dbPath = join(dir, "paper-ledger.sqlite");
+    const dbs: Database[] = [];
+    const openDb = (create = false) => {
+      const db = new Database(dbPath, create ? { create: true } : undefined);
+      dbs.push(db);
+      return db;
+    };
+    try {
+      const writerA = new PaperTradingRepositorySQLite(openDb(true), {
+        writerLeaseMs: 150,
+      });
+      await Effect.runPromise(writerA.ensureTables());
+
+      const runAs = (repo: PaperTradingRepositorySQLite) =>
+        runGridPaperTradingIteration(options).pipe(
+          Effect.provideService(PaperTradingRepository, repo),
+          Effect.provide(serviceLayers),
+        );
+
+      await Effect.runPromise(runAs(writerA));
+
+      // Another connection in the same OS process shares the process fence;
+      // the fence is between processes, not between repository objects.
+      const sameProcessWriter = new PaperTradingRepositorySQLite(openDb(), {
+        writerLeaseMs: 150,
+      });
+      await Effect.runPromise(sameProcessWriter.ensureTables());
+      await Effect.runPromise(
+        sameProcessWriter.acquireGridLedgerWriter?.(
+          exchange,
+          symbol,
+          timeframe,
+        ) ?? Effect.die("missing grid ledger writer fence"),
+      );
+
+      const writerB = new PaperTradingRepositorySQLite(openDb(), {
+        writerLeaseMs: 150,
+        writerToken: "writer-b",
+      });
+      await Effect.runPromise(writerB.ensureTables());
+      const secondWriter = await Effect.runPromise(
+        runAs(writerB).pipe(Effect.result),
+      );
+      expect(secondWriter._tag).toBe("Failure");
+      if (secondWriter._tag === "Failure") {
+        if (!(secondWriter.failure instanceof PaperTradingRepositoryError)) {
+          throw new Error(
+            `expected writer fence failure, got ${String(secondWriter.failure)}`,
+          );
+        }
+        expect(secondWriter.failure.message).toContain(
+          "grid ledger writer already active",
+        );
+      }
+
+      const input = closeInput();
+      const firstClose = buildGridCloseTrade(input);
+      await Effect.runPromise(
+        writerA.recordGridExit(
+          firstClose.trade,
+          flatState(firstClose.capitalAfter, firstClose.peakCapital),
+        ),
+      );
+
+      // A crash does not remove the lease row. Closing the connection leaves it
+      // behind; after the lease expires a replacement process may take ownership.
+      for (const db of dbs.splice(0)) db.close();
+      await Bun.sleep(190);
+
+      const restarted = new PaperTradingRepositorySQLite(openDb(), {
+        writerLeaseMs: 150,
+        writerToken: "writer-restart",
+      });
+      await Effect.runPromise(restarted.ensureTables());
+      await Effect.runPromise(
+        restarted.acquireGridLedgerWriter?.(exchange, symbol, timeframe) ??
+          Effect.die("missing grid ledger writer fence"),
+      );
+
+      const replayedClose = buildGridCloseTrade(input);
+      expect(replayedClose.trade.id).toBe(firstClose.trade.id);
+      expect(replayedClose.trade.closedAt.toISOString()).toBe(
+        closedAt.toISOString(),
+      );
+      await Effect.runPromise(
+        restarted.recordGridExit(
+          replayedClose.trade,
+          flatState(replayedClose.capitalAfter, replayedClose.peakCapital),
+        ),
+      );
+
+      const trades = await Effect.runPromise(
+        restarted.listRecentGridTrades(exchange, symbol, timeframe, 10),
+      );
+      expect(trades).toHaveLength(1);
+      expect(trades[0]?.id).toBe(firstClose.trade.id);
+      const rowCount = dbs[0]
+        ?.query("SELECT COUNT(*) AS n FROM grid_paper_trades")
+        .get() as { n: number } | null;
+      expect(rowCount?.n).toBe(1);
+      const notificationCount = dbs[0]
+        ?.query("SELECT COUNT(*) AS n FROM breaker_notifications_pending")
+        .get() as { n: number } | null;
+      expect(notificationCount?.n).toBe(1);
+    } finally {
+      for (const db of dbs) {
+        try {
+          db.close();
+        } catch {
+          // already closed
+        }
+      }
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+});

@@ -413,18 +413,28 @@ describe("PaperTradingRepositorySQLite", () => {
     );
     expect(trades).toHaveLength(1);
 
-    // A duplicate id (a replay) fails the whole unit, leaving one row and the
-    // state untouched: the two writes cannot diverge.
+    // A duplicate id (a replay) succeeds idempotently, leaving one row and
+    // the already-advanced state untouched: the two writes cannot diverge.
     const replay = await Effect.runPromise(
       repository
         .recordGridExit(trade, { ...flatState, capital: money("1004") })
         .pipe(Effect.result),
     );
-    expect(replay._tag).toBe("Failure");
+    expect(replay._tag).toBe("Success");
     const afterReplay = await Effect.runPromise(
       repository.getGridState(trade.exchange, trade.symbol, trade.timeframe),
     );
     expect(afterReplay?.capital.toString()).toBe("1002");
+    expect(
+      await Effect.runPromise(
+        repository.listRecentGridTrades(
+          trade.exchange,
+          trade.symbol,
+          trade.timeframe,
+          10,
+        ),
+      ),
+    ).toHaveLength(1);
     db.close();
   });
 

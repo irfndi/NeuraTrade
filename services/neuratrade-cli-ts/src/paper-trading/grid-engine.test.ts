@@ -1159,6 +1159,7 @@ describe("grid paper engine", () => {
       maxPositionPct: 100,
       leverage: 10,
       openedAt: new Date("2026-01-01T00:00:00.000Z"),
+      closedAt: new Date("2026-01-01T00:15:00.000Z"),
       entryEvidence: {
         orderId: "entry",
         filledQty: money("0.5"),
@@ -1207,6 +1208,7 @@ describe("grid paper engine", () => {
       maxPositionPct: 50,
       leverage: 10,
       openedAt: new Date("2026-01-01T00:00:00.000Z"),
+      closedAt: new Date("2026-01-01T00:15:00.000Z"),
       entryEvidence: {
         orderId: "entry",
         filledQty: money("0.5"),

@@ -1,6 +1,7 @@
 import { Context, Effect, Layer, Schedule } from "effect";
 import * as S from "effect/Schema";
 import { Database } from "bun:sqlite";
+import { randomUUID } from "node:crypto";
 import { Decimal, money, toNumber, type Money } from "../utils/money.js";
 import type {
   FlowTradeRecord,
@@ -659,6 +660,18 @@ export interface PaperTradingRepositoryService {
     PaperTradingRepositoryError,
     never
   >;
+  /**
+   * Claim the process-level writer fence for one grid ledger key. The SQLite
+   * implementation keeps the lease owned by this OS process and renews it on
+   * every claim/write; an active lease owned by another writer
+   * fails instead of joining the ledger. Optional so in-memory test fakes do
+   * not need to model persistence fencing.
+   */
+  readonly acquireGridLedgerWriter?: (
+    exchange: string,
+    symbol: string,
+    timeframe: string,
+  ) => Effect.Effect<void, PaperTradingRepositoryError, never>;
   readonly getOpenPosition: (
     exchange: string,
     symbol: string,
@@ -1243,6 +1256,13 @@ CREATE TABLE IF NOT EXISTS breaker_notifications_pending (
   created_at DATETIME NOT NULL
 );
 
+CREATE TABLE IF NOT EXISTS paper_ledger_writers (
+  ledger_key TEXT PRIMARY KEY,
+  owner_token TEXT NOT NULL,
+  expires_at INTEGER NOT NULL,
+  updated_at DATETIME NOT NULL
+);
+
 CREATE TABLE IF NOT EXISTS grid_paper_state (
   exchange TEXT NOT NULL,
   symbol TEXT NOT NULL,
@@ -1599,8 +1619,107 @@ export interface OpenInterestHistoryRow {
   readonly oiValue: number;
 }
 
+export interface PaperTradingRepositorySQLiteOptions {
+  /** Lease lifetime for a grid ledger writer fence. */
+  readonly writerLeaseMs?: number;
+  /** Test/diagnostic override; production writers use one per-process token. */
+  readonly writerToken?: string;
+}
+
+const DEFAULT_GRID_WRITER_LEASE_MS = 120_000;
+// One owner identity per OS process, shared by every repository connection it
+// opens. The random component prevents a recycled PID from inheriting a stale
+// lease after a crash.
+const PROCESS_GRID_WRITER_TOKEN = `grid-writer-${process.pid}-${randomUUID()}`;
+
 export class PaperTradingRepositorySQLite implements PaperTradingRepositoryService {
-  constructor(private readonly db: Database) {}
+  private readonly writerLeaseMs: number;
+  private readonly writerToken: string;
+
+  constructor(
+    private readonly db: Database,
+    options: PaperTradingRepositorySQLiteOptions = {},
+  ) {
+    this.writerLeaseMs = Math.max(
+      1,
+      options.writerLeaseMs ?? DEFAULT_GRID_WRITER_LEASE_MS,
+    );
+    this.writerToken = options.writerToken ?? PROCESS_GRID_WRITER_TOKEN;
+  }
+
+  private gridLedgerKey(
+    exchange: string,
+    symbol: string,
+    timeframe: string,
+  ): string {
+    return `grid:${encodeURIComponent(exchange)}:${encodeURIComponent(symbol)}:${encodeURIComponent(timeframe)}`;
+  }
+
+  /**
+   * Claim or renew this process's grid-ledger writer lease. Caller supplies
+   * an IMMEDIATE transaction boundary, so the read/claim/write is atomic
+   * against another process trying to claim the same ledger key.
+   */
+  private claimGridLedgerWriterInTx(
+    exchange: string,
+    symbol: string,
+    timeframe: string,
+  ): void {
+    const ledgerKey = this.gridLedgerKey(exchange, symbol, timeframe);
+    const now = Date.now();
+    const row = this.db
+      .query(
+        `SELECT owner_token, expires_at FROM paper_ledger_writers
+         WHERE ledger_key = ?`,
+      )
+      .get(ledgerKey) as { owner_token: string; expires_at: number } | null;
+    if (
+      row !== null &&
+      row.owner_token !== this.writerToken &&
+      row.expires_at > now
+    ) {
+      throw new Error(
+        `grid ledger writer already active for ${exchange}:${symbol}:${timeframe}`,
+      );
+    }
+    this.db
+      .query(
+        `INSERT INTO paper_ledger_writers
+         (ledger_key, owner_token, expires_at, updated_at)
+         VALUES (?, ?, ?, ?)
+         ON CONFLICT(ledger_key) DO UPDATE SET
+           owner_token = excluded.owner_token,
+           expires_at = excluded.expires_at,
+           updated_at = excluded.updated_at`,
+      )
+      .run(
+        ledgerKey,
+        this.writerToken,
+        now + this.writerLeaseMs,
+        new Date(now).toISOString(),
+      );
+  }
+
+  acquireGridLedgerWriter(
+    exchange: string,
+    symbol: string,
+    timeframe: string,
+  ): Effect.Effect<void, PaperTradingRepositoryError, never> {
+    return Effect.try({
+      try: () => {
+        this.db
+          .transaction(() => {
+            this.claimGridLedgerWriterInTx(exchange, symbol, timeframe);
+          })
+          .immediate();
+      },
+      catch: (err) =>
+        new PaperTradingRepositoryError(
+          `Failed to acquire grid ledger writer: ${err instanceof Error ? err.message : String(err)}`,
+          err,
+        ),
+    });
+  }
 
   /**
    * Schema bootstrap + migrations run ONCE per repository instance.
@@ -2881,7 +3000,16 @@ export class PaperTradingRepositorySQLite implements PaperTradingRepositoryServi
   ): Effect.Effect<void, PaperTradingRepositoryError, never> {
     return Effect.try({
       try: () => {
-        this.upsertGridStateRow(state);
+        this.db
+          .transaction(() => {
+            this.claimGridLedgerWriterInTx(
+              state.exchange,
+              state.symbol,
+              state.timeframe,
+            );
+            this.upsertGridStateRow(state);
+          })
+          .immediate();
       },
       catch: (err) =>
         new PaperTradingRepositoryError(
@@ -4834,11 +4962,16 @@ export class PaperTradingRepositorySQLite implements PaperTradingRepositoryServi
     return Effect.try({
       try: () => {
         this.db
-          .query(
-            `DELETE FROM grid_paper_state
-             WHERE exchange = ? AND symbol = ? AND timeframe = ?`,
-          )
-          .run(exchange, symbol, timeframe);
+          .transaction(() => {
+            this.claimGridLedgerWriterInTx(exchange, symbol, timeframe);
+            this.db
+              .query(
+                `DELETE FROM grid_paper_state
+                 WHERE exchange = ? AND symbol = ? AND timeframe = ?`,
+              )
+              .run(exchange, symbol, timeframe);
+          })
+          .immediate();
       },
       catch: (err) =>
         new PaperTradingRepositoryError(
@@ -4872,7 +5005,16 @@ export class PaperTradingRepositorySQLite implements PaperTradingRepositoryServi
     }
     return Effect.try({
       try: () => {
-        this.insertGridTradeRow(trade);
+        this.db
+          .transaction(() => {
+            this.claimGridLedgerWriterInTx(
+              trade.exchange,
+              trade.symbol,
+              trade.timeframe,
+            );
+            this.insertGridTradeRow(trade);
+          })
+          .immediate();
       },
       catch: (err) =>
         new PaperTradingRepositoryError(
@@ -4942,9 +5084,10 @@ export class PaperTradingRepositorySQLite implements PaperTradingRepositoryServi
       );
   }
 
-  /** Insert one grid trade row. Caller supplies the transaction boundary. */
-  private insertGridTradeRow(trade: GridPaperTrade): void {
-    this.db
+  /** Insert one grid trade row (idempotent). Caller supplies the transaction
+   *  boundary. Returns true when the row was actually inserted. */
+  private insertGridTradeRow(trade: GridPaperTrade): boolean {
+    const result = this.db
       .query(
         `INSERT INTO grid_paper_trades
          (id, exchange, symbol, timeframe, side, entry_price, exit_price,
@@ -4957,9 +5100,11 @@ export class PaperTradingRepositorySQLite implements PaperTradingRepositoryServi
           realized_pnl_pct, realized_pnl_pct_decimal,
           strategy_config_fingerprint, cohort_id, candidate_lock_at, dataset_cutoff_at,
           entry_opened_at, execution_environment, exit_reason, opened_at, closed_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+         ON CONFLICT(id) DO NOTHING`,
       )
       .run(...gridTradeSqlValues(trade));
+    return result.changes > 0;
   }
 
   /**
@@ -5085,44 +5230,52 @@ export class PaperTradingRepositorySQLite implements PaperTradingRepositoryServi
     return Effect.try({
       try: () => {
         let committed: BreakerNotificationPending | null = null;
-        this.db.transaction(() => {
-          // Recovery replay is idempotent AND a no-op for position state
-          // when the close already booked (finding 9): a concurrent run
-          // may have booked it and advanced state past this snapshot, so
-          // writing the stored state would resurrect the closed position.
-          // Skip the insert and the state write; still consume the
-          // recovery row and keep the (idempotent) breaker notification.
-          const alreadyBooked =
-            recoveryId !== undefined &&
-            this.tradeExistsInTx("grid_paper_trades", trade.id);
-          if (!alreadyBooked) {
-            // Same provenance gate as recordGridTrade (A1), before the
-            // insert; the already-booked path above skips revalidation
-            // so recovery cleanup never rewrites an existing trade.
-            const violation = this.gridProvenanceViolation(trade);
-            if (violation !== undefined) throw new Error(violation);
-            this.insertGridTradeRow(trade);
-            this.upsertGridStateRow(state);
-          }
-          this.deleteRecoveryRowInTx(recoveryId);
-          const dateKey = trade.closedAt.toISOString().slice(0, 10);
-          this.ensureStartOfDayCapital(dateKey, trade.capitalBefore, "grid");
-          // Durably link the breaker accounting to this committed exit
-          // (PR #490 finding 1): the pending row lands in the SAME
-          // transaction, so a breaker write failure after this commit can
-          // be replayed by the next iteration's drain instead of losing
-          // the loss (and its halt) permanently.
-          const baseline =
-            this.startOfDayCapitalValue(dateKey, "grid") ?? trade.capitalBefore;
-          this.insertBreakerNotification(
-            trade.id,
-            trade.capitalAfter.minus(trade.capitalBefore),
-            baseline,
-            dateKey,
-            "grid",
-          );
-          committed = this.breakerNotificationById(trade.id);
-        })();
+        this.db
+          .transaction(() => {
+            this.claimGridLedgerWriterInTx(
+              trade.exchange,
+              trade.symbol,
+              trade.timeframe,
+            );
+            // Fill replay is idempotent AND a no-op for position state when
+            // the close already booked: a concurrent/restarted writer may
+            // have booked it and advanced state past this snapshot, so
+            // writing the stored state would resurrect the closed position.
+            // Still consume the recovery row and keep the (idempotent)
+            // breaker notification.
+            const alreadyBooked = this.tradeExistsInTx(
+              "grid_paper_trades",
+              trade.id,
+            );
+            if (!alreadyBooked) {
+              const violation = this.gridProvenanceViolation(trade);
+              if (violation !== undefined) throw new Error(violation);
+            }
+            const inserted = this.insertGridTradeRow(trade);
+            if (inserted) {
+              this.upsertGridStateRow(state);
+            }
+            this.deleteRecoveryRowInTx(recoveryId);
+            const dateKey = trade.closedAt.toISOString().slice(0, 10);
+            this.ensureStartOfDayCapital(dateKey, trade.capitalBefore, "grid");
+            // Durably link the breaker accounting to this committed exit
+            // (PR #490 finding 1): the pending row lands in the SAME
+            // transaction, so a breaker write failure after this commit can
+            // be replayed by the next iteration's drain instead of losing
+            // the loss (and its halt) permanently.
+            const baseline =
+              this.startOfDayCapitalValue(dateKey, "grid") ??
+              trade.capitalBefore;
+            this.insertBreakerNotification(
+              trade.id,
+              trade.capitalAfter.minus(trade.capitalBefore),
+              baseline,
+              dateKey,
+              "grid",
+            );
+            committed = this.breakerNotificationById(trade.id);
+          })
+          .immediate();
         if (committed === null) {
           throw new Error(
             `grid exit ${trade.id} committed without its breaker notification`,
