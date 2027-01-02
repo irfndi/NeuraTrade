@@ -15,8 +15,8 @@
     "test": "bun test",
     "typecheck": "tsc --noEmit",
     "lint": "bunx effect-tsgo oxlint .",
-    "fmt:check": "bunx oxfmt --check .",
-    "fmt": "bunx oxfmt"
+    "fmt:check": "bunx oxfmt@0.84.0 --check .",
+    "fmt": "bunx oxfmt@0.84.0"
   },
   "dependencies": {
     "@bufbuild/protobuf": "2.17.0",
