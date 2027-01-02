@@ -77,6 +77,33 @@ priv fn market_candles(request: OpRequest) -> Result<Vec<neuratrade.candles.Cand
     }
 }
 
+priv fn cap_candles(move candles: Vec<neuratrade.candles.Candle>, limit: u64) -> Vec<neuratrade.candles.Candle> {
+    if candles.len() <= limit { return move candles }
+    let start = candles.len() - limit
+    let out = Vec.new<neuratrade.candles.Candle>()
+    for i in start..candles.len() { out.push(candles[i]) }
+    move out
+}
+
+/// A --connection selection must match the state file's connection identity;
+/// silently serving another connection's state is worse than failing closed.
+priv fn connection_check(request: OpRequest, file: neuratrade.state.StateFile) -> Result<(), neuratrade.contract.OpError> {
+    match request.connection {
+        .Some(wanted) => {
+            match file.connection_id {
+                .Some(actual) => {
+                    if actual != wanted {
+                        return .Err(neuratrade.contract.usage_error("state file belongs to connection '$actual', not '$wanted'"))
+                    }
+                },
+                .None => (),
+            }
+        },
+        .None => (),
+    }
+    .Ok(())
+}
+
 pub fn execute(request: OpRequest) -> OpOutcome needs { std.sys.Env, std.sys.Fs, std.sys.Clock, http.Client } {
     let op = request.op.clone()
     let mode = request.mode.clone()
@@ -103,8 +130,8 @@ pub fn execute(request: OpRequest) -> OpOutcome needs { std.sys.Env, std.sys.Fs,
 
     if op == "market.candles.fetch" || op == "market.snapshot" {
         return match market_candles(request) {
-            .Ok(candles) => {
-                let panel = neuratrade.candles.Panel.new(move candles)
+            .Ok(raw) => {
+                let panel = neuratrade.candles.Panel.new(cap_candles(move raw, request.limit))
                 if op == "market.snapshot" {
                     let result = neuratrade.ops.snapshot_result(request.venue.clone(), request.symbol.clone() ?? "", request.timeframe.clone(), panel, now.clone())
                     let latest = result.latest_close.clone() ?? "none"
@@ -139,6 +166,10 @@ pub fn execute(request: OpRequest) -> OpOutcome needs { std.sys.Env, std.sys.Fs,
     if op == "risk.guards.status" {
         return match neuratrade.state.load(state_path) {
             .Ok(loaded) => {
+                match connection_check(request, loaded.file) {
+                    .Err(e) => return err_outcome(op, mode, move e),
+                    .Ok(()) => (),
+                }
                 match neuratrade.ops.risk_status(loaded.file, loaded.source.clone(), now.clone()) {
                     .Ok(result) => {
                         let gate = result.gate_open
@@ -165,6 +196,10 @@ pub fn execute(request: OpRequest) -> OpOutcome needs { std.sys.Env, std.sys.Fs,
     if op == "risk.readiness.check" {
         return match neuratrade.state.load(state_path) {
             .Ok(loaded) => {
+                match connection_check(request, loaded.file) {
+                    .Err(e) => return err_outcome(op, mode, move e),
+                    .Ok(()) => (),
+                }
                 match neuratrade.ops.risk_readiness(loaded.file, now.clone()) {
                     .Ok(result) => {
                         let ready = result.ready
@@ -188,6 +223,10 @@ pub fn execute(request: OpRequest) -> OpOutcome needs { std.sys.Env, std.sys.Fs,
     if op == "trade.portfolio.summary" {
         return match neuratrade.state.load(state_path) {
             .Ok(loaded) => {
+                match connection_check(request, loaded.file) {
+                    .Err(e) => return err_outcome(op, mode, move e),
+                    .Ok(()) => (),
+                }
                 match neuratrade.ops.portfolio_summary(loaded.file, loaded.source.clone(), now.clone()) {
                     .Ok(result) => {
                         let count = result.position_count
