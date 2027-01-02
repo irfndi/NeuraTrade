@@ -93,6 +93,7 @@ function openGridState(): GridPaperState {
 
 function closeInput(): GridCloseTradeInput {
   return {
+    generation: 0,
     options,
     state: openGridState(),
     side: "long",
@@ -357,6 +358,110 @@ describe("paper ledger writer integration", () => {
         ?.query("SELECT COUNT(*) AS n FROM breaker_notifications_pending")
         .get() as { n: number } | null;
       expect(notificationCount?.n).toBe(1);
+    } finally {
+      for (const db of dbs) {
+        try {
+          db.close();
+        } catch {
+          // already closed
+        }
+      }
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("takes over a dead owner's lease, namespaces reset generations, and replays entry journals", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "neura-paper-ledger-recovery-"));
+    const dbPath = join(dir, "paper-ledger.sqlite");
+    const dbs: Database[] = [];
+    const openDb = (create = false) => {
+      const db = new Database(dbPath, create ? { create: true } : undefined);
+      dbs.push(db);
+      return db;
+    };
+    try {
+      const writer = new PaperTradingRepositorySQLite(openDb(true), {
+        writerLeaseMs: 60_000,
+        writerToken: "writer-live",
+      });
+      await Effect.runPromise(writer.ensureTables());
+
+      // A lease owned by a process that no longer exists must not block a
+      // restarted writer for the rest of its lease.
+      openDb()
+        .query(
+          `INSERT INTO paper_ledger_writers
+           (ledger_key, owner_token, owner_pid, expires_at, updated_at)
+           VALUES (?, ?, ?, ?, ?)`,
+        )
+        .run(
+          `grid:${encodeURIComponent(exchange)}:${encodeURIComponent(symbol)}:${encodeURIComponent(timeframe)}`,
+          "dead-writer",
+          999_999,
+          Date.now() + 60_000,
+          new Date().toISOString(),
+        );
+      await Effect.runPromise(
+        writer.acquireGridLedgerWriter(exchange, symbol, timeframe),
+      );
+
+      // Reset keeps trade history, so it advances the close-id generation.
+      expect(
+        await Effect.runPromise(
+          writer.getGridLedgerGeneration(exchange, symbol, timeframe),
+        ),
+      ).toBe(0);
+      await Effect.runPromise(
+        writer.resetGridState(exchange, symbol, timeframe),
+      );
+      expect(
+        await Effect.runPromise(
+          writer.getGridLedgerGeneration(exchange, symbol, timeframe),
+        ),
+      ).toBe(1);
+      const gen0 = buildGridCloseTrade(closeInput()).trade.id;
+      const gen1 = buildGridCloseTrade({
+        ...closeInput(),
+        generation: 1,
+      }).trade.id;
+      expect(gen0).not.toBe(gen1);
+
+      // A same-id trade write with a DIVERGENT payload must fail instead of
+      // being dropped silently by ON CONFLICT DO NOTHING.
+      const trade = buildGridCloseTrade(closeInput()).trade;
+      await Effect.runPromise(writer.recordGridTrade(trade));
+      await Effect.runPromise(writer.recordGridTrade(trade));
+      const divergent = await Effect.runPromise(
+        writer
+          .recordGridTrade({ ...trade, exitPrice: money("123.456") })
+          .pipe(Effect.result),
+      );
+      expect(divergent._tag).toBe("Failure");
+
+      // Recovery rows are insert-if-absent with an identical-payload guard.
+      const payload = JSON.stringify({ kind: "entry-intent" });
+      const recovery = {
+        id: "grid-entry-intent:oid-1",
+        engine: "grid-entry",
+        exchange,
+        symbol,
+        payload,
+        createdAt: new Date().toISOString(),
+      };
+      await Effect.runPromise(writer.saveConfirmedCloseRecovery(recovery));
+      await Effect.runPromise(writer.saveConfirmedCloseRecovery(recovery));
+      const divergentRecovery = await Effect.runPromise(
+        writer
+          .saveConfirmedCloseRecovery({
+            ...recovery,
+            payload: JSON.stringify({ kind: "different" }),
+          })
+          .pipe(Effect.result),
+      );
+      expect(divergentRecovery._tag).toBe("Failure");
+      await Effect.runPromise(
+        writer.deleteConfirmedCloseRecovery("grid-entry-intent:oid-1"),
+      );
     } finally {
       for (const db of dbs) {
         try {

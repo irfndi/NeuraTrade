@@ -357,6 +357,7 @@ export function makeBitgetFuturesAdapter(
         marginMode: request.marginMode,
         leverage: request.leverage,
         reduceOnly: true,
+        clientOid: request.clientOid,
       });
     });
 

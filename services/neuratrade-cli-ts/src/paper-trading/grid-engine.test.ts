@@ -1198,6 +1198,7 @@ describe("grid paper engine", () => {
 
   it("uses confirmed live fill quantity and fees for capital accounting", () => {
     const result = buildGridCloseTrade({
+      generation: 0,
       options: makeOptions({ isLive: true }),
       state: {
         entryFillSource: "live",
@@ -1245,6 +1246,7 @@ describe("grid paper engine", () => {
 
   it("records a confirmed loss below the allocation floor instead of clamping it away", () => {
     const result = buildGridCloseTrade({
+      generation: 0,
       options: makeOptions({ isLive: true }),
       state: {
         entryFillSource: "live",

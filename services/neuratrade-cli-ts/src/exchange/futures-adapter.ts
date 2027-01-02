@@ -103,6 +103,10 @@ export interface ClosePositionRequest {
   readonly leverage: number;
   readonly size: Money;
   readonly price?: Money;
+  /** Deterministic client order id for the reduce-only close (venue
+   *  idempotency key) — forwarded to the venue so a retried close after a
+   *  crash is recognizable as the same logical order. */
+  readonly clientOid?: string;
 }
 
 /**

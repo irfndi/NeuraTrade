@@ -41,6 +41,7 @@ import {
   PaperTradingRepository,
   PaperTradingRepositoryError,
   type BreakerNotificationPending,
+  type ConfirmedCloseRecovery,
   type GridExitRecordResult,
   type PaperTradingRepositoryService,
 } from "./repository.js";
@@ -190,7 +191,11 @@ function makeGridCloseTradeId(
   closedAt: Date,
 ): string {
   const identity = [
-    "grid-close-v1",
+    "grid-close-v2",
+    // Reset/replay generations get distinct id namespaces: an explicit reset
+    // deletes the state row but keeps historical trades, so without this a
+    // replayed close recomputed the same id as the previous generation.
+    `gen:${input.generation}`,
     input.options.exchange,
     input.options.symbol,
     input.options.timeframe,
@@ -507,6 +512,8 @@ interface GridBarInput {
   readonly services: GridIterationServices;
   readonly market: GridMarketData;
   readonly note?: string;
+  /** Durable reset generation for this ledger key (namespaces close ids). */
+  readonly generation: number;
   /**
    * Entries are blocked this iteration: the ordered pending drain left a
    * notification pending (or failed), or the breaker latched after the
@@ -851,6 +858,397 @@ function saveGridStateWithRetry(
   });
 }
 
+/**
+ * Re-claim (renew) the grid ledger writer lease right before a venue
+ * mutation. The lease acquired at iteration start can lapse while the
+ * process stalls (DB lock, GC pause), so submitting an order after losing it
+ * would let a second writer own the same ledger concurrently. Residual
+ * check-then-act race: the lease can still expire between this check and the
+ * venue call. Both legs carry deterministic client order ids, so a retried
+ * order is recognizable as the same logical order at the venue, and every
+ * local commit re-claims the fence inside its own transaction.
+ */
+function renewGridWriterFence(
+  repo: PaperTradingRepositoryService,
+  options: GridPaperTradingOptions,
+): Effect.Effect<boolean, PaperTradingRepositoryError> {
+  return Effect.gen(function* () {
+    const claimed = yield* repo
+      .acquireGridLedgerWriter(
+        options.exchange,
+        options.symbol,
+        options.timeframe,
+      )
+      .pipe(Effect.result);
+    if (claimed._tag === "Success") return true;
+    if (isGridLedgerWriterBusy(claimed.failure)) return false;
+    return yield* Effect.fail(claimed.failure);
+  });
+}
+
+function gridIdentityHash(parts: readonly string[]): string {
+  return createHash("sha256")
+    .update(JSON.stringify(parts))
+    .digest("hex")
+    .slice(0, 24);
+}
+
+/** Deterministic venue client order id for one logical grid entry plan. */
+function gridEntryClientOid(
+  options: GridPaperTradingOptions,
+  current: Candle,
+  side: GridPaperPositionSide,
+  entryLevelPrice: Decimal,
+  size: Decimal,
+): string {
+  return `grid-e-${gridIdentityHash([
+    options.exchange,
+    options.symbol,
+    options.timeframe,
+    fillIdentityPart(options.productType),
+    fillIdentityPart(options.marginMode),
+    current.timestamp.toISOString(),
+    side,
+    entryLevelPrice.toString(),
+    size.toString(),
+  ])}`;
+}
+
+/** Deterministic venue client order id for one logical grid close. */
+function gridCloseClientOid(
+  options: GridPaperTradingOptions,
+  timestamp: Date,
+  side: GridPaperPositionSide,
+  exitReason: GridPaperTrade["exitReason"],
+  size: Decimal,
+): string {
+  return `grid-x-${gridIdentityHash([
+    options.exchange,
+    options.symbol,
+    options.timeframe,
+    fillIdentityPart(options.productType),
+    fillIdentityPart(options.marginMode),
+    timestamp.toISOString(),
+    side,
+    exitReason,
+    size.toString(),
+  ])}`;
+}
+
+type GridEntryJournalPayload = Readonly<{
+  kind: "grid-entry-intent" | "grid-entry-recovery";
+  clientOid: string;
+  side?: GridPaperPositionSide;
+  size?: string;
+  entryLevelPrice?: string;
+  barTimestamp?: string;
+  orderReference?: string;
+  state: GridStateJson;
+}>;
+
+const GRID_ENTRY_ENGINE = "grid-entry";
+
+function gridEntryIntentId(clientOid: string): string {
+  return `grid-entry-intent:${clientOid}`;
+}
+
+function gridEntryRecoveryId(clientOid: string): string {
+  return `grid-entry-recovery:${clientOid}`;
+}
+
+/** Persist one entry journal row (write-ahead intent or confirmed-fill
+ *  recovery). Journaling is an unfenced insert-if-absent: it never overwrites
+ *  ledger state, so it stays available even when the writer fence was lost. */
+function journalGridEntry(
+  repo: PaperTradingRepositoryService,
+  id: string,
+  options: GridPaperTradingOptions,
+  payload: GridEntryJournalPayload,
+): Effect.Effect<boolean, never> {
+  return Effect.gen(function* () {
+    if (repo.saveConfirmedCloseRecovery === undefined) return false;
+    const saved = yield* repo
+      .saveConfirmedCloseRecovery({
+        id,
+        engine: GRID_ENTRY_ENGINE,
+        exchange: options.exchange,
+        symbol: options.symbol,
+        payload: JSON.stringify(payload),
+        createdAt: new Date().toISOString(),
+      })
+      .pipe(Effect.result);
+    if (saved._tag === "Failure") {
+      yield* Effect.logWarning(
+        `[grid] failed to journal ${id}: ${saved.failure instanceof Error ? saved.failure.message : String(saved.failure)}`,
+      );
+      return false;
+    }
+    return true;
+  });
+}
+
+function deleteGridEntryJournal(
+  repo: PaperTradingRepositoryService,
+  id: string,
+): Effect.Effect<void, never> {
+  return Effect.gen(function* () {
+    if (repo.deleteConfirmedCloseRecovery === undefined) return;
+    yield* repo.deleteConfirmedCloseRecovery(id).pipe(Effect.result);
+  });
+}
+
+interface GridEntryJournal {
+  readonly kind?: string;
+  readonly clientOid?: string;
+  readonly state?: GridStateJson;
+}
+
+type GridEntryReplayOutcome =
+  | { readonly status: "booked" }
+  | { readonly status: "consumed" }
+  | { readonly status: "skipped" }
+  | { readonly status: "busy" }
+  | { readonly status: "failure"; readonly note: string };
+
+function parseGridEntryJournal(payload: string): GridEntryJournal | null {
+  try {
+    return JSON.parse(payload) as GridEntryJournal;
+  } catch {
+    return null;
+  }
+}
+
+/** Book one entry journal row. Caller owns the writer fence. */
+function replayGridEntryJournal(
+  repo: PaperTradingRepositoryService,
+  adapter: FuturesExchangeAdapterService,
+  options: GridPaperTradingOptions,
+  recovery: ConfirmedCloseRecovery,
+  journal: GridEntryJournal,
+): Effect.Effect<GridEntryReplayOutcome, PaperTradingRepositoryError> {
+  return Effect.gen(function* () {
+    if (journal.state === undefined) {
+      return {
+        status: "failure" as const,
+        note: `grid entry journal ${recovery.id} is unparseable — manual reconciliation required`,
+      };
+    }
+    let recoveredState: GridPaperState;
+    try {
+      recoveredState = deserializeGridState(journal.state);
+    } catch {
+      return {
+        status: "failure" as const,
+        note: `grid entry journal ${recovery.id} carries an unreadable state — manual reconciliation required`,
+      };
+    }
+    if (
+      recoveredState.exchange !== options.exchange ||
+      recoveredState.symbol !== options.symbol ||
+      recoveredState.timeframe !== options.timeframe
+    ) {
+      yield* Effect.logWarning(
+        `[grid] entry journal ${recovery.id} belongs to another ledger key; leaving it for its owner`,
+      );
+      return { status: "skipped" as const };
+    }
+    const stored = yield* repo.getGridState(
+      options.exchange,
+      options.symbol,
+      options.timeframe,
+    );
+    if (stored !== null && stored.side !== null) {
+      if (
+        journal.clientOid !== undefined &&
+        stored.entryClientOid === journal.clientOid
+      ) {
+        yield* deleteGridEntryJournal(repo, recovery.id);
+        return { status: "consumed" as const };
+      }
+      return {
+        status: "failure" as const,
+        note: `grid entry journal ${recovery.id} conflicts with an open position on a different entry — manual reconciliation required`,
+      };
+    }
+    const next = yield* journal.kind === "grid-entry-intent"
+      ? adoptGridEntryIntent(repo, adapter, options, recovery, stored)
+      : bookGridEntryState(repo, recovery, recoveredState);
+    if (next.status === "booked") {
+      yield* deleteGridEntryJournal(repo, recovery.id);
+    }
+    return next;
+  });
+}
+
+/** An intent with no recovery payload: adopt the venue position if one
+ *  exists, otherwise drop the intent (the order never filled). */
+function adoptGridEntryIntent(
+  repo: PaperTradingRepositoryService,
+  adapter: FuturesExchangeAdapterService,
+  options: GridPaperTradingOptions,
+  recovery: ConfirmedCloseRecovery,
+  stored: GridPaperState | null,
+): Effect.Effect<GridEntryReplayOutcome, PaperTradingRepositoryError> {
+  return Effect.gen(function* () {
+    const productType = options.productType ?? "USDT-FUTURES";
+    const position = yield* adapter
+      .getPosition(options.symbol, productType)
+      .pipe(Effect.result);
+    if (position._tag === "Failure") {
+      return {
+        status: "failure" as const,
+        note: `grid entry intent ${recovery.id}: venue position lookup failed (${position.failure.reason})`,
+      };
+    }
+    if (position.success === null) {
+      yield* deleteGridEntryJournal(repo, recovery.id);
+      return { status: "consumed" as const };
+    }
+    const executionEnvironment = gridExecutionEnvironment(options);
+    const strategyFingerprint = fingerprintStrategyManifest(
+      strategyManifestFor(options, executionEnvironment),
+    );
+    const adopted = adoptedGridState(
+      stored ?? freshGridState(options),
+      position.success,
+      strategyFingerprint,
+      executionEnvironment,
+      new Date(),
+    );
+    const saved = yield* repo.saveGridState(adopted).pipe(Effect.result);
+    if (saved._tag === "Failure") {
+      return saveGridEntryOutcome(recovery.id, saved.failure);
+    }
+    return { status: "booked" as const };
+  });
+}
+
+function bookGridEntryState(
+  repo: PaperTradingRepositoryService,
+  recovery: ConfirmedCloseRecovery,
+  state: GridPaperState,
+): Effect.Effect<GridEntryReplayOutcome, PaperTradingRepositoryError> {
+  return Effect.gen(function* () {
+    const saved = yield* repo.saveGridState(state).pipe(Effect.result);
+    if (saved._tag === "Failure") {
+      return saveGridEntryOutcome(recovery.id, saved.failure);
+    }
+    return { status: "booked" as const };
+  });
+}
+
+function saveGridEntryOutcome(
+  recoveryId: string,
+  failure: PaperTradingRepositoryError,
+): GridEntryReplayOutcome {
+  if (isGridLedgerWriterBusy(failure)) return { status: "busy" };
+  return {
+    status: "failure",
+    note: `grid entry recovery ${recoveryId} could not be booked: ${failure.message}`,
+  };
+}
+
+/**
+ * Replay grid ENTRY journals written by a writer that confirmed a venue entry
+ * (or was about to place one) but could not persist the opened state before
+ * losing the fence/process. Runs under the freshly claimed writer fence.
+ */
+function replayGridConfirmedEntryRecoveries(
+  repo: PaperTradingRepositoryService,
+  adapter: FuturesExchangeAdapterService,
+  options: GridPaperTradingOptions,
+): Effect.Effect<
+  {
+    readonly booked: number;
+    readonly writerBusy?: boolean;
+    readonly failureNote?: string;
+  },
+  PaperTradingRepositoryError
+> {
+  return Effect.gen(function* () {
+    if (
+      repo.listConfirmedCloseRecoveries === undefined ||
+      repo.deleteConfirmedCloseRecovery === undefined
+    ) {
+      return { booked: 0 };
+    }
+    const recoveries = yield* repo.listConfirmedCloseRecoveries(
+      GRID_ENTRY_ENGINE,
+      options.exchange,
+      options.symbol,
+      options.timeframe,
+    );
+    let booked = 0;
+    for (const recovery of recoveries) {
+      const journal = parseGridEntryJournal(recovery.payload);
+      const outcome =
+        journal === null
+          ? ({
+              status: "failure",
+              note: `grid entry journal ${recovery.id} is unparseable — manual reconciliation required`,
+            } as const)
+          : yield* replayGridEntryJournal(
+              repo,
+              adapter,
+              options,
+              recovery,
+              journal,
+            );
+      if (outcome.status === "failure") {
+        return { booked, failureNote: outcome.note };
+      }
+      if (outcome.status === "busy") return { booked, writerBusy: true };
+      if (outcome.status === "booked") booked++;
+    }
+    return { booked };
+  });
+}
+
+/** Replay entry journals and return the state the iteration must continue
+ *  from (reloaded when a journal was just booked). */
+function applyGridEntryRecovery(
+  repo: PaperTradingRepositoryService,
+  adapter: FuturesExchangeAdapterService,
+  options: GridPaperTradingOptions,
+  state: GridPaperState,
+): Effect.Effect<
+  {
+    readonly state: GridPaperState;
+    readonly earlyResult?: GridPaperTradingIterationResult;
+  },
+  PaperTradingRepositoryError
+> {
+  return Effect.gen(function* () {
+    const entryRecovery = yield* replayGridConfirmedEntryRecoveries(
+      repo,
+      adapter,
+      options,
+    );
+    if (entryRecovery.writerBusy === true) {
+      return {
+        state,
+        earlyResult: gridHoldResult(
+          state,
+          "grid ledger writer busy; grid entry journal replay deferred (backoff)",
+        ),
+      };
+    }
+    if (entryRecovery.failureNote !== undefined) {
+      return {
+        state,
+        earlyResult: gridHoldResult(state, entryRecovery.failureNote),
+      };
+    }
+    if (entryRecovery.booked === 0) return { state };
+    const reloaded = yield* repo.getGridState(
+      options.exchange,
+      options.symbol,
+      options.timeframe,
+    );
+    return { state: reloaded ?? state };
+  });
+}
+
 function cancelGridRestingOrders(
   adapter: FuturesExchangeAdapterService,
   symbol: string,
@@ -926,6 +1324,16 @@ function reconcileGridLiveState(
       }
       note = `[LIVE] adopted ${reconciliation.position.side} ${reconciliation.position.quantity.toString()} @ ${reconciliation.position.entryPrice.toString()} (untracked exchange position)`;
     } else if (reconciliation.kind === "unadoptable") {
+      const fence = yield* renewGridWriterFence(repo, options);
+      if (!fence) {
+        return {
+          state,
+          earlyResult: gridHoldResult(
+            state,
+            "grid ledger writer busy; untracked-position close deferred (backoff)",
+          ),
+        };
+      }
       const close = yield* adapter
         .closePosition({
           symbol: options.symbol,
@@ -1000,6 +1408,16 @@ function failGridLiveReconciliation(
   return Effect.gen(function* () {
     const reason = `LIVE POSITION MISMATCH: ${reconciliationReason}`;
     yield* killSwitch.engage(reason);
+    const fence = yield* renewGridWriterFence(repo, options);
+    if (!fence) {
+      return {
+        state,
+        earlyResult: gridHoldResult(
+          state,
+          `${reason}; grid ledger writer busy — resting-order cancel deferred`,
+        ),
+      };
+    }
     yield* cancelGridRestingOrders(
       adapter,
       options.symbol,
@@ -1044,6 +1462,9 @@ export interface GridCloseTradeInput {
   readonly fee: number;
   readonly stopFee: number;
   readonly fundingCost: Decimal;
+  /** Durable reset generation this close is booked under (see
+   *  GridPaperState generation namespacing in makeGridCloseTradeId). */
+  readonly generation: number;
 }
 
 function gridEntryEvidence(state: GridPaperState): GridFillEvidence | null {
@@ -1217,6 +1638,7 @@ interface GridClosePositionInput {
   readonly fee: number;
   readonly stopFee: number;
   readonly fundingCost: Decimal;
+  readonly generation: number;
 }
 
 interface GridEntrySetup {
@@ -1317,6 +1739,7 @@ function closeGridPosition(
       fee,
       stopFee,
       fundingCost,
+      generation,
     } = input;
     let exitPrice = theoreticalExitPrice;
     let exitFill: FuturesOrderFill | null = null;
@@ -1345,6 +1768,13 @@ function closeGridPosition(
           leverage: state.leverage,
           size: closeSize,
           price: closePrice,
+          clientOid: gridCloseClientOid(
+            options,
+            closedAt,
+            side,
+            exitReason,
+            closeSize,
+          ),
         });
         if (!fill) {
           return yield* Effect.fail(
@@ -1404,6 +1834,7 @@ function closeGridPosition(
       fee,
       stopFee,
       fundingCost,
+      generation,
     });
     // The trade row and the post-exit state are committed together by the
     // caller (recordGridExit); recording the trade here left a window where a
@@ -1506,6 +1937,44 @@ function executeLiveGridEntry(
       services,
     } = input;
     const { adapter, repo, killSwitch } = services;
+    // Revalidate/renew the writer fence immediately before the venue
+    // mutations: a stalled process must not submit leverage/order changes
+    // after its lease lapsed and another writer took the ledger.
+    const fence = yield* renewGridWriterFence(repo, options);
+    if (!fence) {
+      return gridEntryHold(
+        originalState,
+        "grid ledger writer busy; live entry deferred before venue order (backoff)",
+      );
+    }
+    const clientOid = gridEntryClientOid(
+      options,
+      current,
+      setup.side,
+      setup.entryLevelPrice,
+      size,
+    );
+    const intentId = gridEntryIntentId(clientOid);
+    // Write-ahead intent: journal the entry BEFORE the order leaves the
+    // process, so a crash between venue fill and local state write is
+    // recoverable (the intent carries the deterministic client order id and
+    // a replay verifies the venue position). No journal => no order.
+    const intentSaved = yield* journalGridEntry(repo, intentId, options, {
+      kind: "grid-entry-intent",
+      clientOid,
+      side: setup.side,
+      size: size.toString(),
+      entryLevelPrice: setup.entryLevelPrice.toString(),
+      barTimestamp: current.timestamp.toISOString(),
+      state: serializeGridState(originalState),
+    });
+    if (!intentSaved) {
+      return yield* Effect.fail(
+        new PaperTradingRepositoryError(
+          `refusing live grid entry ${clientOid}: write-ahead journal could not be persisted`,
+        ),
+      );
+    }
     yield* adapter.setLeverage(
       options.symbol,
       productType,
@@ -1524,6 +1993,7 @@ function executeLiveGridEntry(
         marginMode,
         leverage: orderLeverage,
         price: setup.entryLevelPrice,
+        clientOid,
       })
       .pipe(Effect.result);
     if (placed._tag === "Failure") {
@@ -1548,18 +2018,34 @@ function executeLiveGridEntry(
           "state save failed after order placement",
         );
         const note = `[LIVE] placed ${setup.side} ${size.toFixed(6)} then adopted ${currentPosition.success.side} ${currentPosition.success.quantity.toString()} @ ${currentPosition.success.entryPrice.toString()} (fill confirmation lost)`;
-        if (persisted === "saved") return { state, note };
-        if (persisted === "writer_busy") {
+        if (persisted === "saved") {
+          yield* deleteGridEntryJournal(repo, intentId);
+          return { state, note };
+        }
+        const journaled = yield* persistGridEntryRecovery(
+          repo,
+          options,
+          clientOid,
+          state,
+          "adopted",
+        );
+        if (journaled) {
+          if (persisted === "writer_busy") {
+            return gridEntryHold(
+              originalState,
+              `grid ledger writer busy; adopted live entry ${clientOid} journaled for recovery (backoff)`,
+            );
+          }
           return gridEntryHold(
-            originalState,
-            "grid ledger writer busy; live entry adoption deferred (backoff)",
+            state,
+            "KILL SWITCH ENGAGED: state save failed after order placement (entry journaled for recovery)",
           );
         }
-        return gridEntryHold(
-          state,
-          "KILL SWITCH ENGAGED: state save failed after order placement",
-        );
+        const reason = `confirmed live grid entry ${clientOid} (adopted position) could not be persisted or journaled — manual reconciliation required`;
+        yield* killSwitch.engage(reason);
+        return yield* Effect.fail(new PaperTradingRepositoryError(reason));
       }
+      yield* deleteGridEntryJournal(repo, intentId);
       return yield* Effect.fail(
         new ExchangeError(
           `live ${setup.side} entry failed: ${placed.failure.reason}`,
@@ -1586,17 +2072,52 @@ function executeLiveGridEntry(
       "state save failed after order placement",
     );
     const note = `[LIVE] opened ${setup.side} @ ${state.entryPrice.toFixed(2)} size=${size.toFixed(6)} (leverage=${orderLeverage}x)`;
-    if (persisted === "saved") return { state, note };
-    if (persisted === "writer_busy") {
+    if (persisted === "saved") {
+      yield* deleteGridEntryJournal(repo, intentId);
+      return { state, note };
+    }
+    // The venue filled but the local state write failed. Returning the
+    // pre-order flat state here let a later adoption overwrite the real
+    // entry (entryOrderId "adopted", entryFee 0). Journal the full opened
+    // state instead; without a durable journal, kill switch + fail loudly.
+    const journaled = yield* persistGridEntryRecovery(
+      repo,
+      options,
+      clientOid,
+      state,
+      fill.orderId,
+    );
+    if (journaled) {
+      if (persisted === "writer_busy") {
+        return gridEntryHold(
+          originalState,
+          `grid ledger writer busy; confirmed live entry ${clientOid} journaled for recovery (backoff)`,
+        );
+      }
       return gridEntryHold(
-        originalState,
-        "grid ledger writer busy; live entry state save deferred (backoff)",
+        state,
+        "KILL SWITCH ENGAGED: state save failed after order placement (entry journaled for recovery)",
       );
     }
-    return gridEntryHold(
-      state,
-      "KILL SWITCH ENGAGED: state save failed after order placement",
-    );
+    const reason = `confirmed live grid entry ${clientOid} (order ${fill.orderId}) could not be persisted or journaled — manual reconciliation required`;
+    yield* killSwitch.engage(reason);
+    return yield* Effect.fail(new PaperTradingRepositoryError(reason));
+  });
+}
+
+/** Journal the full opened state of a confirmed live entry for replay. */
+function persistGridEntryRecovery(
+  repo: PaperTradingRepositoryService,
+  options: GridPaperTradingOptions,
+  clientOid: string,
+  state: GridPaperState,
+  orderReference: string,
+): Effect.Effect<boolean, never> {
+  return journalGridEntry(repo, gridEntryRecoveryId(clientOid), options, {
+    kind: "grid-entry-recovery",
+    clientOid,
+    orderReference,
+    state: serializeGridState(state),
   });
 }
 
@@ -2561,6 +3082,18 @@ export function runGridPaperTradingIteration(
       strategyFingerprint,
     );
     if (loadedState.earlyResult) return loadedState.earlyResult;
+    // Entry journals (write-ahead intent, or a confirmed fill whose state
+    // write failed) are booked under the fence before anything reads the
+    // ledger state: a local flat state with a confirmed venue entry must
+    // never be treated as flat.
+    const entryRecovered = yield* applyGridEntryRecovery(
+      repo,
+      services.adapter,
+      options,
+      loadedState.state,
+    );
+    if (entryRecovered.earlyResult) return entryRecovered.earlyResult;
+    const stateAfterEntryRecovery = entryRecovered.state;
     // Finding 2: book any retained confirmed-exit recovery BEFORE live
     // reconciliation, so a venue-flat/local-open mismatch caused by a
     // failed local commit is repaired instead of kill-switching unbooked.
@@ -2571,12 +3104,12 @@ export function runGridPaperTradingIteration(
     );
     if (recovery.writerBusy === true) {
       return gridHoldResult(
-        loadedState.state,
+        stateAfterEntryRecovery,
         "grid ledger writer busy; confirmed-exit recovery replay deferred (backoff)",
       );
     }
     if (recovery.failureNote !== undefined) {
-      return gridHoldResult(loadedState.state, recovery.failureNote);
+      return gridHoldResult(stateAfterEntryRecovery, recovery.failureNote);
     }
     // A booked recovery already persisted its post-exit state; reload it so
     // this iteration continues from the flat state, not the stale open one.
@@ -2586,8 +3119,8 @@ export function runGridPaperTradingIteration(
             options.exchange,
             options.symbol,
             options.timeframe,
-          )) ?? loadedState.state)
-        : loadedState.state;
+          )) ?? stateAfterEntryRecovery)
+        : stateAfterEntryRecovery;
     // ONE ordered drain, AFTER recovery replay: a recovered exit's pending
     // notification is in the queue this drain sees, so its breaker decision
     // lands before any entry below. A failed/partly-applied drain blocks
@@ -2628,6 +3161,17 @@ export function runGridPaperTradingIteration(
     );
     const market = resolveGridMarket(state, options, candles);
     if (market.earlyResult) return market.earlyResult;
+    // Deterministic close ids are namespaced by the durable reset generation
+    // so a replay after an explicit reset cannot collide with the trade rows
+    // the reset kept.
+    const generation =
+      repo.getGridLedgerGeneration === undefined
+        ? 0
+        : yield* repo.getGridLedgerGeneration(
+            options.exchange,
+            options.symbol,
+            options.timeframe,
+          );
     return yield* processGridBar({
       options,
       state,
@@ -2637,6 +3181,7 @@ export function runGridPaperTradingIteration(
       market: market.market!,
       note: loadedState.reseedNote,
       entriesBlocked,
+      generation,
     });
   });
 }
@@ -2651,6 +3196,7 @@ function processGridBar(
       executionEnvironment,
       services,
       market,
+      generation,
     } = input;
     const { repo, adapter, circuitBreaker, killSwitch } = services;
     let state = input.state;
@@ -2756,6 +3302,17 @@ function processGridBar(
       exit: GridPositionExit,
     ) =>
       Effect.gen(function* () {
+        if (isLive) {
+          // Revalidate/renew the writer fence before the reduce-only venue
+          // close (the lease may have lapsed while this iteration stalled).
+          const fence = yield* renewGridWriterFence(repo, options);
+          if (!fence) {
+            return {
+              commit: "writer_busy" as const,
+              note: `grid ledger writer busy; live ${exitReason} exit deferred before venue close (backoff)`,
+            };
+          }
+        }
         const close = yield* closeGridPosition({
           state,
           options,
@@ -2770,6 +3327,7 @@ function processGridBar(
           fee,
           stopFee,
           fundingCost,
+          generation,
         }).pipe(
           // A live exit the venue did not confirm must stop NEW risk: the
           // position is still open on the exchange, so re-entering while the
@@ -2797,20 +3355,43 @@ function processGridBar(
         // One transaction: the exit row and the flat state land together, so
         // a crash cannot book the trade without advancing the state
         // (state-machines.md RISK-04a). The venue close is CONFIRMED at this
-        // point: retry the local commit with the same trade (never a second
-        // venue order), and if it still fails persist a recovery payload +
-        // engage the kill switch + fail loudly (finding 2) instead of
-        // reporting a skipped iteration over stale open state that the next
-        // reconciliation would kill-switch without booking the fill.
+        // point. A live confirmed close is journaled WRITE-AHEAD (before the
+        // first booking attempt) and the recovery id is passed into the
+        // commit so a successful booking deletes it atomically: a booking
+        // that keeps failing (writer busy/lock) can never lose the venue
+        // fill. Never a second venue order.
+        const recoveryId = `grid-close:${close.trade.id}`;
+        let recoverySaved = false;
+        if (isLive && repo.saveConfirmedCloseRecovery !== undefined) {
+          const saved = yield* repo
+            .saveConfirmedCloseRecovery({
+              id: recoveryId,
+              engine: "grid",
+              exchange: options.exchange,
+              symbol: options.symbol,
+              payload: JSON.stringify({
+                trade: serializeGridTrade(close.trade),
+                state: serializeGridState(nextState),
+              }),
+              createdAt: new Date().toISOString(),
+            })
+            .pipe(Effect.result);
+          if (saved._tag === "Success") {
+            recoverySaved = true;
+          } else {
+            const reason = `confirmed grid exit ${close.trade.id} (order ${close.trade.exitOrderId ?? "unknown"}) could not be journaled before booking: ${saved.failure instanceof Error ? saved.failure.message : String(saved.failure)}`;
+            yield* killSwitch.engage(reason);
+            return yield* Effect.fail(new PaperTradingRepositoryError(reason));
+          }
+        }
         const committed = yield* recordGridExitWithRetries(
           repo,
           close.trade,
           nextState,
+          recoverySaved ? recoveryId : undefined,
         );
         if (committed.status !== "committed") {
-          const recoveryId = `grid-close:${close.trade.id}`;
-          let recoverySaved = false;
-          if (repo.saveConfirmedCloseRecovery !== undefined) {
+          if (!recoverySaved && repo.saveConfirmedCloseRecovery !== undefined) {
             const saved = yield* repo
               .saveConfirmedCloseRecovery({
                 id: recoveryId,
