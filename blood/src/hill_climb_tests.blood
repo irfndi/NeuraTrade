@@ -350,6 +350,31 @@ test "stage ladder: boundaries, hysteresis, demotion, halt and completion" {
     assert neuratrade.hill_climb_core.validate_stages(ladder(), usdt(100), usdt(100_000)).is_ok()
     assert neuratrade.hill_climb_core.validate_stages(ladder(), usdt(101), usdt(100_000)).is_err()
     assert neuratrade.hill_climb_core.validate_stages(ladder(), usdt(100), usdt(99_999)).is_err()
+    // Completion is terminal: dipping back below target never resumes advancement.
+    let s8 = neuratrade.hill_climb_core.StageState {}
+    neuratrade.hill_climb_core.evaluate_checkpoint(stages, risk_caps, hints, target, mut s8, usdt(100_000), true)
+    assert s8.complete
+    neuratrade.hill_climb_core.evaluate_checkpoint(stages, risk_caps, hints, target, mut s8, usdt(1000), true)
+    neuratrade.hill_climb_core.evaluate_checkpoint(stages, risk_caps, hints, target, mut s8, usdt(1000), true)
+    assert s8.tier == 0u64
+    let v10 = neuratrade.hill_climb_core.evaluate_checkpoint(stages, risk_caps, hints, target, mut s8, usdt(1000), true)
+    assert v10 == neuratrade.hill_climb_core.StageVerdict.Complete
+    assert s8.entries_blocked
+
+    // A drawdown breach that drops equity across bands demotes to the
+    // equity-eligible tier, not just one tier down.
+    let s9 = neuratrade.hill_climb_core.StageState {}
+    // Climb to scale (tier 2): high-water 20000.
+    neuratrade.hill_climb_core.evaluate_checkpoint(stages, risk_caps, hints, target, mut s9, usdt(10_000), true)
+    neuratrade.hill_climb_core.evaluate_checkpoint(stages, risk_caps, hints, target, mut s9, usdt(10_000), true)
+    neuratrade.hill_climb_core.evaluate_checkpoint(stages, risk_caps, hints, target, mut s9, usdt(20_000), true)
+    assert s9.tier >= 1u64
+    // Drop to 600 (seed band): drawdown vs high-water breaches any cap, and
+    // the active tier must end eligible for 600, not merely one tier lower.
+    let v11 = neuratrade.hill_climb_core.evaluate_checkpoint(stages, risk_caps, hints, target, mut s9, usdt(600), true)
+    assert v11 == neuratrade.hill_climb_core.StageVerdict.Demote { to: 0u64 }
+    assert s9.tier == 0u64
+
     assert neuratrade.hill_climb_core.validate_stages([], usdt(100), usdt(100_000)).is_err()
     let gap = [stage("seed", 100, 1000, 10, 5), stage("growth", 2000, 100000, 8, 4)]
     assert neuratrade.hill_climb_core.validate_stages(gap, usdt(100), usdt(100_000)).is_err()

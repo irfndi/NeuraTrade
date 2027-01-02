@@ -524,6 +524,11 @@ pub fn evaluate_checkpoint(stages: [neuratrade.config_schema.HillClimbStage], ca
         return .HaltBottom
     }
     if state.tier >= n { state.tier = n - 1u64 }
+    // Completion is terminal: once the plan completes, exposure never increases again.
+    if state.complete {
+        state.entries_blocked = true
+        return .Complete
+    }
     state.high_water_micros = std.num.max(state.high_water_micros, equity.micros)
     let hw = state.high_water_micros
     let delta = hw.cast_unsigned().wrapping_sub(equity.micros.cast_unsigned())
