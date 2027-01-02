@@ -64,6 +64,7 @@ fn passing_evidence() -> neuratrade.hill_climb_core.ReadinessEvidence {
         mc_p95_max_drawdown_bp: 1500,
         mc_ruin_probability_bp: 300,
         avg_duration_minutes: 120,
+        has_monte_carlo: true,
     }
 }
 
@@ -257,6 +258,22 @@ test "readiness gates: each gate fails independently and evidence fails closed" 
     let e12b = passing_evidence()
     e12b.avg_duration_minutes = 240
     assert !neuratrade.hill_climb_core.evaluate_readiness(e12b, cfg).contains("G4")
+    // Missing Monte Carlo evidence fails closed even when the zeroed
+    // metrics would pass the caps.
+    let e13 = passing_evidence()
+    e13.has_monte_carlo = false
+    e13.mc_p95_max_drawdown_bp = 0
+    e13.mc_ruin_probability_bp = 0
+    let f13 = neuratrade.hill_climb_core.evaluate_readiness(e13, cfg)
+    assert f13.contains("G3c") && f13.contains("G3d")
+    // A negative duration cap fails closed instead of skipping G4.
+    let negative = neuratrade.config_schema.HillClimbReadiness { max_avg_duration_hours: -1 }
+    assert neuratrade.hill_climb_core.evaluate_readiness(passing_evidence(), negative).contains("G4")
+    // The schema rejects negative duration caps at validation time.
+    let doc = "schema_version = 1\nid = \"aa\"\nname = \"x\"\nprofile_version = \"0.1.0\"\nengine_version = \">=0.1.0\"\nconnection = \"simulated\"\nmode = \"paper\"\n[capital]\nallocated_usdt = \"1.0\"\nrebalance_hours = 0\ncompound_profits = false\n[universe]\nsymbols = [\"BTC/USDT:USDT\"]\nproduct_type = \"X\"\ntimeframe = \"5m\"\n[strategy]\nfamily = \"ladder\"\n[hill_climb]\nenabled = true\n[hill_climb.readiness]\nmax_avg_duration_hours = -1\n"
+    let r = try neuratrade.config_schema.validate_profile(neuratrade.config_schema.parse_toml(doc)?)
+    let .Some(e) = r.err() else { assert false; return () }
+    assert e.kind == neuratrade.config_schema.ErrorKind.BadValue
 }
 
 test "stage ladder: boundaries, hysteresis, demotion, halt and completion" {

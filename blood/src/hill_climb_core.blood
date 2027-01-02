@@ -355,7 +355,9 @@ pub fn confirm_better(cand_score: f64, cand: PhaseMetrics, inc_score: f64, inc: 
 /// Evidence feeding `evaluate_readiness`. `gross_profit_micros` /
 /// `gross_loss_micros` are non-negative magnitudes: positive profit with zero
 /// loss is the +infinity profit-factor case; zero/zero is missing evidence
-/// and must never pass as that case.
+/// and must never pass as that case. `has_monte_carlo` must be explicitly
+/// true when Monte Carlo evidence was produced — the spec requires explicit
+/// Monte Carlo evidence, and zeroed defaults are missing evidence, not a pass.
 pub struct ReadinessEvidence {
     pub timeframe_minutes: i64 = 5,
     pub main_trades_per_month: i64 = 0,
@@ -369,6 +371,7 @@ pub struct ReadinessEvidence {
     pub mc_p95_max_drawdown_bp: i64 = 0,
     pub mc_ruin_probability_bp: i64 = 0,
     pub avg_duration_minutes: i64 = 0,
+    pub has_monte_carlo: bool = false,
 }
 
 /// Wide multiply-compare: `a * mul_a >= b * mul_b` with 128-bit intermediates.
@@ -405,9 +408,10 @@ pub fn evaluate_readiness(e: ReadinessEvidence, cfg: neuratrade.config_schema.Hi
     if e.net_expectancy_bp <= 0 { out.push("G2c") }
     if e.oos_net_return_bp < cfg.min_oos_return_bp { out.push("G3a") }
     if e.oos_max_drawdown_bp > cfg.max_oos_drawdown_bp { out.push("G3b") }
-    if e.mc_p95_max_drawdown_bp > cfg.max_mc_p95_drawdown_bp { out.push("G3c") }
-    if e.mc_ruin_probability_bp > cfg.max_mc_ruin_bp { out.push("G3d") }
-    if cfg.max_avg_duration_hours >= 0 && e.avg_duration_minutes > cfg.max_avg_duration_hours * 60 {
+    if !e.has_monte_carlo || e.mc_p95_max_drawdown_bp > cfg.max_mc_p95_drawdown_bp { out.push("G3c") }
+    if !e.has_monte_carlo || e.mc_ruin_probability_bp > cfg.max_mc_ruin_bp { out.push("G3d") }
+    // A negative duration cap is invalid evidence: fail closed, never skip G4.
+    if cfg.max_avg_duration_hours < 0 || e.avg_duration_minutes > cfg.max_avg_duration_hours * 60 {
         out.push("G4")
     }
     out
