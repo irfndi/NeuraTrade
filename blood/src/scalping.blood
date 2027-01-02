@@ -1043,6 +1043,7 @@ priv fn true_range(candle: Candle, previous: Candle) -> f64 {
 priv fn percentile(sorted: Vec<f64>, pct: f64) -> f64 {
     if sorted.len() == 0 { return 0.0 }
     if sorted.len() == 1 { return sorted[0] }
+    if pct < 0.0 || pct > 100.0 { return std.f64.NAN }
     let index = (pct / 100.0) * (sorted.len() - 1).to_f64()
     let lower = std.f64.floor(index).to_u64()
     let upper = std.f64.ceil(index).to_u64()

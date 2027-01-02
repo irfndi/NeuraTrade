@@ -1300,8 +1300,9 @@ function fuzzExitInput(index: number): ExitInput {
     scaleOutAtR: random() < 0.3 ? 0 : random() * 2.5,
     candles: candleRows,
     volatilityLookback: integer(80),
-    volatilityLowPct: random() * 45,
-    volatilityHighPct: 55 + random() * 45,
+    volatilityLowPct: index % 11 === 0 ? -5 - random() * 20 : random() * 45,
+    volatilityHighPct:
+      index % 13 === 0 ? 120 + random() * 80 : 55 + random() * 45,
     volatilityLowFactor: 0.4 + random(),
     volatilityHighFactor: 0.8 + random(),
     symbolStats: index % 4 === 0 ? fuzzStats() : undefined,
