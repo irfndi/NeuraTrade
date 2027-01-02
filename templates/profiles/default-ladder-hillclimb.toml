@@ -1,0 +1,123 @@
+# Default template: Ladder Portfolio + Capital Hill-Climbing (X -> XXXXX)
+# Strictly data-only and version-pinned. Local risk caps live separately in
+# $NEURATRADE_HOME/risk/<risk_policy>.toml and always clamp [strategy_risk] & stages.
+
+schema_version = 1
+id = "default-ladder-hillclimb"
+name = "Ladder Portfolio Hill-Climb (Paper)"
+profile_version = "0.1.0"
+engine_version = ">=0.1.0 <1.0.0"
+connection = "bitget-futures-default"
+risk_policy = "default-local-risk"
+mode = "paper"
+
+[capital]
+allocated_usdt = "100.00"
+rebalance_hours = 24
+compound_profits = true
+
+[universe]
+symbols = ["BTC/USDT:USDT", "ETH/USDT:USDT", "SOL/USDT:USDT"]
+product_type = "USDT-FUTURES"
+timeframe = "5m"
+
+[universe.symbol_weights]
+"BTC/USDT:USDT" = 40
+"ETH/USDT:USDT" = 35
+"SOL/USDT:USDT" = 25
+
+# Portable strategy risk hints — clamped by local risk_policy caps (can only tighten, never loosen).
+[strategy_risk]
+target_position_size_pct = 10
+target_daily_loss_pct = 2
+target_drawdown_pct = 5
+target_leverage = 3
+
+[strategy]
+family = "ladder"
+template = "gridScalp"
+
+[strategy.params]
+rungs = 1
+grid_step_bp = 130
+grid_max_grids = 3
+grid_pause_after_loss_bars = 4
+stop_ratio_x100 = 150
+target_ratio_x100 = 195
+max_hold_bars = 48
+trend_filter_period = 0
+chop_gate_adx = 0
+position_fraction_bp = 10000
+
+[hill_climb]
+enabled = true
+start_capital_usdt = "100.00"
+target_capital_usdt = "100000.00"
+promotion_stage = "paper" # paper -> testnet -> micro_live -> scaled_live
+lineage_generation = 0
+
+[[hill_climb.stages]]
+name = "seed"
+min_equity_usdt = "100.00"
+max_equity_usdt = "1000.00"
+target_position_size_pct = 10
+target_drawdown_pct = 5
+
+[[hill_climb.stages]]
+name = "growth"
+min_equity_usdt = "1000.00"
+max_equity_usdt = "10000.00"
+target_position_size_pct = 8
+target_drawdown_pct = 4
+
+[[hill_climb.stages]]
+name = "scale"
+min_equity_usdt = "10000.00"
+max_equity_usdt = "100000.00"
+target_position_size_pct = 5
+target_drawdown_pct = 3
+
+[hill_climb.mutable_knobs]
+rungs = { min = 1, max = 5, step = 1 }
+grid_step_bp = { min = 50, max = 300, step = 10 }
+grid_max_grids = { min = 1, max = 8, step = 1 }
+grid_pause_after_loss_bars = { min = 0, max = 24, step = 2 }
+stop_ratio_x100 = { min = 100, max = 300, step = 25 }
+target_ratio_x100 = { min = 125, max = 400, step = 25 }
+max_hold_bars = { min = 12, max = 144, step = 12 }
+chop_gate_adx = { min = 0, max = 35, step = 5 }
+
+# Matches autoresearch/goals.ts v2 keep-guards and claim-bars
+[hill_climb.keep_guards]
+min_median_log_return_bp = 1
+min_win_rate_bp = 5200
+max_median_drawdown_bp = 1200
+min_trades_per_sym_month = 4
+min_expectancy_bp = 2
+
+[hill_climb.claim_bars]
+min_median_log_return_bp = 800
+min_win_rate_bp = 5500
+max_median_drawdown_bp = 1100
+min_trades_per_sym_month = 4
+min_expectancy_bp = 10
+
+# Matches src/scalping/readiness.ts G1-G4 thresholds
+[hill_climb.readiness]
+min_trades_per_month = 20
+min_oos_trades = 10
+min_win_rate_bp = 5000
+min_profit_factor_x100 = 130
+min_oos_return_bp = 0
+max_oos_drawdown_bp = 1500
+max_mc_p95_drawdown_bp = 2000
+max_mc_ruin_bp = 500
+max_avg_duration_hours = 4
+
+[marketplace]
+publishable = true
+slug = "neuratrade/default-ladder-hillclimb"
+version = "0.1.0"
+license = "MIT"
+author = "neuratrade"
+copytrade_mode = "disabled"
