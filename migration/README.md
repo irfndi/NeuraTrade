@@ -32,3 +32,11 @@ within those frozen slices; they do not mark any legacy code retired or claim
 coverage of live orders, contract sizing, reconciliation, database recovery,
 funding feeds, or Rust resume/risk-ledger state. Nothing wires this module into
 the CLI, deployment, or order placement.
+
+## Money, candles and risk (shadow only)
+
+Run `make blood-parity` against [PR #503's frozen fixtures](https://github.com/irfndi/NeuraTrade/pull/503). To use a separate fixture checkout, set `PARITY_FIXTURES_DIR` to its `fixtures/money-risk-parity` directory. The runner compares all three domains against the TypeScript column, including the rows where Rust disagrees; neither legacy implementation is changed. `make blood-test` runs the seeded properties without requiring the fixtures.
+
+- **Money:** `Money` stores signed integer micro-USDT, with Rust's saturating whole-unit constructor and truncating cent display. The separate decimal API uses the locked Blood decimal package for TS half-away rounding and explicit number conversion. It accepts exact finite decimal strings within a 96-bit mantissa and scales 0–28; unrepresentable input fails rather than rounding silently. It does not claim parity with arbitrary Decimal.js values outside that envelope.
+- **Candles:** `Panel` stably sorts by timestamp and retains the original micro prices. Only the TS-compatible observation round-trips them through binary64. The TS `i64-price-extrema` fixture turns `i64::MAX` into `i64::MAX + 1`; the exact panel does not. TS money number round-trips likewise lose micros on large balances. These conversions are not suitable for exact ledger state.
+- **Risk:** The pure approval uses TS live defaults, hard-denies upon throughput violations, skips an absent leverage cap input, and uses strict drawdown and inclusive realized-loss boundaries (including the zero-limit policy). It denies nonpositive day starts. The percentage comparisons for drawdown and daily realized loss use widened integer cross-products with no intermediate division. The floor, position, notional, minimum orderable, and window fee-share checks reproduce the TS binary64 comparisons; that arithmetic is not a guarantee of exact threshold behavior. A realized-loss cap alone does not catch an unrealized equity loss, and omitting leverage does not prove that the venue leverage is within limits.
