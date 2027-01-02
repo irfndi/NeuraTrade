@@ -35,6 +35,9 @@ usage:
   neuratrade strategy hill-climb start --connection ID --profile ID --mode backtest|paper|testnet --max-trials N --max-compute-ms N [--seed N] [--json]
   neuratrade strategy hill-climb status --connection ID --profile ID --run-id ID [--json]
   neuratrade strategy hill-climb stop --connection ID --profile ID --run-id ID [--json]
+  neuratrade acp session create --connection ID --profile ID --mode backtest|paper|testnet --max-trials N --max-compute-ms N --risk-policy ID [--seed N] [--session-id ID] [--json]
+  neuratrade acp session prompt|cancel|resume|close --session-id ID [--json]
+  neuratrade acp session step --session-id ID [--input JSON] [--json]
   neuratrade mcp                    run the MCP stdio server
 global flags: --json --mode read|backtest|paper|testnet|live --state FILE --connection ID --profile ID"
 }
@@ -85,6 +88,9 @@ pub fn parse(move args: Vec<str>) -> ParseOutcome {
     let leaf = args[1u64]
     if group == "strategy" && leaf == "hill-climb" {
         return parse_hill_climb(move args)
+    }
+    if group == "acp" && leaf == "session" {
+        return parse_acp_session(move args)
     }
     let op = match op_for(group, leaf) {
         .Some(op) => op,
@@ -286,6 +292,171 @@ priv fn parse_hill_climb(move args: Vec<str>) -> ParseOutcome {
         std.json.encode(neuratrade.hill_climb_runner.HillClimbStopRequest { connection_id: connection_id, profile_id: profile_id, run_id: id })
     }
     .Run { request: CliRequest { op: op, json: json, hill_climb_args: .Some(raw_args) } }
+}
+
+
+priv fn parse_acp_session(move args: Vec<str>) -> ParseOutcome {
+    if args.len() < 3u64 {
+        return hc_invalid("cli.parse", "read", hc_error("command", "expected 'acp session create|prompt|step|cancel|resume|close'"))
+    }
+    let verb = args[2u64]
+    let op = match verb {
+        "create" => neuratrade.hill_climb_acp.OP_SESSION_CREATE,
+        "prompt" => neuratrade.hill_climb_acp.OP_SESSION_PROMPT,
+        "step" => neuratrade.hill_climb_acp.OP_SESSION_STEP,
+        "cancel" => neuratrade.hill_climb_acp.OP_SESSION_CANCEL,
+        "resume" => neuratrade.hill_climb_acp.OP_SESSION_RESUME,
+        "close" => neuratrade.hill_climb_acp.OP_SESSION_CLOSE,
+        _ => return hc_invalid("cli.parse", "read", hc_error("command", "unknown acp session command '${verb}'")),
+    }
+    let is_create = verb == "create"
+    let connection: Option<str> = .None
+    let profile: Option<str> = .None
+    let session_id: Option<str> = .None
+    let risk_policy: Option<str> = .None
+    let mode: Option<neuratrade.hill_climb_runner.ResearchMode> = .None
+    let max_trials: Option<u64> = .None
+    let compute_ms: Option<u64> = .None
+    let seed: Option<u64> = .None
+    let input: Option<str> = .None
+    let json = false
+    let i = 3u64
+    while i < args.len() {
+        let flag = args[i]
+        let inline: Option<u64> = try {
+            .Some(flag.find("=")?)
+        } catch {
+            std.NotFound { .. } => .None,
+        }
+        let parts: (str, Option<str>) = if inline is .Some(at) && flag.starts_with("--") {
+            (flag[0u64..at].clone(), .Some(flag[at + 1u64..flag.len()].clone()))
+        } else {
+            (flag.clone(), .None)
+        }
+        let name = parts.0
+        let inline_value = parts.1
+        if name == "--json" {
+            if json { return hc_invalid(op, "read", hc_error("arguments", "duplicate flag '--json'")) }
+            json = true
+            i += 1u64
+            continue
+        }
+        let pair = match take_value(args, i, inline_value) {
+            .Ok(pair) => pair,
+            .Err(_) => return hc_invalid(op, "read", hc_error("arguments", "flag '${name}' needs a value")),
+        }
+        let value = pair.0
+        i = pair.1
+        match name {
+            "--connection" => {
+                if !is_create { return hc_invalid(op, "read", hc_error("arguments", "unknown argument '--connection' for this command")) }
+                if connection is .Some(_) { return hc_invalid(op, "read", hc_error("connection_id", "duplicate flag '--connection'")) }
+                connection = .Some(move value)
+            },
+            "--profile" => {
+                if !is_create { return hc_invalid(op, "read", hc_error("arguments", "unknown argument '--profile' for this command")) }
+                if profile is .Some(_) { return hc_invalid(op, "read", hc_error("profile_id", "duplicate flag '--profile'")) }
+                profile = .Some(move value)
+            },
+            "--risk-policy" => {
+                if !is_create { return hc_invalid(op, "read", hc_error("arguments", "unknown argument '--risk-policy' for this command")) }
+                if risk_policy is .Some(_) { return hc_invalid(op, "read", hc_error("risk_policy_id", "duplicate flag '--risk-policy'")) }
+                risk_policy = .Some(move value)
+            },
+            "--mode" => {
+                if !is_create { return hc_invalid(op, "read", hc_error("arguments", "unknown argument '--mode' for this command")) }
+                match neuratrade.hill_climb_ops.decode_research_mode(value) {
+                    .Some(parsed) => mode = .Some(parsed),
+                    .None => return hc_invalid(op, "read", hc_error("mode", "mode must be one of backtest|paper|testnet")),
+                }
+            },
+            "--max-trials" => {
+                if !is_create { return hc_invalid(op, "read", hc_error("arguments", "unknown argument '--max-trials' for this command")) }
+                let parsed = std.num.parse_u64(value) catch {
+                    _ => return hc_invalid(op, "read", hc_error("budget.max_trials", "--max-trials must be an integer between 1 and 4294967295")),
+                }
+                if parsed == 0u64 || parsed > 4_294_967_295u64 {
+                    return hc_invalid(op, "read", hc_error("budget.max_trials", "--max-trials must be between 1 and 4294967295"))
+                }
+                max_trials = .Some(parsed)
+            },
+            "--max-compute-ms" => {
+                if !is_create { return hc_invalid(op, "read", hc_error("arguments", "unknown argument '--max-compute-ms' for this command")) }
+                let parsed = std.num.parse_u64(value) catch {
+                    _ => return hc_invalid(op, "read", hc_error("budget.max_compute_ms", "--max-compute-ms must be a positive integer")),
+                }
+                if parsed == 0u64 { return hc_invalid(op, "read", hc_error("budget.max_compute_ms", "--max-compute-ms must be positive")) }
+                compute_ms = .Some(parsed)
+            },
+            "--seed" => {
+                if !is_create { return hc_invalid(op, "read", hc_error("arguments", "unknown argument '--seed' for this command")) }
+                let parsed = std.num.parse_u64(value) catch {
+                    _ => return hc_invalid(op, "read", hc_error("seed", "--seed must be an unsigned integer")),
+                }
+                seed = .Some(parsed)
+            },
+            "--session-id" => {
+                if session_id is .Some(_) { return hc_invalid(op, "read", hc_error("session_id", "duplicate flag '--session-id'")) }
+                session_id = .Some(move value)
+            },
+            "--input" => {
+                if verb != "step" { return hc_invalid(op, "read", hc_error("arguments", "unknown argument '--input' for this command")) }
+                input = .Some(move value)
+            },
+            _ => return hc_invalid(op, "read", hc_error("arguments", "unknown argument '${flag}'")),
+        }
+        i += 1u64
+    }
+    if is_create {
+        let connection_id = match connection {
+            .Some(value) => value,
+            .None => return hc_invalid(op, "read", hc_error("connection_id", "missing required --connection")),
+        }
+        let profile_id = match profile {
+            .Some(value) => value,
+            .None => return hc_invalid(op, "read", hc_error("profile_id", "missing required --profile")),
+        }
+        let research_mode = match mode {
+            .Some(value) => value,
+            .None => return hc_invalid(op, "read", hc_error("mode", "missing required --mode backtest|paper|testnet")),
+        }
+        let trials = match max_trials {
+            .Some(value) => value,
+            .None => return hc_invalid(op, "read", hc_error("budget.max_trials", "missing required --max-trials")),
+        }
+        let compute = match compute_ms {
+            .Some(value) => value,
+            .None => return hc_invalid(op, "read", hc_error("budget.max_compute_ms", "missing required --max-compute-ms")),
+        }
+        let policy = match risk_policy {
+            .Some(value) => value,
+            .None => return hc_invalid(op, "read", hc_error("risk_policy_id", "missing required --risk-policy")),
+        }
+        let request = neuratrade.hill_climb_acp.AcpCreateRequest {
+            connection_id: connection_id,
+            profile_id: profile_id,
+            mode: research_mode,
+            budget: neuratrade.hill_climb_runner.RunBudget { max_trials: trials.to_u32(), max_compute_ms: compute },
+            risk_policy_id: policy,
+            seed: seed,
+            session_id: session_id,
+        }
+        return .Run { request: CliRequest { op: op, json: json, hill_climb_args: .Some(std.json.encode(request)) } }
+    }
+    if verb == "step" {
+        match input {
+            .Some(raw) => {
+                return .Run { request: CliRequest { op: op, json: json, hill_climb_args: .Some(raw) } }
+            },
+            .None => (),
+        }
+    }
+    let id = match session_id {
+        .Some(value) => value,
+        .None => return hc_invalid(op, "read", hc_error("session_id", "missing required --session-id")),
+    }
+    let request = neuratrade.hill_climb_acp.AcpStepRequest { session_id: id }
+    .Run { request: CliRequest { op: op, json: json, hill_climb_args: .Some(std.json.encode(request)) } }
 }
 
 pub fn exit_kind_for(op: str, ok: bool, gate_open_or_ready: bool) -> neuratrade.contract.ExitKind {

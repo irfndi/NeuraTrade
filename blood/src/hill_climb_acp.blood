@@ -1,0 +1,1278 @@
+/// nt_hill_climb_acp: ACP v1 session surface over the hill-climbing runner
+/// (docs/specs/strategy-hill-climbing.md section 5). Sessions bind connection,
+/// profile, mode, budget and risk policy; prompt/step drive the run; cancel
+/// quiesces and checkpoints; resume restores the same pins, RNG state,
+/// consumed holdouts and remaining budget; close ends the session without
+/// restarting a terminal run. Ordered events carry session_id, run_id and a
+/// monotonic seq with discriminated payloads. Live promotion emits
+/// approval_required and advances only through a typed single-use challenge.
+/// No order authority, risk-cap change or latch-clear capability exists here.
+namespace neuratrade.hill_climb_acp
+
+pub const OP_SESSION_CREATE: str = "acp.session.create"
+pub const OP_SESSION_PROMPT: str = "acp.session.prompt"
+pub const OP_SESSION_STEP: str = "acp.session.step"
+pub const OP_SESSION_CANCEL: str = "acp.session.cancel"
+pub const OP_SESSION_RESUME: str = "acp.session.resume"
+pub const OP_SESSION_CLOSE: str = "acp.session.close"
+
+pub const APPROVAL_TTL_MS: u64 = 900_000u64
+
+pub fn is_acp_op(op: str) -> bool {
+    op == OP_SESSION_CREATE || op == OP_SESSION_PROMPT || op == OP_SESSION_STEP
+        || op == OP_SESSION_CANCEL || op == OP_SESSION_RESUME || op == OP_SESSION_CLOSE
+}
+
+@derive(std.Json)
+pub struct AcpEnvelope<T: std.Json> {
+    v: u64,
+    op: str,
+    mode: str,
+    ok: bool,
+    result: Option<T> = .None,
+    error: Option<neuratrade.hill_climb_runner.HillClimbError> = .None,
+}
+
+pub struct AcpOutcome {
+    pub envelope_json: str,
+    pub ok: bool,
+    pub exit: neuratrade.contract.ExitKind,
+    pub human: str,
+}
+
+priv fn category_name(category: neuratrade.hill_climb_runner.ErrorCategory) -> str {
+    match category {
+        .Usage => "usage",
+        .Auth => "auth",
+        .RiskGate => "risk_gate",
+        .Venue => "venue",
+        .State => "state",
+        .Internal => "internal",
+    }
+}
+
+priv fn code_name(code: neuratrade.hill_climb_runner.ErrorCode) -> str {
+    match code {
+        .InvalidRequest => "invalid_request",
+        .ProfileNotFound => "profile_not_found",
+        .Unauthorized => "unauthorized",
+        .RunNotFound => "run_not_found",
+        .RunConflict => "run_conflict",
+        .SnapshotUnavailable => "snapshot_unavailable",
+        .ProvenanceMismatch => "provenance_mismatch",
+        .PromotionBlocked => "promotion_blocked",
+        .StorageFailure => "storage_failure",
+    }
+}
+
+priv fn run_state_name(state: neuratrade.hill_climb_runner.RunState) -> str {
+    match state {
+        .Queued => "queued",
+        .Running => "running",
+        .Paused => "paused",
+        .Stopping => "stopping",
+        .Stopped => "stopped",
+        .Completed => "completed",
+        .Failed => "failed",
+    }
+}
+
+priv fn failure(op: str, error: neuratrade.hill_climb_runner.HillClimbError) -> AcpOutcome {
+    let exit = match error.category {
+        .RiskGate => neuratrade.contract.ExitKind.GateFailure,
+        _ => neuratrade.contract.ExitKind.UsageError,
+    }
+    let envelope: AcpEnvelope<std.json.Value> = AcpEnvelope {
+        v: neuratrade.contract.CONTRACT_VERSION,
+        op: op.clone(),
+        mode: "read",
+        ok: false,
+        error: .Some(error.clone()),
+    }
+    let human = "error [${category_name(error.category)}/${code_name(error.code)}]: ${error.message}"
+    AcpOutcome { envelope_json: std.json.encode(envelope), ok: false, exit: exit, human: human }
+}
+
+priv fn success<T: std.Json>(op: str, move result: T, move human: str) -> AcpOutcome {
+    let envelope: AcpEnvelope<T> = AcpEnvelope {
+        v: neuratrade.contract.CONTRACT_VERSION,
+        op: op.clone(),
+        mode: "read",
+        ok: true,
+        result: .Some(move result),
+    }
+    AcpOutcome { envelope_json: std.json.encode(envelope), ok: true, exit: .Success, human: human }
+}
+
+// ---------------------------------------------------------------------------
+// Session types and events
+// ---------------------------------------------------------------------------
+
+@derive(Copy, Eq, std.Json)
+@std.Json(rename_all: "snake_case")
+pub enum SessionState {
+    Active,
+    Cancelled,
+    Closed,
+}
+
+pub fn session_state_str(state: SessionState) -> str {
+    match state {
+        .Active => "active",
+        .Cancelled => "cancelled",
+        .Closed => "closed",
+    }
+}
+
+@derive(std.Json)
+pub struct AcpEvent {
+    pub session_id: str = "",
+    pub run_id: str = "",
+    pub seq: u64 = 0u64,
+    pub event: str = "",
+    pub phase: Option<str> = .None,
+    pub progress: Option<neuratrade.hill_climb_runner.RunProgress> = .None,
+    pub candidate_id: Option<str> = .None,
+    pub verdict: Option<str> = .None,
+    pub artifact_ref: Option<str> = .None,
+    pub claim_ref: Option<str> = .None,
+    pub lineage_generation: Option<i64> = .None,
+    pub gate_id: Option<str> = .None,
+    pub tier: Option<str> = .None,
+    pub reason_code: Option<str> = .None,
+    pub kind: Option<str> = .None,
+    pub revision: Option<u64> = .None,
+    pub approval_id: Option<str> = .None,
+    pub action: Option<str> = .None,
+    pub from_stage: Option<str> = .None,
+    pub to_stage: Option<str> = .None,
+    pub evidence_ref: Option<str> = .None,
+    pub expires_at: Option<u64> = .None,
+}
+
+@derive(std.Json)
+pub struct SessionRecord {
+    pub session_id: str,
+    pub connection_id: str,
+    pub profile_id: str,
+    pub mode: neuratrade.hill_climb_runner.ResearchMode,
+    pub budget: neuratrade.hill_climb_runner.RunBudget,
+    pub risk_policy_id: str,
+    pub run_id: str,
+    pub seed: u64,
+    pub dataset: neuratrade.hill_climb_runner.DatasetProvenance,
+    pub state: SessionState = .Active,
+    pub seq: u64 = 0u64,
+    pub policy_revision: str = "",
+    pub promotion_stage: neuratrade.hill_climb_promotion.PromotionStage = .Paper,
+    pub pending_approval: Option<neuratrade.hill_climb_approval.ApprovalChallenge> = .None,
+    pub awaiting_approval: bool = false,
+    pub ledger_events: u64 = 0u64,
+    pub claimed_event_emitted: bool = false,
+    pub promotion_revision: u64 = 0u64,
+}
+
+@derive(std.Json)
+pub struct AcpCreateRequest {
+    pub connection_id: str = "",
+    pub profile_id: str = "",
+    pub mode: neuratrade.hill_climb_runner.ResearchMode,
+    pub budget: neuratrade.hill_climb_runner.RunBudget,
+    pub risk_policy_id: str = "",
+    pub seed: Option<u64> = .None,
+    pub session_id: Option<str> = .None,
+}
+
+@derive(std.Json)
+pub struct AcpPromotionRequest {
+    pub to_stage: neuratrade.hill_climb_promotion.PromotionStage,
+    pub evidence: neuratrade.hill_climb_promotion.DeploymentEvidence,
+    pub manifest_ref: str = "",
+}
+
+@derive(std.Json)
+pub struct AcpApprovalRequest {
+    pub approval_id: str = "",
+    pub decision: str = "",
+    pub reason: str = "",
+}
+
+@derive(std.Json)
+pub struct AcpStepRequest {
+    pub session_id: str = "",
+    pub promotion: Option<AcpPromotionRequest> = .None,
+    pub approval: Option<AcpApprovalRequest> = .None,
+}
+
+@derive(std.Json)
+pub struct AcpResult {
+    pub session_id: str,
+    pub run_id: str,
+    pub connection_id: str,
+    pub profile_id: str,
+    pub mode: neuratrade.hill_climb_runner.ResearchMode,
+    pub risk_policy_id: str,
+    pub state: SessionState,
+    pub run_state: neuratrade.hill_climb_runner.RunState,
+    pub phase: Option<neuratrade.hill_climb_runner.Phase> = .None,
+    pub budget: neuratrade.hill_climb_runner.RunBudget,
+    pub progress: neuratrade.hill_climb_runner.RunProgress,
+    pub seed: u64,
+    pub dataset_hash: str,
+    pub ledger_events: u64,
+    pub promotion_stage: neuratrade.hill_climb_promotion.PromotionStage,
+    pub awaiting_approval: bool,
+    pub pending_approval_id: Option<str> = .None,
+    pub claim_ref: Option<str> = .None,
+    pub events: Vec<AcpEvent>,
+}
+
+// ---------------------------------------------------------------------------
+// Storage helpers
+// ---------------------------------------------------------------------------
+
+priv fn validate_identifier(field: str, value: str) -> Result<(), neuratrade.hill_climb_runner.HillClimbError> {
+    if value.is_empty() {
+        return .Err(neuratrade.hill_climb_runner.invalid_request(field, "$field must be nonempty"))
+    }
+    if value.len() > 128u64 {
+        return .Err(neuratrade.hill_climb_runner.invalid_request(field, "$field is too long"))
+    }
+    if value.starts_with(".") || value.contains("/") || value.contains("\\") || value.contains("..") {
+        return .Err(neuratrade.hill_climb_runner.invalid_request(field, "$field must be a safe path segment"))
+    }
+    .Ok(())
+}
+
+priv fn sessions_dir(home: str) -> str {
+    "${home}/acp/sessions"
+}
+
+priv fn session_path(home: str, session_id: str) -> str {
+    "${sessions_dir(home)}/${session_id}.json"
+}
+
+priv fn events_path(home: str, session_id: str) -> str {
+    "${sessions_dir(home)}/${session_id}.events.jsonl"
+}
+
+priv fn store_root(home: str, connection_id: str, profile_id: str) -> str {
+    "${home}/hill-climb/${connection_id}/${profile_id}"
+}
+
+priv fn dataset_path(home: str, connection_id: str, profile_id: str) -> str {
+    "${home}/datasets/${connection_id}/${profile_id}.json"
+}
+
+priv fn snapshot_unavailable(message: str) -> neuratrade.hill_climb_runner.HillClimbError {
+    neuratrade.hill_climb_runner.HillClimbError {
+        code: .SnapshotUnavailable,
+        category: .State,
+        message: message.clone(),
+        retryable: false,
+        details: neuratrade.hill_climb_runner.ErrorDetails {},
+    }
+}
+
+priv fn load_session(home: str, session_id: str) -> Result<Option<SessionRecord>, neuratrade.hill_climb_runner.HillClimbError> needs { neuratrade.hill_climb_runner.RunnerPorts } {
+    validate_identifier("session_id", session_id)?
+    let text = match neuratrade.hill_climb_runner.RunnerPorts.read_text(session_path(home, session_id)) {
+        .Ok(.Some(text)) => text,
+        .Ok(.None) => return .Ok(.None),
+        .Err(e) => return .Err(neuratrade.hill_climb_runner.storage_io_failure(e.message)),
+    }
+    match try std.json.decode<SessionRecord>(text) {
+        .Ok(record) => .Ok(.Some(record)),
+        .Err(_) => .Err(neuratrade.hill_climb_runner.storage_failure("stored session JSON is malformed")),
+    }
+}
+
+priv fn save_session(home: str, session: SessionRecord) -> Result<(), neuratrade.hill_climb_runner.HillClimbError> needs { neuratrade.hill_climb_runner.RunnerPorts } {
+    match neuratrade.hill_climb_runner.RunnerPorts.ensure_dir(sessions_dir(home)) {
+        .Ok(()) => (),
+        .Err(e) => return .Err(neuratrade.hill_climb_runner.storage_io_failure(e.message)),
+    }
+    match neuratrade.hill_climb_runner.RunnerPorts.write_text(session_path(home, session.session_id.clone()), std.json.encode(session)) {
+        .Ok(()) => .Ok(()),
+        .Err(e) => .Err(neuratrade.hill_climb_runner.storage_io_failure(e.message)),
+    }
+}
+
+priv fn emit(home: str, mut session: SessionRecord, event: AcpEvent) -> Result<AcpEvent, neuratrade.hill_climb_runner.HillClimbError> needs { neuratrade.hill_climb_runner.RunnerPorts } {
+    session.seq = session.seq.saturating_add(1u64)
+    let ev = event.clone()
+    ev.session_id = session.session_id.clone()
+    ev.run_id = session.run_id.clone()
+    ev.seq = session.seq
+    match neuratrade.hill_climb_runner.RunnerPorts.ensure_dir(sessions_dir(home)) {
+        .Ok(()) => (),
+        .Err(e) => return .Err(neuratrade.hill_climb_runner.storage_io_failure(e.message)),
+    }
+    match neuratrade.hill_climb_runner.RunnerPorts.append_line(events_path(home, session.session_id.clone()), std.json.encode(ev.clone())) {
+        .Ok(()) => (),
+        .Err(e) => return .Err(neuratrade.hill_climb_runner.storage_io_failure(e.message)),
+    }
+    .Ok(ev)
+}
+
+// ---------------------------------------------------------------------------
+// Profile/dataset loading (same pinned sources as the CLI/MCP ops surface)
+// ---------------------------------------------------------------------------
+
+pub struct ProfileBundle {
+    pub settings: neuratrade.hill_climb_runner.DriveSettings,
+    pub promotion_stage: neuratrade.hill_climb_promotion.PromotionStage,
+    pub policy_revision: str,
+}
+
+priv fn profile_bundle(home: str, profile_id: str) -> Result<ProfileBundle, neuratrade.hill_climb_runner.HillClimbError> needs { neuratrade.hill_climb_runner.RunnerPorts } {
+    let extensions: [str; 3] = ["toml", "yaml", "yml"]
+    for extension in extensions {
+        let path = "${home}/profiles/${profile_id}.${extension}"
+        let text = match neuratrade.hill_climb_runner.RunnerPorts.read_text(path.clone()) {
+            .Ok(.Some(text)) => text,
+            .Ok(.None) => continue,
+            .Err(e) => return .Err(neuratrade.hill_climb_runner.storage_io_failure(e.message)),
+        }
+        let doc = if extension == "toml" {
+            match try neuratrade.config_schema.parse_toml(text.clone()) {
+                .Ok(value) => value,
+                .Err(e) => return .Err(neuratrade.hill_climb_runner.invalid_request("profile", "profile TOML is invalid: ${e.msg.clone()}")),
+            }
+        } else {
+            match try neuratrade.config_schema.parse_yaml(text.clone()) {
+                .Ok(value) => value,
+                .Err(e) => return .Err(neuratrade.hill_climb_runner.invalid_request("profile", "profile YAML is invalid: ${e.msg.clone()}")),
+            }
+        }
+        let profile = match try neuratrade.config_schema.validate_profile(doc) {
+            .Ok(value) => value,
+            .Err(e) => return .Err(neuratrade.hill_climb_runner.invalid_request("profile", "profile validation failed: ${e.msg.clone()}")),
+        }
+        let .Some(hc) = profile.hill_climb else {
+            return .Err(neuratrade.hill_climb_runner.invalid_request("profile", "profile has no hill_climb section"))
+        }
+        let stage = match neuratrade.hill_climb_promotion.parse_stage(hc.promotion_stage.clone()) {
+            .Some(value) => value,
+            .None => return .Err(neuratrade.hill_climb_runner.invalid_request("profile", "profile promotion_stage is invalid")),
+        }
+        let profile_path: Option<str> = if extension == "toml" { .Some(path.clone()) } else { .None }
+        let settings = match neuratrade.hill_climb_eval.settings_from_profile(profile, profile_path) {
+            .Ok(settings) => settings,
+            .Err(msg) => return .Err(neuratrade.hill_climb_runner.invalid_request("profile", msg.clone())),
+        }
+        return .Ok(ProfileBundle {
+            settings: settings,
+            promotion_stage: stage,
+            policy_revision: neuratrade.hill_climb_evidence.hash_content(text),
+        })
+    }
+    .Err(neuratrade.hill_climb_runner.profile_not_found(profile_id))
+}
+
+priv fn load_dataset(home: str, connection_id: str, profile_id: str) -> Result<(neuratrade.hill_climb_runner.DatasetProvenance, neuratrade.hill_climb_eval.EvalPanel), neuratrade.hill_climb_runner.HillClimbError> needs { neuratrade.hill_climb_runner.RunnerPorts } {
+    let path = dataset_path(home, connection_id, profile_id)
+    let text = match neuratrade.hill_climb_runner.RunnerPorts.read_text(path.clone()) {
+        .Ok(.Some(text)) => text,
+        .Ok(.None) => return .Err(snapshot_unavailable("pinned dataset $path is unavailable")),
+        .Err(e) => return .Err(neuratrade.hill_climb_runner.storage_io_failure(e.message)),
+    }
+    let .Some(panel) = neuratrade.hill_climb_eval.panel_from_json(text.clone()) else {
+        return .Err(snapshot_unavailable("pinned dataset bars are malformed"))
+    }
+    let pin = match neuratrade.hill_climb_evidence.pin_dataset(text) {
+        .Ok(pin) => pin,
+        .Err(.SnapshotUnavailable { message }) => return .Err(snapshot_unavailable(message)),
+        .Err(.ProvenanceMismatch { message }) => return .Err(neuratrade.hill_climb_runner.provenance_mismatch(message)),
+    }
+    let counts: Vec<neuratrade.hill_climb_runner.SymbolBarCount> = Vec.new()
+    for entry in pin.bar_counts {
+        counts.push(neuratrade.hill_climb_runner.SymbolBarCount {
+            symbol: entry.symbol.clone(),
+            bars: entry.bars,
+        })
+    }
+    .Ok((
+        neuratrade.hill_climb_runner.DatasetProvenance {
+            venue: pin.venue,
+            source_timeframe: pin.source_timeframe,
+            panel_timeframe: pin.panel_timeframe,
+            symbols: pin.symbols,
+            first_bar_ms: pin.first_bar_ms,
+            last_bar_ms: pin.last_bar_ms,
+            bar_count_by_symbol: counts,
+            content_hash: pin.content_hash,
+        },
+        panel,
+    ))
+}
+
+// ---------------------------------------------------------------------------
+// Evidence / claim helpers for promotion binding
+// ---------------------------------------------------------------------------
+
+priv fn claim_evidence_hash(claim: neuratrade.hill_climb_runner.ClaimRecord) -> str {
+    let text = "claim|${claim.claim_ref}|${claim.connection_id}|${claim.profile_id}|${claim.candidate_id}|${claim.dataset_hash}|${claim.lineage_generation}|${claim.evidence.keep_guards}|${claim.evidence.claim_bars}|${claim.evidence.walk_forward}|${claim.evidence.holdout}|${claim.evidence.deflated_sharpe_robust}"
+    neuratrade.hill_climb_evidence.hash_content(text)
+}
+
+priv fn load_manifest(home: str, manifest_ref: str) -> Option<neuratrade.hill_climb_promotion.ReadinessManifest> needs { neuratrade.hill_climb_runner.RunnerPorts } {
+    if manifest_ref.is_empty() { return .None }
+    if validate_identifier("manifest_ref", manifest_ref.clone()).is_err() { return .None }
+    let path = "${home}/readiness/${manifest_ref}.json"
+    let text = match neuratrade.hill_climb_runner.RunnerPorts.read_text(path) {
+        .Ok(.Some(text)) => text,
+        .Ok(.None) => return .None,
+        .Err(_) => return .None,
+    }
+    match try std.json.decode<neuratrade.hill_climb_promotion.ReadinessManifest>(text) {
+        .Ok(manifest) => .Some(manifest),
+        .Err(_) => .None,
+    }
+}
+
+priv fn current_policy_revision(home: str, profile_id: str) -> Result<str, neuratrade.hill_climb_runner.HillClimbError> needs { neuratrade.hill_climb_runner.RunnerPorts } {
+    let bundle = profile_bundle(home, profile_id)?
+    .Ok(bundle.policy_revision)
+}
+
+// ---------------------------------------------------------------------------
+// Result projection and event derivation
+// ---------------------------------------------------------------------------
+
+priv fn base_result(session: SessionRecord, run: neuratrade.hill_climb_runner.RunRecord, events: Vec<AcpEvent>) -> AcpResult {
+    let r = run.clone()
+    AcpResult {
+        session_id: session.session_id.clone(),
+        run_id: session.run_id.clone(),
+        connection_id: session.connection_id.clone(),
+        profile_id: session.profile_id.clone(),
+        mode: session.mode,
+        risk_policy_id: session.risk_policy_id.clone(),
+        state: session.state,
+        run_state: r.state,
+        phase: r.phase,
+        budget: r.budget,
+        progress: r.progress,
+        seed: session.seed,
+        dataset_hash: session.dataset.content_hash.clone(),
+        ledger_events: session.ledger_events,
+        promotion_stage: session.promotion_stage,
+        awaiting_approval: session.awaiting_approval,
+        pending_approval_id: match session.pending_approval {
+            .Some(c) => .Some(c.approval_id.clone()),
+            .None => .None,
+        },
+        claim_ref: r.claim_ref.clone(),
+        events: events.clone(),
+    }
+}
+
+priv fn phase_name(phase: neuratrade.hill_climb_runner.Phase) -> str {
+    match phase {
+        .Screen => "screen",
+        .Confirm => "confirm",
+        .WalkForward => "walk_forward",
+        .Holdout => "holdout",
+        .DeflatedSharpe => "deflated_sharpe",
+    }
+}
+
+priv fn verdict_name(verdict: neuratrade.hill_climb_runner.CandidateVerdict) -> str {
+    match verdict {
+        .Kept => "kept",
+        .Rejected => "rejected",
+        .GuardFailed => "guard_failed",
+        .Inconclusive => "inconclusive",
+        .Failed => "failed",
+    }
+}
+
+/// Emits candidate_evaluated events for any ledger records of this run that
+/// have not been published yet, in ledger order. Holdout verdicts are
+/// reported without feeding back any holdout metric values into search.
+priv fn emit_ledger_events(home: str, mut session: SessionRecord, root: str, mut emitted: Vec<AcpEvent>) -> Result<(), neuratrade.hill_climb_runner.HillClimbError> needs { neuratrade.hill_climb_runner.RunnerPorts } {
+    let text = match neuratrade.hill_climb_runner.RunnerPorts.read_text(neuratrade.hill_climb_runner.ledger_path(root)) {
+        .Ok(.Some(text)) => text,
+        .Ok(.None) => return .Ok(()),
+        .Err(_) => return .Ok(()),
+    }
+    let lines = text.split("\n")
+    let seen = 0u64
+    for line in lines {
+        let trimmed = line.trim()
+        if trimmed.is_empty() { continue }
+        let record = match try std.json.decode<neuratrade.hill_climb_runner.LedgerRecord>(trimmed.clone()) {
+            .Ok(record) => record,
+            .Err(_) => continue,
+        }
+        if record.run_id != session.run_id { continue }
+        if seen >= session.ledger_events {
+            let ev = AcpEvent {
+                event: "candidate_evaluated".clone(),
+                candidate_id: .Some(record.candidate_id.clone()),
+                phase: .Some(phase_name(record.phase)),
+                verdict: .Some(verdict_name(record.verdict)),
+                artifact_ref: .Some("ledger://${session.run_id}/${record.candidate_id}"),
+            }
+            let emitted_ev = emit(home, mut session, ev)?
+            emitted.push(emitted_ev)
+        }
+        seen = seen.saturating_add(1u64)
+    }
+    session.ledger_events = seen
+    .Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// Operations
+// ---------------------------------------------------------------------------
+
+priv fn create_session(home: str, raw_args: str) -> AcpOutcome needs { neuratrade.hill_climb_runner.RunnerPorts } {
+    let request = match try std.json.decode<AcpCreateRequest>(raw_args) {
+        .Ok(value) => value,
+        .Err(_) => return failure(OP_SESSION_CREATE, neuratrade.hill_climb_runner.invalid_request("arguments", "session create arguments must be a valid JSON object")),
+    }
+    match validate_identifier("connection_id", request.connection_id.clone()) {
+        .Err(e) => return failure(OP_SESSION_CREATE, e),
+        .Ok(()) => (),
+    }
+    match validate_identifier("profile_id", request.profile_id.clone()) {
+        .Err(e) => return failure(OP_SESSION_CREATE, e),
+        .Ok(()) => (),
+    }
+    if request.risk_policy_id.is_empty() {
+        return failure(OP_SESSION_CREATE, neuratrade.hill_climb_runner.invalid_request("risk_policy_id", "risk_policy_id must be nonempty"))
+    }
+    if request.budget.max_trials == 0u32 {
+        return failure(OP_SESSION_CREATE, neuratrade.hill_climb_runner.invalid_request("budget.max_trials", "max_trials must be positive"))
+    }
+    if request.budget.max_compute_ms == 0u64 {
+        return failure(OP_SESSION_CREATE, neuratrade.hill_climb_runner.invalid_request("budget.max_compute_ms", "max_compute_ms must be positive"))
+    }
+    let limits = neuratrade.hill_climb_runner.OperatorLimits.default()
+    if request.budget.max_trials > limits.max_trials || request.budget.max_compute_ms > limits.max_compute_ms {
+        return failure(OP_SESSION_CREATE, neuratrade.hill_climb_runner.invalid_request("budget", "budget exceeds operator limits"))
+    }
+    let bundle = match profile_bundle(home, request.profile_id.clone()) {
+        .Ok(value) => value,
+        .Err(e) => return failure(OP_SESSION_CREATE, e),
+    }
+    let (dataset, _panel) = match load_dataset(home, request.connection_id.clone(), request.profile_id.clone()) {
+        .Ok(value) => value,
+        .Err(e) => return failure(OP_SESSION_CREATE, e),
+    }
+    let now = neuratrade.hill_climb_runner.RunnerPorts.now_ms()
+    let random = match neuratrade.hill_climb_runner.RunnerPorts.random_u64() {
+        .Ok(value) => value,
+        .Err(e) => return failure(OP_SESSION_CREATE, neuratrade.hill_climb_runner.storage_io_failure(e.message)),
+    }
+    let session_id = match request.session_id.clone() {
+        .Some(value) => value,
+        .None => "sess-${now}-${random}",
+    }
+    match validate_identifier("session_id", session_id.clone()) {
+        .Err(e) => return failure(OP_SESSION_CREATE, e),
+        .Ok(()) => (),
+    }
+    if match load_session(home, session_id.clone()) { .Ok(.Some(_)) => true, _ => false } {
+        return failure(OP_SESSION_CREATE, neuratrade.hill_climb_runner.run_conflict(.None, "session '$session_id' already exists"))
+    }
+    let run_id = "run-${session_id}"
+    let root = store_root(home, request.connection_id.clone(), request.profile_id.clone())
+    let authority = neuratrade.hill_climb_runner.Authority { authorized: true, profile_exists: true }
+    let start_request = neuratrade.hill_climb_runner.HillClimbStartRequest {
+        connection_id: request.connection_id.clone(),
+        profile_id: request.profile_id.clone(),
+        mode: request.mode,
+        budget: request.budget,
+        seed: request.seed,
+    }
+    let started = match neuratrade.hill_climb_runner.start_run(root, start_request, dataset, limits, authority, run_id) {
+        .Ok(result) => result,
+        .Err(e) => return failure(OP_SESSION_CREATE, e),
+    }
+    let .Some(run) = match neuratrade.hill_climb_runner.load_run(root, started.run.run_id.clone()) {
+        .Ok(value) => value,
+        .Err(e) => return failure(OP_SESSION_CREATE, e),
+    } else {
+        return failure(OP_SESSION_CREATE, neuratrade.hill_climb_runner.run_not_found(started.run.run_id.clone()))
+    }
+    let session = SessionRecord {
+        session_id: session_id.clone(),
+        connection_id: request.connection_id.clone(),
+        profile_id: request.profile_id.clone(),
+        mode: request.mode,
+        budget: request.budget,
+        risk_policy_id: request.risk_policy_id.clone(),
+        run_id: started.run.run_id.clone(),
+        seed: started.seed,
+        dataset: started.dataset.clone(),
+        state: .Active,
+        seq: 0u64,
+        policy_revision: bundle.policy_revision.clone(),
+        promotion_stage: bundle.promotion_stage,
+        pending_approval: .None,
+        awaiting_approval: false,
+        ledger_events: 0u64,
+        claimed_event_emitted: false,
+        promotion_revision: 0u64,
+    }
+    let events: Vec<AcpEvent> = Vec.new()
+    let artifact = AcpEvent {
+        event: "artifact_written".clone(),
+        artifact_ref: .Some(started.run.run_id.clone()),
+        kind: .Some("session".clone()),
+        revision: .Some(1u64),
+    }
+    match emit(home, mut session, artifact) {
+        .Ok(ev) => events.push(ev),
+        .Err(e) => return failure(OP_SESSION_CREATE, e),
+    }
+    match save_session(home, session.clone()) {
+        .Ok(()) => (),
+        .Err(e) => return failure(OP_SESSION_CREATE, e),
+    }
+    let result = base_result(session, run, events)
+    let human = "acp session=${result.session_id} run=${result.run_id} state=${session_state_str(result.state)} stage=${neuratrade.hill_climb_promotion.stage_str(result.promotion_stage)} events=${result.events.len()}"
+    success(OP_SESSION_CREATE, result, human)
+}
+
+/// Drives the bound run. `limit` gates a single step to one trial while a
+/// prompt continues to budget exhaustion. Emits ordered events for every new
+/// ledger record, a metric tick, and the paper champion promotion once.
+pub fn drive_bound_session(home: str, session: SessionRecord, run_in: neuratrade.hill_climb_runner.RunRecord, limit: Option<u32>) -> Result<(SessionRecord, neuratrade.hill_climb_runner.RunRecord, Vec<AcpEvent>), neuratrade.hill_climb_runner.HillClimbError> needs { neuratrade.hill_climb_runner.RunnerPorts } {
+    let s = session.clone()
+    let r = run_in.clone()
+    let root = store_root(home, s.connection_id.clone(), s.profile_id.clone())
+    let bundle = profile_bundle(home, s.profile_id.clone())?
+    let (dataset, panel) = load_dataset(home, s.connection_id.clone(), s.profile_id.clone())?
+    if !neuratrade.hill_climb_runner.dataset_pins_compatible(s.dataset.clone(), dataset.clone()) {
+        return .Err(neuratrade.hill_climb_runner.provenance_mismatch("session dataset pins do not match the pinned run inputs"))
+    }
+    if !neuratrade.hill_climb_runner.dataset_pins_compatible(r.dataset.clone(), dataset) {
+        return .Err(neuratrade.hill_climb_runner.provenance_mismatch("run dataset pins do not match the pinned inputs"))
+    }
+    let now = neuratrade.hill_climb_runner.RunnerPorts.now_ms()
+    if r.state == .Paused {
+        neuratrade.hill_climb_runner.resume_run_state(mut r, now)?
+    }
+    let driven = provide { neuratrade.hill_climb_runner.HillClimbEvaluator.Live(panel, neuratrade.hill_climb_eval.EnginePinned {}) } {
+        neuratrade.hill_climb_runner.drive_run_limit(root, r.clone(), bundle.settings, limit)
+    }
+    match driven {
+        .Ok(outcome) => r = outcome.run,
+        .Err(e) => return .Err(e),
+    }
+    let events: Vec<AcpEvent> = Vec.new()
+    emit_ledger_events(home, mut s, root.clone(), mut events)?
+    if r.state == .Running && limit.is_some() {
+        let after = neuratrade.hill_climb_runner.RunnerPorts.now_ms()
+        neuratrade.hill_climb_runner.pause_run_state(mut r, after)?
+        neuratrade.hill_climb_runner.save_run(root.clone(), r.clone())?
+    }
+    let snapshot = neuratrade.hill_climb_runner.snapshot(r.clone(), neuratrade.hill_climb_runner.RunnerPorts.now_ms())
+    let tick = AcpEvent {
+        event: "metric_tick".clone(),
+        phase: match r.phase {
+            .Some(phase) => .Some(phase_name(phase)),
+            .None => .None,
+        },
+        progress: .Some(snapshot.progress),
+    }
+    let ev = emit(home, mut s, tick)?
+    events.push(ev)
+    if r.claim_ref.is_some() && !s.claimed_event_emitted {
+        match neuratrade.hill_climb_runner.load_claim(root)? {
+            .Some(claim) => {
+                let ev = AcpEvent {
+                    event: "champion_promoted_paper".clone(),
+                    claim_ref: .Some(claim.claim_ref.clone()),
+                    lineage_generation: .Some(claim.lineage_generation),
+                }
+                let emitted = emit(home, mut s, ev)?
+                events.push(emitted)
+                let art = AcpEvent {
+                    event: "artifact_written".clone(),
+                    artifact_ref: .Some(claim.claim_ref.clone()),
+                    kind: .Some("claim".clone()),
+                    revision: .Some(claim.revision),
+                }
+                let emitted_art = emit(home, mut s, art)?
+                events.push(emitted_art)
+                s.claimed_event_emitted = true
+            },
+            .None => (),
+        }
+    }
+    .Ok((s, r, events))
+}
+
+priv fn request_promotion(
+    home: str,
+    session_in: SessionRecord,
+    request: AcpPromotionRequest,
+    events_in: Vec<AcpEvent>,
+) -> Result<(SessionRecord, Vec<AcpEvent>, bool), neuratrade.hill_climb_runner.HillClimbError> needs { neuratrade.hill_climb_runner.RunnerPorts } {
+    let s = session_in.clone()
+    let events = events_in.clone()
+    let root = store_root(home, s.connection_id.clone(), s.profile_id.clone())
+    let bundle = profile_bundle(home, s.profile_id.clone())?
+    let claim = match neuratrade.hill_climb_runner.load_claim(root.clone())? {
+        .Some(claim) => claim,
+        .None => return .Err(neuratrade.hill_climb_runner.promotion_blocked("no claimed strategy exists to promote")),
+    }
+    let from_stage = s.promotion_stage
+    let to_stage = request.to_stage
+    let candidate_ref = claim.candidate_id.clone()
+    let cohort_ref = claim.dataset_hash.clone()
+    let evidence_hash = claim_evidence_hash(claim.clone())
+    let evidence_ref = neuratrade.hill_climb_promotion.evidence_ref(claim.claim_ref.clone(), from_stage, to_stage)
+    let current_rev = current_policy_revision(home, s.profile_id.clone())?
+    let manifest = load_manifest(home, request.manifest_ref.clone())
+    let now = neuratrade.hill_climb_runner.RunnerPorts.now_ms()
+    let decision = neuratrade.hill_climb_promotion.evaluate_promotion(
+        request.evidence,
+        bundle.settings.readiness,
+        from_stage,
+        to_stage,
+        manifest,
+        candidate_ref,
+        cohort_ref,
+        now,
+    )
+    if !decision.allowed {
+        let reason_code = if decision.reason.is_empty() { "promotion_blocked".clone() } else { decision.reason.clone() }
+        let gate_id = if decision.failed_gates.is_empty() { reason_code.clone() } else { decision.failed_gates[0].clone() }
+        let ev = AcpEvent {
+            event: "risk_guard_tripped".clone(),
+            gate_id: .Some(gate_id.clone()),
+            tier: .Some(neuratrade.hill_climb_promotion.stage_str(from_stage)),
+            reason_code: .Some(reason_code.clone()),
+        }
+        let emitted = emit(home, mut s, ev)?
+        events.push(emitted)
+        match save_session(home, s.clone()) { .Ok(()) => (), .Err(e) => return .Err(e) }
+        let gates = if decision.failed_gates.is_empty() { [reason_code.clone()].to_vec() } else { decision.failed_gates }
+        return .Err(neuratrade.hill_climb_runner.promotion_blocked_gates("promotion gate blocked: ${reason_code}", gates))
+    }
+    if decision.approval_required {
+        s.policy_revision = current_rev.clone()
+        let approval_id = "appr-${s.session_id}-${s.seq + 1u64}"
+        let challenge = match neuratrade.hill_climb_approval.new_challenge(
+            approval_id.clone(),
+            s.session_id.clone(),
+            s.connection_id.clone(),
+            s.profile_id.clone(),
+            current_rev.clone(),
+            evidence_ref.clone(),
+            evidence_hash.clone(),
+            claim.claim_ref.clone(),
+            from_stage,
+            to_stage,
+            now,
+            APPROVAL_TTL_MS,
+        ) {
+            .Ok(value) => value,
+            .Err(code) => {
+                let gates: Vec<str> = Vec.new()
+                gates.push(code.clone())
+                return .Err(neuratrade.hill_climb_runner.promotion_blocked_gates("cannot create approval challenge", gates))
+            },
+        }
+        let expires = challenge.expires_at_ms
+        s.pending_approval = .Some(challenge)
+        s.awaiting_approval = true
+        let ev = AcpEvent {
+            event: "approval_required".clone(),
+            approval_id: .Some(approval_id),
+            action: .Some("promotion".clone()),
+            from_stage: .Some(neuratrade.hill_climb_promotion.stage_str(from_stage)),
+            to_stage: .Some(neuratrade.hill_climb_promotion.stage_str(to_stage)),
+            claim_ref: .Some(claim.claim_ref.clone()),
+            evidence_ref: .Some(evidence_ref.clone()),
+            expires_at: .Some(expires),
+        }
+        let emitted = emit(home, mut s, ev)?
+        events.push(emitted)
+        match save_session(home, s.clone()) { .Ok(()) => (), .Err(e) => return .Err(e) }
+        return .Ok((s, events, true))
+    }
+    // Non-live stage: gates pass, advance exactly one stage without approval.
+    s.promotion_stage = to_stage
+    s.promotion_revision = s.promotion_revision.saturating_add(1u64)
+    let artifact_ref = neuratrade.hill_climb_promotion.evidence_ref(claim.claim_ref.clone(), from_stage, to_stage)
+    let record = PromotionArtifact {
+        connection_id: s.connection_id.clone(),
+        profile_id: s.profile_id.clone(),
+        claim_ref: claim.claim_ref.clone(),
+        evidence_ref: evidence_ref.clone(),
+        evidence_hash: evidence_hash.clone(),
+        policy_revision: current_rev.clone(),
+        from_stage: from_stage,
+        to_stage: to_stage,
+        approval_id: .None,
+        revision: s.promotion_revision,
+    }
+    let _ = write_promotion_artifact(root, record)?
+    let ev = AcpEvent {
+        event: "artifact_written".clone(),
+        artifact_ref: .Some(artifact_ref),
+        kind: .Some("promotion".clone()),
+        revision: .Some(s.promotion_revision),
+    }
+    let emitted = emit(home, mut s, ev)?
+    events.push(emitted)
+    match save_session(home, s.clone()) { .Ok(()) => (), .Err(e) => return .Err(e) }
+    .Ok((s, events, false))
+}
+
+@derive(std.Json)
+pub struct PromotionArtifact {
+    pub connection_id: str,
+    pub profile_id: str,
+    pub claim_ref: str,
+    pub evidence_ref: str,
+    pub evidence_hash: str,
+    pub policy_revision: str,
+    pub from_stage: neuratrade.hill_climb_promotion.PromotionStage,
+    pub to_stage: neuratrade.hill_climb_promotion.PromotionStage,
+    pub approval_id: Option<str> = .None,
+    pub revision: u64 = 0u64,
+}
+
+priv fn write_promotion_artifact(root: str, record: PromotionArtifact) -> Result<(), neuratrade.hill_climb_runner.HillClimbError> needs { neuratrade.hill_climb_runner.RunnerPorts } {
+    let dir = "${root}/promotion"
+    match neuratrade.hill_climb_runner.RunnerPorts.ensure_dir(dir.clone()) {
+        .Ok(()) => (),
+        .Err(e) => return .Err(neuratrade.hill_climb_runner.storage_io_failure(e.message)),
+    }
+    let path = "${dir}/promotion-${record.revision}.json"
+    match neuratrade.hill_climb_runner.RunnerPorts.write_text(path, std.json.encode(record)) {
+        .Ok(()) => .Ok(()),
+        .Err(e) => .Err(neuratrade.hill_climb_runner.storage_io_failure(e.message)),
+    }
+}
+
+priv fn handle_approval(
+    home: str,
+    session_in: SessionRecord,
+    approval: AcpApprovalRequest,
+    events_in: Vec<AcpEvent>,
+) -> Result<(SessionRecord, Vec<AcpEvent>, bool), neuratrade.hill_climb_runner.HillClimbError> needs { neuratrade.hill_climb_runner.RunnerPorts } {
+    let s = session_in.clone()
+    let events = events_in.clone()
+    let challenge = match s.pending_approval.clone() {
+        .Some(value) => value,
+        .None => return .Err(neuratrade.hill_climb_runner.invalid_request("approval", "no pending approval challenge for this session")),
+    }
+    let decision = match neuratrade.hill_climb_approval.parse_decision(approval.decision.clone()) {
+        .Some(value) => value,
+        .None => return .Err(neuratrade.hill_climb_runner.invalid_request("approval.decision", "decision must be approve or deny")),
+    }
+    let now = neuratrade.hill_climb_runner.RunnerPorts.now_ms()
+    let updated = match neuratrade.hill_climb_approval.apply_decision(challenge, approval.approval_id.clone(), s.session_id.clone(), decision, now) {
+        .Ok(value) => value,
+        .Err(code) => {
+            match save_session(home, s.clone()) { .Ok(()) => (), .Err(e) => return .Err(e) }
+            let gates: Vec<str> = Vec.new()
+            gates.push(code.clone())
+            return .Err(neuratrade.hill_climb_runner.promotion_blocked_gates("approval rejected: ${code}", gates))
+        },
+    }
+    s.pending_approval = .Some(updated.clone())
+    if decision == .Deny {
+        s.awaiting_approval = false
+        let ev = AcpEvent {
+            event: "risk_guard_tripped".clone(),
+            gate_id: .Some("operator_approval".clone()),
+            tier: .Some(neuratrade.hill_climb_promotion.stage_str(updated.from_stage)),
+            reason_code: .Some("approval_denied".clone()),
+        }
+        let emitted = emit(home, mut s, ev)?
+        events.push(emitted)
+        match save_session(home, s.clone()) { .Ok(()) => (), .Err(e) => return .Err(e) }
+        let denied: Vec<str> = Vec.new()
+        denied.push("approval_denied".clone())
+        return .Err(neuratrade.hill_climb_runner.promotion_blocked_gates("operator denied the promotion", denied))
+    }
+    // Recheck the current policy, evidence and state immediately before advancing.
+    let root = store_root(home, s.connection_id.clone(), s.profile_id.clone())
+    let claim = match neuratrade.hill_climb_runner.load_claim(root.clone())? {
+        .Some(claim) => claim,
+        .None => {
+            match save_session(home, s.clone()) { .Ok(()) => (), .Err(e) => return .Err(e) }
+            let missing: Vec<str> = Vec.new()
+            missing.push("evidence_missing".clone())
+            return .Err(neuratrade.hill_climb_runner.promotion_blocked_gates("claimed strategy is no longer current", missing))
+        },
+    }
+    let current_rev = current_policy_revision(home, s.profile_id.clone())?
+    let current_evidence_ref = neuratrade.hill_climb_promotion.evidence_ref(claim.claim_ref.clone(), s.promotion_stage, updated.to_stage)
+    let current_evidence_hash = claim_evidence_hash(claim.clone())
+    let context = neuratrade.hill_climb_approval.ApprovalContext {
+        session_id: s.session_id.clone(),
+        connection_id: s.connection_id.clone(),
+        profile_id: s.profile_id.clone(),
+        policy_revision: current_rev.clone(),
+        evidence_ref: current_evidence_ref,
+        evidence_hash: current_evidence_hash.clone(),
+        claim_ref: claim.claim_ref.clone(),
+        from_stage: s.promotion_stage,
+        to_stage: updated.to_stage,
+    }
+    let consumed = match neuratrade.hill_climb_approval.recheck_and_consume(updated, context, now) {
+        .Ok(value) => value,
+        .Err(code) => {
+            s.pending_approval = .Some(neuratrade.hill_climb_approval.invalidate(s.pending_approval.clone() ?? challenge))
+            s.awaiting_approval = false
+            let ev = AcpEvent {
+                event: "risk_guard_tripped".clone(),
+                gate_id: .Some("operator_approval".clone()),
+                tier: .Some(neuratrade.hill_climb_promotion.stage_str(s.promotion_stage)),
+                reason_code: .Some(code.clone()),
+            }
+            let emitted = emit(home, mut s, ev)?
+            events.push(emitted)
+            match save_session(home, s.clone()) { .Ok(()) => (), .Err(e) => return .Err(e) }
+            let gates: Vec<str> = Vec.new()
+            gates.push(code.clone())
+            return .Err(neuratrade.hill_climb_runner.promotion_blocked_gates("approval could not advance: ${code}", gates))
+        },
+    }
+    s.pending_approval = .Some(consumed.clone())
+    s.awaiting_approval = false
+    s.promotion_stage = consumed.to_stage
+    s.promotion_revision = s.promotion_revision.saturating_add(1u64)
+    let artifact_ref = neuratrade.hill_climb_promotion.evidence_ref(claim.claim_ref.clone(), consumed.from_stage, consumed.to_stage)
+    let record = PromotionArtifact {
+        connection_id: s.connection_id.clone(),
+        profile_id: s.profile_id.clone(),
+        claim_ref: claim.claim_ref.clone(),
+        evidence_ref: consumed.evidence_ref.clone(),
+        evidence_hash: current_evidence_hash,
+        policy_revision: current_rev,
+        from_stage: consumed.from_stage,
+        to_stage: consumed.to_stage,
+        approval_id: .Some(consumed.approval_id.clone()),
+        revision: s.promotion_revision,
+    }
+    let _ = write_promotion_artifact(root, record)?
+    let ev = AcpEvent {
+        event: "artifact_written".clone(),
+        artifact_ref: .Some(artifact_ref),
+        kind: .Some("promotion".clone()),
+        revision: .Some(s.promotion_revision),
+    }
+    let emitted = emit(home, mut s, ev)?
+    events.push(emitted)
+    match save_session(home, s.clone()) { .Ok(()) => (), .Err(e) => return .Err(e) }
+    .Ok((s, events, true))
+}
+
+priv fn require_session(home: str, raw_args: str, op: str, allow_closed: bool) -> Result<(SessionRecord, AcpStepRequest), AcpOutcome> needs { neuratrade.hill_climb_runner.RunnerPorts } {
+    let request = match try std.json.decode<AcpStepRequest>(raw_args) {
+        .Ok(value) => value,
+        .Err(_) => return .Err(failure(op, neuratrade.hill_climb_runner.invalid_request("arguments", "session arguments must be a valid JSON object"))),
+    }
+    match validate_identifier("session_id", request.session_id.clone()) {
+        .Err(e) => return .Err(failure(op, e)),
+        .Ok(()) => (),
+    }
+    let session = match load_session(home, request.session_id.clone()) {
+        .Ok(.Some(value)) => value,
+        .Ok(.None) => return .Err(failure(op, neuratrade.hill_climb_runner.run_not_found(request.session_id.clone()))),
+        .Err(e) => return .Err(failure(op, e)),
+    }
+    if session.state == .Closed && !allow_closed {
+        return .Err(failure(op, neuratrade.hill_climb_runner.invalid_request("session", "session is closed")))
+    }
+    .Ok((session, request))
+}
+
+priv fn drive_op(home: str, raw_args: str, op: str, limit: Option<u32>) -> AcpOutcome needs { neuratrade.hill_climb_runner.RunnerPorts } {
+    let (session, request) = match require_session(home, raw_args, op, false) {
+        .Ok(value) => value,
+        .Err(outcome) => return outcome,
+    }
+    let root = store_root(home, session.connection_id.clone(), session.profile_id.clone())
+    // Approval decision / promotion request are processed apart from driving.
+    if request.approval.is_some() || request.promotion.is_some() {
+        if session.state == .Cancelled {
+            return failure(op, neuratrade.hill_climb_runner.invalid_request("session", "session is cancelled; resume before promoting"))
+        }
+        let current = session.clone()
+        let event_list: Vec<AcpEvent> = Vec.new()
+        let changed = false
+        match request.approval.clone() {
+            .Some(approval) => {
+                match handle_approval(home, current.clone(), approval, event_list.clone()) {
+                    .Ok((next, list, _)) => {
+                        current = next
+                        event_list = list
+                        changed = true
+                    },
+                    .Err(e) => return failure(op, e),
+                }
+            },
+            .None => {
+                match request.promotion.clone() {
+                    .Some(promotion) => {
+                        match request_promotion(home, current.clone(), promotion, event_list.clone()) {
+                            .Ok((next, list, _)) => {
+                                current = next
+                                event_list = list
+                                changed = true
+                            },
+                            .Err(e) => return failure(op, e),
+                        }
+                    },
+                    .None => (),
+                }
+            },
+        }
+        if changed {
+            let run = match neuratrade.hill_climb_runner.load_run(root, current.run_id.clone()) {
+                .Ok(.Some(run)) => run,
+                .Ok(.None) => return failure(op, neuratrade.hill_climb_runner.run_not_found(current.run_id.clone())),
+                .Err(e) => return failure(op, e),
+            }
+            let result = base_result(current, run, event_list)
+            let human = "acp session=${result.session_id} state=${session_state_str(result.state)} awaiting_approval=${result.awaiting_approval} stage=${neuratrade.hill_climb_promotion.stage_str(result.promotion_stage)} events=${result.events.len()}"
+            return success(op, result, human)
+        }
+    }
+    if session.state == .Cancelled {
+        return failure(op, neuratrade.hill_climb_runner.invalid_request("session", "session is cancelled; call session.resume first"))
+    }
+    if session.awaiting_approval {
+        return failure(op, neuratrade.hill_climb_runner.promotion_blocked("session is awaiting operator approval for a live promotion"))
+    }
+    match validate_identifier("session_id", request.session_id.clone()) {
+        .Err(e) => return failure(op, e),
+        .Ok(()) => (),
+    }
+    let run = match neuratrade.hill_climb_runner.load_run(root, session.run_id.clone()) {
+        .Ok(.Some(run)) => run,
+        .Ok(.None) => return failure(op, neuratrade.hill_climb_runner.run_not_found(session.run_id.clone())),
+        .Err(e) => return failure(op, e),
+    }
+    if run.state.is_terminal() {
+        let result = base_result(session, run, Vec.new<AcpEvent>())
+        let human = "acp session=${result.session_id} run is terminal; not restarted"
+        return success(op, result, human)
+    }
+    match drive_bound_session(home, session.clone(), run.clone(), limit) {
+        .Ok((next_session, next_run, events)) => {
+            session = next_session
+            match save_session(home, session.clone()) {
+                .Ok(()) => (),
+                .Err(e) => return failure(op, e),
+            }
+            let result = base_result(session, next_run, events)
+            let human = "acp session=${result.session_id} run=${result.run_id} state=${session_state_str(result.state)} trials=${result.progress.trials_started}/${result.budget.max_trials} events=${result.events.len()}"
+            success(op, result, human)
+        },
+        .Err(e) => failure(op, e),
+    }
+}
+
+priv fn cancel_session(home: str, raw_args: str) -> AcpOutcome needs { neuratrade.hill_climb_runner.RunnerPorts } {
+    let (session, _request) = match require_session(home, raw_args, OP_SESSION_CANCEL, false) {
+        .Ok(value) => value,
+        .Err(outcome) => return outcome,
+    }
+    let root = store_root(home, session.connection_id.clone(), session.profile_id.clone())
+    if session.state != .Cancelled {
+        match session.pending_approval.clone() {
+            .Some(challenge) => {
+                session.pending_approval = .Some(neuratrade.hill_climb_approval.invalidate(challenge))
+            },
+            .None => (),
+        }
+        session.awaiting_approval = false
+        let run = match neuratrade.hill_climb_runner.load_run(root.clone(), session.run_id.clone()) {
+            .Ok(.Some(run)) => run,
+            .Ok(.None) => return failure(OP_SESSION_CANCEL, neuratrade.hill_climb_runner.run_not_found(session.run_id.clone())),
+            .Err(e) => return failure(OP_SESSION_CANCEL, e),
+        }
+        let paused = run.clone()
+        let now = neuratrade.hill_climb_runner.RunnerPorts.now_ms()
+        match paused.state {
+            .Running | .Queued => {
+                match neuratrade.hill_climb_runner.pause_run_state(mut paused, now) {
+                    .Ok(()) => (),
+                    .Err(e) => return failure(OP_SESSION_CANCEL, e),
+                }
+                match neuratrade.hill_climb_runner.save_run(root.clone(), paused) {
+                    .Ok(()) => (),
+                    .Err(e) => return failure(OP_SESSION_CANCEL, e),
+                }
+            },
+            _ => (),
+        }
+        session.state = .Cancelled
+        let events: Vec<AcpEvent> = Vec.new()
+        let checkpoint = AcpEvent {
+            event: "artifact_written".clone(),
+            artifact_ref: .Some(session.run_id.clone()),
+            kind: .Some("checkpoint".clone()),
+            revision: .Some(session.seq + 1u64),
+        }
+        match emit(home, mut session, checkpoint) {
+            .Ok(ev) => events.push(ev),
+            .Err(e) => return failure(OP_SESSION_CANCEL, e),
+        }
+        match save_session(home, session.clone()) {
+            .Ok(()) => (),
+            .Err(e) => return failure(OP_SESSION_CANCEL, e),
+        }
+        let run_after = match neuratrade.hill_climb_runner.load_run(root, session.run_id.clone()) {
+            .Ok(.Some(r)) => r,
+            .Ok(.None) => paused,
+            .Err(e) => return failure(OP_SESSION_CANCEL, e),
+        }
+        let result = base_result(session, run_after, events)
+        let human = "acp session=${result.session_id} state=${session_state_str(result.state)} checkpointed run_state=${run_state_name(result.run_state)}"
+        return success(OP_SESSION_CANCEL, result, human)
+    }
+    let run = match neuratrade.hill_climb_runner.load_run(root, session.run_id.clone()) {
+        .Ok(.Some(r)) => r,
+        .Ok(.None) => return failure(OP_SESSION_CANCEL, neuratrade.hill_climb_runner.run_not_found(session.run_id.clone())),
+        .Err(e) => return failure(OP_SESSION_CANCEL, e),
+    }
+    let result = base_result(session, run, Vec.new<AcpEvent>())
+    success(OP_SESSION_CANCEL, result, "acp session cancelled (idempotent)")
+}
+
+priv fn resume_session(home: str, raw_args: str) -> AcpOutcome needs { neuratrade.hill_climb_runner.RunnerPorts } {
+    let (session, _request) = match require_session(home, raw_args, OP_SESSION_RESUME, false) {
+        .Ok(value) => value,
+        .Err(outcome) => return outcome,
+    }
+    let root = store_root(home, session.connection_id.clone(), session.profile_id.clone())
+    let run = match neuratrade.hill_climb_runner.load_run(root.clone(), session.run_id.clone()) {
+        .Ok(.Some(run)) => run,
+        .Ok(.None) => return failure(OP_SESSION_RESUME, neuratrade.hill_climb_runner.run_not_found(session.run_id.clone())),
+        .Err(e) => return failure(OP_SESSION_RESUME, e),
+    }
+    if run.state.is_terminal() {
+        return failure(OP_SESSION_RESUME, neuratrade.hill_climb_runner.run_conflict(.Some(run.run_id.clone()), "a terminal run cannot be restarted"))
+    }
+    // Verify the pinned dataset still matches the session pins and run pins.
+    let (dataset, _panel) = match load_dataset(home, session.connection_id.clone(), session.profile_id.clone()) {
+        .Ok(value) => value,
+        .Err(e) => return failure(OP_SESSION_RESUME, e),
+    }
+    if !neuratrade.hill_climb_runner.dataset_pins_compatible(session.dataset.clone(), dataset.clone())
+        || !neuratrade.hill_climb_runner.dataset_pins_compatible(run.dataset.clone(), dataset) {
+        return failure(OP_SESSION_RESUME, neuratrade.hill_climb_runner.provenance_mismatch("resume pins do not match the session's pinned inputs"))
+    }
+    let resumed = run.clone()
+    let now = neuratrade.hill_climb_runner.RunnerPorts.now_ms()
+    if resumed.state == .Paused {
+        match neuratrade.hill_climb_runner.resume_run_state(mut resumed, now) {
+            .Ok(()) => (),
+            .Err(e) => return failure(OP_SESSION_RESUME, e),
+        }
+        match neuratrade.hill_climb_runner.save_run(root.clone(), resumed.clone()) {
+            .Ok(()) => (),
+            .Err(e) => return failure(OP_SESSION_RESUME, e),
+        }
+    }
+    session.state = .Active
+    let events: Vec<AcpEvent> = Vec.new()
+    let ev = AcpEvent {
+        event: "artifact_written".clone(),
+        artifact_ref: .Some(session.run_id.clone()),
+        kind: .Some("resume".clone()),
+        revision: .Some(session.seq + 1u64),
+    }
+    match emit(home, mut session, ev) {
+        .Ok(emitted) => events.push(emitted),
+        .Err(e) => return failure(OP_SESSION_RESUME, e),
+    }
+    match save_session(home, session.clone()) {
+        .Ok(()) => (),
+        .Err(e) => return failure(OP_SESSION_RESUME, e),
+    }
+    let result = base_result(session, resumed, events)
+    let human = "acp session=${result.session_id} state=${session_state_str(result.state)} resumed trials=${result.progress.trials_started}/${result.budget.max_trials}"
+    success(OP_SESSION_RESUME, result, human)
+}
+
+priv fn close_session(home: str, raw_args: str) -> AcpOutcome needs { neuratrade.hill_climb_runner.RunnerPorts } {
+    let (session, _request) = match require_session(home, raw_args, OP_SESSION_CLOSE, true) {
+        .Ok(value) => value,
+        .Err(outcome) => return outcome,
+    }
+    let root = store_root(home, session.connection_id.clone(), session.profile_id.clone())
+    if session.state != .Closed {
+        match session.pending_approval.clone() {
+            .Some(challenge) => {
+                session.pending_approval = .Some(neuratrade.hill_climb_approval.invalidate(challenge))
+            },
+            .None => (),
+        }
+        session.awaiting_approval = false
+        let run = match neuratrade.hill_climb_runner.load_run(root.clone(), session.run_id.clone()) {
+            .Ok(.Some(run)) => run,
+            .Ok(.None) => return failure(OP_SESSION_CLOSE, neuratrade.hill_climb_runner.run_not_found(session.run_id.clone())),
+            .Err(e) => return failure(OP_SESSION_CLOSE, e),
+        }
+        let quiesced = run.clone()
+        if quiesced.state == .Running || quiesced.state == .Queued {
+            let now = neuratrade.hill_climb_runner.RunnerPorts.now_ms()
+            match neuratrade.hill_climb_runner.pause_run_state(mut quiesced, now) {
+                .Ok(()) => (),
+                .Err(e) => return failure(OP_SESSION_CLOSE, e),
+            }
+            match neuratrade.hill_climb_runner.save_run(root.clone(), quiesced.clone()) {
+                .Ok(()) => (),
+                .Err(e) => return failure(OP_SESSION_CLOSE, e),
+            }
+        }
+        session.state = .Closed
+        let events: Vec<AcpEvent> = Vec.new()
+        let ev = AcpEvent {
+            event: "artifact_written".clone(),
+            artifact_ref: .Some(session.session_id.clone()),
+            kind: .Some("session_closed".clone()),
+            revision: .Some(session.seq + 1u64),
+        }
+        match emit(home, mut session, ev) {
+            .Ok(emitted) => events.push(emitted),
+            .Err(e) => return failure(OP_SESSION_CLOSE, e),
+        }
+        match save_session(home, session.clone()) {
+            .Ok(()) => (),
+            .Err(e) => return failure(OP_SESSION_CLOSE, e),
+        }
+        let result = base_result(session, quiesced, events)
+        let human = "acp session=${result.session_id} state=${session_state_str(result.state)} closed"
+        return success(OP_SESSION_CLOSE, result, human)
+    }
+    let run = match neuratrade.hill_climb_runner.load_run(root, session.run_id.clone()) {
+        .Ok(.Some(r)) => r,
+        .Ok(.None) => return failure(OP_SESSION_CLOSE, neuratrade.hill_climb_runner.run_not_found(session.run_id.clone())),
+        .Err(e) => return failure(OP_SESSION_CLOSE, e),
+    }
+    let result = base_result(session, run, Vec.new<AcpEvent>())
+    success(OP_SESSION_CLOSE, result, "acp session closed (idempotent)")
+}
+
+pub fn execute_acp_ports(home: str, op: str, raw_args: str) -> AcpOutcome needs { neuratrade.hill_climb_runner.RunnerPorts } {
+    if op == OP_SESSION_CREATE { return create_session(home, raw_args) }
+    if op == OP_SESSION_PROMPT { return drive_op(home, raw_args, OP_SESSION_PROMPT, .None) }
+    if op == OP_SESSION_STEP { return drive_op(home, raw_args, OP_SESSION_STEP, .Some(1u32)) }
+    if op == OP_SESSION_CANCEL { return cancel_session(home, raw_args) }
+    if op == OP_SESSION_RESUME { return resume_session(home, raw_args) }
+    if op == OP_SESSION_CLOSE { return close_session(home, raw_args) }
+    failure(op, neuratrade.hill_climb_runner.invalid_request("op", "unknown acp operation '$op'"))
+}
+
+pub fn execute_acp(home: str, op: str, raw_args: str) -> AcpOutcome needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
+    provide { neuratrade.hill_climb_runner.RunnerPorts.Live } {
+        execute_acp_ports(home, op, raw_args)
+    }
+}

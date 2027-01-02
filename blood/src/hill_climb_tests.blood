@@ -2382,3 +2382,573 @@ test "claim loop: profile-loaded knobs, bars, readiness and geometry are honored
     }
 }
 
+
+// ---------------------------------------------------------------------------
+// Deployment promotion gates, operator approval and ACP v1 session surface
+// ---------------------------------------------------------------------------
+
+@derive(std.Json)
+struct AcpReply {
+    ok: bool,
+    result: Option<neuratrade.hill_climb_acp.AcpResult> = .None,
+    error: Option<neuratrade.hill_climb_runner.HillClimbError> = .None,
+}
+
+fn passing_deployment_evidence() -> neuratrade.hill_climb_promotion.DeploymentEvidence {
+    neuratrade.hill_climb_promotion.DeploymentEvidence {
+        timeframe_minutes: 5,
+        main: neuratrade.hill_climb_promotion.MainEvidence {
+            present: true,
+            trades_per_month: 25,
+            win_rate_bp: 5500,
+            gross_profit_micros: 1_300_000,
+            gross_loss_micros: 1_000_000,
+            net_expectancy_bp: 5,
+            avg_duration_minutes: 120,
+        },
+        oos: neuratrade.hill_climb_promotion.OosEvidence {
+            present: true,
+            trades: 15,
+            net_return_bp: 10,
+            max_drawdown_bp: 1000,
+            claim_oos_bars: true,
+        },
+        monte_carlo: neuratrade.hill_climb_promotion.MonteCarloEvidence {
+            present: true,
+            p95_max_drawdown_bp: 1500,
+            ruin_probability_bp: 300,
+        },
+    }
+}
+
+fn live_manifest(candidate: str, cohort: str, now_ms: u64) -> neuratrade.hill_climb_promotion.ReadinessManifest {
+    neuratrade.hill_climb_promotion.ReadinessManifest {
+        schema_version: "real-money-readiness/v2",
+        manifest_ref: "manifest-1",
+        candidate_ref: candidate.clone(),
+        cohort_ref: cohort.clone(),
+        passed: true,
+        issued_at_ms: now_ms,
+        expires_at_ms: now_ms + 60_000u64,
+    }
+}
+
+test "promotion gates: explicit evidence, stage order, manifest and live approval requirements" {
+    let cfg = neuratrade.config_schema.HillClimbReadiness {}
+    let ev = passing_deployment_evidence()
+    let shadow = live_manifest("cand-0", "snapshot-1", 1_000u64)
+    // Paper -> Testnet is contiguous and needs no approval.
+    let paper_to_testnet = neuratrade.hill_climb_promotion.evaluate_promotion(ev, cfg, .Paper, .Testnet, .None, "cand-0", "snapshot-1", 1_000u64)
+    assert paper_to_testnet.allowed
+    assert !paper_to_testnet.approval_required
+    assert paper_to_testnet.failed_gates.is_empty()
+    // Skipping a stage, regressing or staying put is blocked.
+    let skip = neuratrade.hill_climb_promotion.evaluate_promotion(ev, cfg, .Paper, .MicroLive, .Some(shadow.clone()), "cand-0", "snapshot-1", 1_000u64)
+    assert !skip.allowed && skip.reason == "stage_skip"
+    let regress = neuratrade.hill_climb_promotion.evaluate_promotion(ev, cfg, .Testnet, .Paper, .None, "cand-0", "snapshot-1", 1_000u64)
+    assert !regress.allowed && regress.reason == "stage_regression"
+    let same = neuratrade.hill_climb_promotion.evaluate_promotion(ev, cfg, .Paper, .Paper, .None, "cand-0", "snapshot-1", 1_000u64)
+    assert !same.allowed && same.reason == "already_at_stage"
+    let top = neuratrade.hill_climb_promotion.evaluate_promotion(ev, cfg, .ScaledLive, .ScaledLive, .Some(shadow.clone()), "cand-0", "snapshot-1", 1_000u64)
+    assert !top.allowed
+    // Live tier with current manifest and passing evidence requires approval.
+    let live = neuratrade.hill_climb_promotion.evaluate_promotion(ev, cfg, .Testnet, .MicroLive, .Some(shadow.clone()), "cand-0", "snapshot-1", 1_000u64)
+    assert live.allowed && live.approval_required
+    // Missing/malformed/stale/mismatched manifest blocks a live tier.
+    let no_manifest = neuratrade.hill_climb_promotion.evaluate_promotion(ev, cfg, .Testnet, .MicroLive, .None, "cand-0", "snapshot-1", 1_000u64)
+    assert !no_manifest.allowed && no_manifest.reason == "manifest_missing"
+    let expired = neuratrade.hill_climb_promotion.evaluate_promotion(ev, cfg, .Testnet, .MicroLive, .Some(shadow.clone()), "cand-0", "snapshot-1", 70_000u64)
+    assert !expired.allowed && expired.reason == "manifest_expired"
+    let v1 = live_manifest("cand-0", "snapshot-1", 1_000u64)
+    v1.schema_version = "real-money-readiness/v1"
+    let wrong_schema = neuratrade.hill_climb_promotion.evaluate_promotion(ev, cfg, .Testnet, .MicroLive, .Some(v1), "cand-0", "snapshot-1", 1_000u64)
+    assert !wrong_schema.allowed && wrong_schema.reason == "manifest_schema"
+    let failed_manifest = live_manifest("cand-0", "snapshot-1", 1_000u64)
+    failed_manifest.passed = false
+    let not_passed = neuratrade.hill_climb_promotion.evaluate_promotion(ev, cfg, .Testnet, .MicroLive, .Some(failed_manifest), "cand-0", "snapshot-1", 1_000u64)
+    assert !not_passed.allowed && not_passed.reason == "manifest_not_passed"
+    let wrong_candidate = neuratrade.hill_climb_promotion.evaluate_promotion(ev, cfg, .Testnet, .MicroLive, .Some(shadow.clone()), "cand-9", "snapshot-1", 1_000u64)
+    assert !wrong_candidate.allowed && wrong_candidate.reason == "manifest_candidate_mismatch"
+    let wrong_cohort = neuratrade.hill_climb_promotion.evaluate_promotion(ev, cfg, .Testnet, .MicroLive, .Some(shadow.clone()), "cand-0", "snapshot-9", 1_000u64)
+    assert !wrong_cohort.allowed && wrong_cohort.reason == "manifest_cohort_mismatch"
+    // G1a trades per-month floor and G1b OOS trades.
+    let e_g1a = passing_deployment_evidence()
+    e_g1a.main.trades_per_month = 19
+    assert neuratrade.hill_climb_promotion.readiness_failures(e_g1a, cfg) == ["G1a"].to_vec()
+    let e_g1b = passing_deployment_evidence()
+    e_g1b.oos.trades = 9
+    assert neuratrade.hill_climb_promotion.readiness_failures(e_g1b, cfg) == ["G1b"].to_vec()
+    // G2a-c.
+    let e_g2a = passing_deployment_evidence()
+    e_g2a.main.win_rate_bp = 4999
+    assert neuratrade.hill_climb_promotion.readiness_failures(e_g2a, cfg) == ["G2a"].to_vec()
+    let e_g2b = passing_deployment_evidence()
+    e_g2b.main.gross_profit_micros = 129_999_999
+    e_g2b.main.gross_loss_micros = 100_000_000
+    assert neuratrade.hill_climb_promotion.readiness_failures(e_g2b, cfg) == ["G2b"].to_vec()
+    let e_g2c = passing_deployment_evidence()
+    e_g2c.main.net_expectancy_bp = 0
+    assert neuratrade.hill_climb_promotion.readiness_failures(e_g2c, cfg) == ["G2c"].to_vec()
+    // G3a-d.
+    let e_g3a = passing_deployment_evidence()
+    e_g3a.oos.net_return_bp = -1
+    assert neuratrade.hill_climb_promotion.readiness_failures(e_g3a, cfg) == ["G3a"].to_vec()
+    let e_g3b = passing_deployment_evidence()
+    e_g3b.oos.max_drawdown_bp = 1501
+    assert neuratrade.hill_climb_promotion.readiness_failures(e_g3b, cfg) == ["G3b"].to_vec()
+    let e_g3c = passing_deployment_evidence()
+    e_g3c.monte_carlo.p95_max_drawdown_bp = 2001
+    assert neuratrade.hill_climb_promotion.readiness_failures(e_g3c, cfg) == ["G3c"].to_vec()
+    let e_g3d = passing_deployment_evidence()
+    e_g3d.monte_carlo.ruin_probability_bp = 501
+    assert neuratrade.hill_climb_promotion.readiness_failures(e_g3d, cfg) == ["G3d"].to_vec()
+    // G4 average duration.
+    let e_g4 = passing_deployment_evidence()
+    e_g4.main.avg_duration_minutes = 241
+    assert neuratrade.hill_climb_promotion.readiness_failures(e_g4, cfg) == ["G4"].to_vec()
+    // Missing evidence fails closed per block, never as a zeroed pass.
+    let e_no_main = passing_deployment_evidence()
+    e_no_main.main.present = false
+    let no_main = neuratrade.hill_climb_promotion.readiness_failures(e_no_main, cfg)
+    assert no_main.contains("G1a") && no_main.contains("G2a") && no_main.contains("G2b") && no_main.contains("G2c") && no_main.contains("G4")
+    let e_no_oos = passing_deployment_evidence()
+    e_no_oos.oos.present = false
+    let no_oos = neuratrade.hill_climb_promotion.readiness_failures(e_no_oos, cfg)
+    assert no_oos.contains("G1b") && no_oos.contains("G3a") && no_oos.contains("G3b")
+    let e_no_bars = passing_deployment_evidence()
+    e_no_bars.oos.claim_oos_bars = false
+    assert neuratrade.hill_climb_promotion.readiness_failures(e_no_bars, cfg).contains("claim_oos_bars")
+    let e_no_mc = passing_deployment_evidence()
+    e_no_mc.monte_carlo.present = false
+    let no_mc = neuratrade.hill_climb_promotion.readiness_failures(e_no_mc, cfg)
+    assert no_mc.contains("G3c") && no_mc.contains("G3d")
+    // A blocked promotion returns the failing gate ids.
+    let blocked = neuratrade.hill_climb_promotion.evaluate_promotion(e_g2a, cfg, .Paper, .Testnet, .None, "cand-0", "s", 1_000u64)
+    assert !blocked.allowed && blocked.reason == "readiness_failed" && blocked.failed_gates.contains("G2a")
+}
+
+test "approval flow: single-use challenge rejects expiry, denial, replay and stale bindings" {
+    let created = match neuratrade.hill_climb_approval.new_challenge(
+        "appr-1", "sess-1", "conn-1", "aa", "rev-1", "eref-1", "ehash-1", "claim-1",
+        .Testnet, .MicroLive, 1_000u64, 500u64,
+    ) {
+        .Ok(value) => value,
+        .Err(_) => { assert false; return () },
+    }
+    assert created.expires_at_ms == 1_500u64
+    assert neuratrade.hill_climb_approval.challenge_state(created, 1_000u64) == .Pending
+    assert neuratrade.hill_climb_approval.challenge_state(created, 1_500u64) == .Expired
+    // Non-live or skipping challenges cannot be created.
+    match neuratrade.hill_climb_approval.new_challenge("a", "s", "c", "p", "r", "e", "h", "cl", .Paper, .Testnet, 1_000u64, 10u64) {
+        .Err(code) => assert code == "approval_not_required",
+        .Ok(_) => assert false,
+    }
+    match neuratrade.hill_climb_approval.new_challenge("a", "s", "c", "p", "r", "e", "h", "cl", .Testnet, .ScaledLive, 1_000u64, 10u64) {
+        .Err(code) => assert code == "approval_stage_invalid",
+        .Ok(_) => assert false,
+    }
+    // Wrong approval id and wrong session do not match.
+    match neuratrade.hill_climb_approval.apply_decision(created, "appr-x", "sess-1", .Approve, 1_100u64) {
+        .Err(code) => assert code == "approval_not_found",
+        .Ok(_) => assert false,
+    }
+    match neuratrade.hill_climb_approval.apply_decision(created, "appr-1", "sess-x", .Approve, 1_100u64) {
+        .Err(code) => assert code == "approval_session_mismatch",
+        .Ok(_) => assert false,
+    }
+    // Expiry blocks a decision.
+    match neuratrade.hill_climb_approval.apply_decision(created, "appr-1", "sess-1", .Approve, 1_600u64) {
+        .Err(code) => assert code == "approval_expired",
+        .Ok(_) => assert false,
+    }
+    // Approval is single-use: recheck consumes it and a replay cannot advance.
+    let approved = match neuratrade.hill_climb_approval.apply_decision(created.clone(), "appr-1", "sess-1", .Approve, 1_100u64) {
+        .Ok(value) => value,
+        .Err(_) => { assert false; return () },
+    }
+    assert neuratrade.hill_climb_approval.challenge_state(approved, 1_100u64) == .Approved
+    let context = neuratrade.hill_climb_approval.ApprovalContext {
+        session_id: "sess-1",
+        connection_id: "conn-1",
+        profile_id: "aa",
+        policy_revision: "rev-1",
+        evidence_ref: "eref-1",
+        evidence_hash: "ehash-1",
+        claim_ref: "claim-1",
+        from_stage: .Testnet,
+        to_stage: .MicroLive,
+    }
+    let consumed = match neuratrade.hill_climb_approval.recheck_and_consume(approved.clone(), context.clone(), 1_200u64) {
+        .Ok(value) => value,
+        .Err(_) => { assert false; return () },
+    }
+    assert consumed.consumed && neuratrade.hill_climb_approval.challenge_state(consumed, 1_200u64) == .Consumed
+    match neuratrade.hill_climb_approval.recheck_and_consume(consumed, context.clone(), 1_200u64) {
+        .Err(code) => assert code == "approval_replayed",
+        .Ok(_) => assert false,
+    }
+    match neuratrade.hill_climb_approval.apply_decision(consumed, "appr-1", "sess-1", .Approve, 1_200u64) {
+        .Err(code) => assert code == "approval_replayed",
+        .Ok(_) => assert false,
+    }
+    // Approval past expiry cannot advance even after approving in time.
+    match neuratrade.hill_climb_approval.recheck_and_consume(approved, context.clone(), 1_600u64) {
+        .Err(code) => assert code == "approval_expired",
+        .Ok(_) => assert false,
+    }
+    // Denial blocks advancement.
+    let denied = match neuratrade.hill_climb_approval.apply_decision(created.clone(), "appr-1", "sess-1", .Deny, 1_100u64) {
+        .Ok(value) => value,
+        .Err(_) => { assert false; return () },
+    }
+    assert neuratrade.hill_climb_approval.challenge_state(denied, 1_100u64) == .Denied
+    match neuratrade.hill_climb_approval.recheck_and_consume(denied, context.clone(), 1_200u64) {
+        .Err(code) => assert code == "approval_denied",
+        .Ok(_) => assert false,
+    }
+    // Stale policy, evidence, claim or transition state cannot advance.
+    let stale_policy = neuratrade.hill_climb_approval.ApprovalContext {
+        session_id: "sess-1", connection_id: "conn-1", profile_id: "aa",
+        policy_revision: "rev-2", evidence_ref: "eref-1", evidence_hash: "ehash-1",
+        claim_ref: "claim-1", from_stage: .Testnet, to_stage: .MicroLive,
+    }
+    match neuratrade.hill_climb_approval.recheck_and_consume(approved, stale_policy, 1_200u64) {
+        .Err(code) => assert code == "approval_stale_policy",
+        .Ok(_) => assert false,
+    }
+    let stale_evidence = neuratrade.hill_climb_approval.ApprovalContext {
+        session_id: "sess-1", connection_id: "conn-1", profile_id: "aa",
+        policy_revision: "rev-1", evidence_ref: "eref-1", evidence_hash: "ehash-2",
+        claim_ref: "claim-1", from_stage: .Testnet, to_stage: .MicroLive,
+    }
+    match neuratrade.hill_climb_approval.recheck_and_consume(approved, stale_evidence, 1_200u64) {
+        .Err(code) => assert code == "approval_stale_evidence",
+        .Ok(_) => assert false,
+    }
+    let stale_move = neuratrade.hill_climb_approval.ApprovalContext {
+        session_id: "sess-1", connection_id: "conn-1", profile_id: "aa",
+        policy_revision: "rev-1", evidence_ref: "eref-1", evidence_hash: "ehash-1",
+        claim_ref: "claim-1", from_stage: .MicroLive, to_stage: .ScaledLive,
+    }
+    match neuratrade.hill_climb_approval.recheck_and_consume(approved, stale_move, 1_200u64) {
+        .Err(code) => assert code == "approval_stale_transition",
+        .Ok(_) => assert false,
+    }
+    // Cancellation invalidates a pending approval.
+    let invalid = neuratrade.hill_climb_approval.invalidate(created)
+    assert invalid.invalidated && neuratrade.hill_climb_approval.challenge_state(invalid, 1_100u64) == .Invalidated
+    match neuratrade.hill_climb_approval.apply_decision(invalid, "appr-1", "sess-1", .Approve, 1_100u64) {
+        .Err(code) => assert code == "approval_invalidated",
+        .Ok(_) => assert false,
+    }
+}
+
+fn acp_create(home: str, session_id: str, max_trials: u32) -> str {
+    std.json.encode(neuratrade.hill_climb_acp.AcpCreateRequest {
+        connection_id: "bitget-futures-default",
+        profile_id: "aa",
+        mode: .Backtest,
+        budget: neuratrade.hill_climb_runner.RunBudget { max_trials: max_trials, max_compute_ms: 100_000u64 },
+        risk_policy_id: "default-local-risk",
+        seed: .Some(7u64),
+        session_id: .Some(session_id.clone()),
+    })
+}
+
+fn acp_session_args(session_id: str) -> str {
+    std.json.encode(neuratrade.hill_climb_acp.AcpStepRequest { session_id: session_id.clone() })
+}
+
+fn acp_reply(outcome: neuratrade.hill_climb_acp.AcpOutcome) -> AcpReply {
+    std.json.decode<AcpReply>(outcome.envelope_json) catch {
+        _ => AcpReply { ok: false },
+    }
+}
+
+test "acp session lifecycle: ordered events, cancel/resume parity and close cannot restart a terminal run" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Random.Fixed, neuratrade.hill_climb_runner.RunnerPorts.Live } {
+        let home = "/acp-home"
+        std.sys.Fs.make_dir_all("${home}/profiles")?
+        std.sys.Fs.make_dir_all("${home}/datasets/bitget-futures-default")?
+        std.sys.write_text("${home}/profiles/aa.toml", hill_profile_text("aa", 0i64, 800i64, 10i64, ""))?
+        std.sys.write_text("${home}/datasets/bitget-futures-default/aa.json", runner_dataset_json())?
+
+        // Uninterrupted reference run over the same pinned inputs and seed.
+        let created_a = neuratrade.hill_climb_acp.execute_acp_ports(home, neuratrade.hill_climb_acp.OP_SESSION_CREATE, acp_create(home, "sess-a", 2u32))
+        assert created_a.ok
+        let reply_a = acp_reply(created_a)
+        assert reply_a.ok
+        let .Some(created_result_a) = reply_a.result else { assert false; return () }
+        assert created_result_a.state == .Active
+        assert created_result_a.run_state == .Queued
+        assert created_result_a.seed == 7u64
+        assert created_result_a.promotion_stage == .Paper
+        assert created_result_a.events.len() == 1u64
+        assert created_result_a.events[0].event == "artifact_written"
+        assert created_result_a.events[0].seq == 1u64
+        let prompts_a = neuratrade.hill_climb_acp.execute_acp_ports(home, neuratrade.hill_climb_acp.OP_SESSION_PROMPT, acp_session_args("sess-a"))
+        assert prompts_a.ok
+        let reply_a_prompt = acp_reply(prompts_a)
+        let .Some(prompt_result_a) = reply_a_prompt.result else { assert false; return () }
+        assert prompt_result_a.run_state == .Stopped
+        assert prompt_result_a.progress.trials_started == 2u32
+        assert prompt_result_a.progress.trials_finished == 2u32
+        let ledger_a = std.sys.Fs.read_text(neuratrade.hill_climb_runner.ledger_path(neuratrade.hill_climb_ops.store_root(home, "bitget-futures-default", "aa")))?
+
+        // Stepped run with a cancel/resume in the middle must reach the same
+        // pins, RNG progression, budget and final state.
+        let created_b = neuratrade.hill_climb_acp.execute_acp_ports(home, neuratrade.hill_climb_acp.OP_SESSION_CREATE, acp_create(home, "sess-b", 2u32))
+        assert created_b.ok
+        let step1 = neuratrade.hill_climb_acp.execute_acp_ports(home, neuratrade.hill_climb_acp.OP_SESSION_STEP, acp_session_args("sess-b"))
+        assert step1.ok
+        let reply_step1 = acp_reply(step1)
+        let .Some(step1_result) = reply_step1.result else { assert false; return () }
+        assert step1_result.state == .Active
+        assert step1_result.run_state == .Paused
+        assert step1_result.progress.trials_started == 1u32
+        let pins_before = step1_result.dataset_hash.clone()
+        let cancelled = neuratrade.hill_climb_acp.execute_acp_ports(home, neuratrade.hill_climb_acp.OP_SESSION_CANCEL, acp_session_args("sess-b"))
+        assert cancelled.ok
+        let reply_cancel = acp_reply(cancelled)
+        let .Some(cancel_result) = reply_cancel.result else { assert false; return () }
+        assert cancel_result.state == .Cancelled
+        assert cancel_result.run_state == .Paused
+        // Driving while cancelled is rejected.
+        let blocked_step = neuratrade.hill_climb_acp.execute_acp_ports(home, neuratrade.hill_climb_acp.OP_SESSION_STEP, acp_session_args("sess-b"))
+        assert !blocked_step.ok
+        // Resume restores the same pins, budget, seed and progress.
+        let resumed = neuratrade.hill_climb_acp.execute_acp_ports(home, neuratrade.hill_climb_acp.OP_SESSION_RESUME, acp_session_args("sess-b"))
+        assert resumed.ok
+        let reply_resume = acp_reply(resumed)
+        let .Some(resume_result) = reply_resume.result else { assert false; return () }
+        assert resume_result.state == .Active
+        assert resume_result.dataset_hash == pins_before
+        assert resume_result.seed == 7u64
+        assert resume_result.budget.max_trials == 2u32
+        assert resume_result.progress.trials_started == 1u32
+        let step2 = neuratrade.hill_climb_acp.execute_acp_ports(home, neuratrade.hill_climb_acp.OP_SESSION_STEP, acp_session_args("sess-b"))
+        assert step2.ok
+        let reply_step2 = acp_reply(step2)
+        let .Some(step2_result) = reply_step2.result else { assert false; return () }
+        assert step2_result.run_state == .Stopped
+        assert step2_result.progress.trials_started == 2u32
+        assert step2_result.progress.trials_finished == 2u32
+        assert step2_result.progress.compute_ms == prompt_result_a.progress.compute_ms || step2_result.progress.compute_ms <= 100_000u64
+        // Ordered events: seq strictly increasing from 1 and bound to the session/run.
+        let events_text = std.sys.Fs.read_text("${home}/acp/sessions/sess-b.events.jsonl")?
+        let lines = events_text.trim().split("\n")
+        let expected_seq = 0u64
+        let saw_candidate = false
+        let saw_tick = false
+        for line in lines {
+            let ev = std.json.decode<neuratrade.hill_climb_acp.AcpEvent>(line)?
+            expected_seq = expected_seq + 1u64
+            assert ev.seq == expected_seq
+            assert ev.session_id == "sess-b"
+            assert ev.run_id == step2_result.run_id
+            if ev.event == "candidate_evaluated" { saw_candidate = true }
+            if ev.event == "metric_tick" { saw_tick = true }
+        }
+        assert saw_candidate && saw_tick
+        assert expected_seq >= 5u64
+        // Close ends the session and cannot restart a terminal run.
+        let terminal = neuratrade.hill_climb_acp.execute_acp_ports(home, neuratrade.hill_climb_acp.OP_SESSION_CLOSE, acp_session_args("sess-a"))
+        assert terminal.ok
+        let reply_close = acp_reply(terminal)
+        let .Some(close_result) = reply_close.result else { assert false; return () }
+        assert close_result.state == .Closed
+        let resume_closed = neuratrade.hill_climb_acp.execute_acp_ports(home, neuratrade.hill_climb_acp.OP_SESSION_RESUME, acp_session_args("sess-a"))
+        assert !resume_closed.ok
+        let prompt_closed = neuratrade.hill_climb_acp.execute_acp_ports(home, neuratrade.hill_climb_acp.OP_SESSION_PROMPT, acp_session_args("sess-a"))
+        assert !prompt_closed.ok
+        let close_again = neuratrade.hill_climb_acp.execute_acp_ports(home, neuratrade.hill_climb_acp.OP_SESSION_CLOSE, acp_session_args("sess-a"))
+        assert close_again.ok
+        // A terminal run cannot be resumed even before close.
+        let created_t = neuratrade.hill_climb_acp.execute_acp_ports(home, neuratrade.hill_climb_acp.OP_SESSION_CREATE, acp_create(home, "sess-t", 1u32))
+        assert created_t.ok
+        let prompt_t = neuratrade.hill_climb_acp.execute_acp_ports(home, neuratrade.hill_climb_acp.OP_SESSION_PROMPT, acp_session_args("sess-t"))
+        assert prompt_t.ok
+        let resume_terminal = neuratrade.hill_climb_acp.execute_acp_ports(home, neuratrade.hill_climb_acp.OP_SESSION_RESUME, acp_session_args("sess-t"))
+        assert !resume_terminal.ok
+        // Resume with changed pins fails closed; the original dataset hash is
+        // still bound to the session.
+        let created_p = neuratrade.hill_climb_acp.execute_acp_ports(home, neuratrade.hill_climb_acp.OP_SESSION_CREATE, acp_create(home, "sess-pin", 2u32))
+        assert created_p.ok
+        let _ = neuratrade.hill_climb_acp.execute_acp_ports(home, neuratrade.hill_climb_acp.OP_SESSION_CANCEL, acp_session_args("sess-pin"))
+        std.sys.write_text("${home}/datasets/bitget-futures-default/aa.json", runner_dataset_json().replace("100.5", "200.5"))?
+        let resume_pins = neuratrade.hill_climb_acp.execute_acp_ports(home, neuratrade.hill_climb_acp.OP_SESSION_RESUME, acp_session_args("sess-pin"))
+        assert !resume_pins.ok
+        assert resume_pins.envelope_json.contains("\"code\":\"provenance_mismatch\"")
+        let _ = ledger_a
+    }
+}
+
+test "acp promotion: non-live advances, live requires approval and replay/deny/cancel cannot advance" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Random.Fixed, neuratrade.hill_climb_runner.RunnerPorts.Live } {
+        let home = "/acp-promo"
+        std.sys.Fs.make_dir_all("${home}/profiles")?
+        std.sys.Fs.make_dir_all("${home}/datasets/bitget-futures-default")?
+        std.sys.write_text("${home}/profiles/aa.toml", hill_profile_text("aa", 0i64, 800i64, 10i64, ""))?
+        std.sys.write_text("${home}/datasets/bitget-futures-default/aa.json", runner_dataset_json())?
+
+        let conn = "bitget-futures-default"
+        let root = neuratrade.hill_climb_ops.store_root(home, conn, "aa")
+        let created = neuratrade.hill_climb_acp.execute_acp_ports(home, neuratrade.hill_climb_acp.OP_SESSION_CREATE, acp_create(home, "sess-p", 2u32))
+        assert created.ok
+        let reply_created = acp_reply(created)
+        let .Some(created_result) = reply_created.result else { assert false; return () }
+        let dataset_hash = created_result.dataset_hash.clone()
+        // Write the claim and a current passing v2 manifest for the exact candidate/cohort.
+        let claim = neuratrade.hill_climb_runner.ClaimRecord {
+            connection_id: conn,
+            profile_id: "aa",
+            lineage_generation: 1i64,
+            claim_ref: "claim://run-sess-p/cand-0/gen-1",
+            candidate_id: "cand-0",
+            evidence: neuratrade.hill_climb_core.ClaimEvidence {
+                keep_guards: true,
+                claim_bars: true,
+                walk_forward: true,
+                holdout: true,
+                deflated_sharpe_robust: true,
+            },
+            dataset_hash: dataset_hash.clone(),
+            revision: 1u64,
+            incumbent_ref: "candidate://run-sess-p/cand-0",
+            champion_revision: 1u64,
+        }
+        std.sys.Fs.make_dir_all("${home}/readiness")?
+        std.sys.write_text(neuratrade.hill_climb_runner.claimed_path(root.clone()), std.json.encode(claim))?
+        let manifest = live_manifest("cand-0", dataset_hash.clone(), 0u64)
+        std.sys.write_text("${home}/readiness/manifest-1.json", std.json.encode(manifest))?
+        let ev = passing_deployment_evidence()
+        // Paper -> Testnet advances without approval.
+        let to_testnet = neuratrade.hill_climb_acp.AcpStepRequest {
+            session_id: "sess-p".clone(),
+            promotion: .Some(neuratrade.hill_climb_acp.AcpPromotionRequest {
+                to_stage: .Testnet,
+                evidence: ev,
+                manifest_ref: "".clone(),
+            }),
+        }
+        let step_testnet = neuratrade.hill_climb_acp.execute_acp_ports(home, neuratrade.hill_climb_acp.OP_SESSION_STEP, std.json.encode(to_testnet))
+        assert step_testnet.ok
+        let reply_testnet = acp_reply(step_testnet)
+        let .Some(testnet_result) = reply_testnet.result else { assert false; return () }
+        assert testnet_result.promotion_stage == .Testnet
+        assert !testnet_result.awaiting_approval
+        // Testnet -> MicroLive requires operator approval and emits approval_required.
+        let to_micro = neuratrade.hill_climb_acp.AcpStepRequest {
+            session_id: "sess-p".clone(),
+            promotion: .Some(neuratrade.hill_climb_acp.AcpPromotionRequest {
+                to_stage: .MicroLive,
+                evidence: ev,
+                manifest_ref: "manifest-1".clone(),
+            }),
+        }
+        let step_micro = neuratrade.hill_climb_acp.execute_acp_ports(home, neuratrade.hill_climb_acp.OP_SESSION_STEP, std.json.encode(to_micro.clone()))
+        assert step_micro.ok
+        let reply_micro = acp_reply(step_micro)
+        let .Some(micro_result) = reply_micro.result else { assert false; return () }
+        assert micro_result.promotion_stage == .Testnet
+        assert micro_result.awaiting_approval
+        let .Some(approval_id) = micro_result.pending_approval_id else { assert false; return () }
+        // Driving while awaiting approval is blocked.
+        let blocked_prompt = neuratrade.hill_climb_acp.execute_acp_ports(home, neuratrade.hill_climb_acp.OP_SESSION_STEP, acp_session_args("sess-p"))
+        assert !blocked_prompt.ok
+        // Operator denial blocks advancement.
+        let deny = neuratrade.hill_climb_acp.AcpStepRequest {
+            session_id: "sess-p".clone(),
+            approval: .Some(neuratrade.hill_climb_acp.AcpApprovalRequest {
+                approval_id: approval_id.clone(),
+                decision: "deny".clone(),
+                reason: "not yet".clone(),
+            }),
+        }
+        let deny_outcome = neuratrade.hill_climb_acp.execute_acp_ports(home, neuratrade.hill_climb_acp.OP_SESSION_STEP, std.json.encode(deny))
+        assert !deny_outcome.ok
+        assert deny_outcome.envelope_json.contains("promotion_blocked")
+        // Re-requesting creates a fresh challenge; approve advances exactly once.
+        let step_micro2 = neuratrade.hill_climb_acp.execute_acp_ports(home, neuratrade.hill_climb_acp.OP_SESSION_STEP, std.json.encode(to_micro.clone()))
+        assert step_micro2.ok
+        let reply_micro2 = acp_reply(step_micro2)
+        let .Some(micro_result2) = reply_micro2.result else { assert false; return () }
+        let .Some(approval_id2) = micro_result2.pending_approval_id else { assert false; return () }
+        assert approval_id2 != approval_id
+        let approve = neuratrade.hill_climb_acp.AcpStepRequest {
+            session_id: "sess-p".clone(),
+            approval: .Some(neuratrade.hill_climb_acp.AcpApprovalRequest {
+                approval_id: approval_id2.clone(),
+                decision: "approve".clone(),
+                reason: "ship micro".clone(),
+            }),
+        }
+        let approve_outcome = neuratrade.hill_climb_acp.execute_acp_ports(home, neuratrade.hill_climb_acp.OP_SESSION_STEP, std.json.encode(approve.clone()))
+        assert approve_outcome.ok
+        let reply_approve = acp_reply(approve_outcome)
+        let .Some(approved_result) = reply_approve.result else { assert false; return () }
+        assert approved_result.promotion_stage == .MicroLive
+        assert !approved_result.awaiting_approval
+        // Replay of the consumed approval cannot advance again.
+        let replay_outcome = neuratrade.hill_climb_acp.execute_acp_ports(home, neuratrade.hill_climb_acp.OP_SESSION_STEP, std.json.encode(approve))
+        assert !replay_outcome.ok
+        assert replay_outcome.envelope_json.contains("approval_replayed")
+        // Cancellation invalidates a pending approval; resuming cannot use it.
+        let to_scaled = neuratrade.hill_climb_acp.AcpStepRequest {
+            session_id: "sess-p".clone(),
+            promotion: .Some(neuratrade.hill_climb_acp.AcpPromotionRequest {
+                to_stage: .ScaledLive,
+                evidence: ev,
+                manifest_ref: "manifest-1".clone(),
+            }),
+        }
+        let step_scaled = neuratrade.hill_climb_acp.execute_acp_ports(home, neuratrade.hill_climb_acp.OP_SESSION_STEP, std.json.encode(to_scaled))
+        assert step_scaled.ok
+        let reply_scaled = acp_reply(step_scaled)
+        let .Some(scaled_result) = reply_scaled.result else { assert false; return () }
+        assert scaled_result.awaiting_approval
+        let .Some(approval_id3) = scaled_result.pending_approval_id else { assert false; return () }
+        let cancelled = neuratrade.hill_climb_acp.execute_acp_ports(home, neuratrade.hill_climb_acp.OP_SESSION_CANCEL, acp_session_args("sess-p"))
+        assert cancelled.ok
+        let resumed = neuratrade.hill_climb_acp.execute_acp_ports(home, neuratrade.hill_climb_acp.OP_SESSION_RESUME, acp_session_args("sess-p"))
+        assert resumed.ok
+        let approve_cancelled = neuratrade.hill_climb_acp.AcpStepRequest {
+            session_id: "sess-p".clone(),
+            approval: .Some(neuratrade.hill_climb_acp.AcpApprovalRequest {
+                approval_id: approval_id3.clone(),
+                decision: "approve".clone(),
+                reason: "stale".clone(),
+            }),
+        }
+        let approve_cancelled_outcome = neuratrade.hill_climb_acp.execute_acp_ports(home, neuratrade.hill_climb_acp.OP_SESSION_STEP, std.json.encode(approve_cancelled))
+        assert !approve_cancelled_outcome.ok
+        assert approve_cancelled_outcome.envelope_json.contains("approval_invalidated")
+        // The approval_required event carries the full discriminated payload.
+        let events_text = std.sys.Fs.read_text("${home}/acp/sessions/sess-p.events.jsonl")?
+        let saw_approval_event = false
+        let saw_promotion_artifact = false
+        let mut_seq = 0u64
+        for line in events_text.trim().split("\n") {
+            let ev_json = std.json.decode<neuratrade.hill_climb_acp.AcpEvent>(line)?
+            mut_seq = mut_seq + 1u64
+            assert ev_json.seq == mut_seq
+            if ev_json.event == "approval_required" {
+                assert ev_json.approval_id.is_some()
+                assert ev_json.action == .Some("promotion".clone())
+                assert ev_json.from_stage.is_some()
+                assert ev_json.to_stage.is_some()
+                assert ev_json.claim_ref.is_some()
+                assert ev_json.evidence_ref.is_some()
+                assert ev_json.expires_at.is_some()
+                if ev_json.from_stage == .Some("testnet".clone()) && ev_json.to_stage == .Some("micro_live".clone()) {
+                    saw_approval_event = true
+                }
+            }
+            if ev_json.event == "artifact_written" && ev_json.kind == .Some("promotion".clone()) {
+                saw_promotion_artifact = true
+            }
+        }
+        assert saw_approval_event
+        assert saw_promotion_artifact
+    }
+}

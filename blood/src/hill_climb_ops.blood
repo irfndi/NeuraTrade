@@ -3,7 +3,7 @@
 /// `nt_hill_climb_{start,status,stop}` (docs/specs/strategy-hill-climbing.md
 /// sections 1 and 5). Raw arguments are validated strictly before decode and
 /// every failure is a typed HillClimbError. No order authority, credentials or
-/// exchange endpoints; ACP is not implemented here.
+/// exchange endpoints; ACP session operations dispatch through nt_hill_climb_acp.
 namespace neuratrade.hill_climb_ops
 
 pub const OP_HILL_CLIMB_START: str = "strategy.hill_climb.start"
@@ -16,6 +16,7 @@ priv fn invalid_request(field: str, message: str) -> neuratrade.hill_climb_runne
 
 pub fn is_hill_climb_op(op: str) -> bool {
     op == OP_HILL_CLIMB_START || op == OP_HILL_CLIMB_STATUS || op == OP_HILL_CLIMB_STOP
+        || neuratrade.hill_climb_acp.is_acp_op(op)
 }
 
 @derive(std.Json)
@@ -674,5 +675,14 @@ pub fn execute_ports(home: str, op: str, raw_args: str) -> HillClimbOutcome need
     if op == OP_HILL_CLIMB_START { return start_at(home, raw_args) }
     if op == OP_HILL_CLIMB_STATUS { return status_at(home, raw_args) }
     if op == OP_HILL_CLIMB_STOP { return stop_at(home, raw_args) }
+    if neuratrade.hill_climb_acp.is_acp_op(op) {
+        let outcome = neuratrade.hill_climb_acp.execute_acp_ports(home, op, raw_args)
+        return HillClimbOutcome {
+            envelope_json: outcome.envelope_json,
+            ok: outcome.ok,
+            exit: outcome.exit,
+            human: outcome.human,
+        }
+    }
     failure(op, "read", neuratrade.hill_climb_runner.invalid_request("op", "unknown hill-climb operation '$op'"))
 }
