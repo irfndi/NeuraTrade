@@ -19,7 +19,11 @@ import {
   calculateRSI,
   IndicatorSeries,
 } from "./indicators.js";
-import { checkRsiExit, computeExitLevels } from "./exit-engine.js";
+import {
+  checkRsiExit,
+  checkRsiExitDecision,
+  computeExitLevels,
+} from "./exit-engine.js";
 import { makeCausalSymbolStats } from "./symbol-stats.js";
 import type { SymbolStatistics } from "./symbol-stats.js";
 import {
@@ -951,9 +955,14 @@ function handleBacktestRsiExit(
       rsiExit = false;
     } else {
       const rsi = bar.series.rsiAt(exitRsiPeriod);
-      rsiExit =
-        !Number.isNaN(rsi) &&
-        (position.side === "long" ? rsi >= longLevel : rsi <= shortLevel);
+      rsiExit = checkRsiExitDecision({
+        side: position.side,
+        rsi: Number.isNaN(rsi) ? null : rsi,
+        candleCount: bar.window.length,
+        exitRsiPeriod,
+        exitRsiLongLevel: longLevel,
+        exitRsiShortLevel: shortLevel,
+      });
     }
   } else {
     rsiExit = checkRsiExit({

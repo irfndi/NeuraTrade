@@ -297,6 +297,7 @@ priv fn parse_snapshot(root: std.json.DocNode) -> neuratrade.scalping.IndicatorS
         bollinger: bollinger
         volume_ratio: opt_f64(n, "volumeRatio")
         higher_timeframe: opt_bool(n, "higherTimeframe")
+        higher_timeframe_equal: opt_bool(n, "higherTimeframeEqual")
     }
 }
 

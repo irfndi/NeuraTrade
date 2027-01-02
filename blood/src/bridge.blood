@@ -281,6 +281,47 @@ pub fn evaluate_risk(input: [u8], mut output: [u8]) -> i64 {
     bytes.len().to_i64()
 }
 
+priv const ERR_MALFORMED_SCALPING_INPUT: i64 = -15
+priv const ERR_MALFORMED_SCALPING_FACTS: i64 = -16
+
+@export("neuratrade_blood_evaluate_scalping_market")
+pub fn evaluate_scalping_market(closes: [f64], volumes: [f64], scalars: [f64]) -> i64 {
+    match neuratrade.scalping_wire.evaluate_market_filter_arrays(copy_input(closes), copy_input(volumes), copy_input(scalars)) {
+        .Some(bits) => bits.to_i64(),
+        .None => ERR_MALFORMED_SCALPING_FACTS,
+    }
+}
+
+@export("neuratrade_blood_check_rsi_exit")
+pub fn check_rsi_exit(side: u64, rsi_present: u64, rsi: f64, exit_rsi_period: u64, exit_rsi_long_level: f64, exit_rsi_short_level: f64, candle_count: u64) -> i64 {
+    if side > 1u64 || rsi_present > 1u64 { return ERR_MALFORMED_SCALPING_FACTS }
+    if !std.f64.is_finite(exit_rsi_long_level) || !std.f64.is_finite(exit_rsi_short_level) { return ERR_MALFORMED_SCALPING_FACTS }
+    if rsi_present == 1u64 && !std.f64.is_finite(rsi) { return ERR_MALFORMED_SCALPING_FACTS }
+    let position_side = if side == 0u64 { neuratrade.scalping.PositionSide.Long } else { neuratrade.scalping.PositionSide.Short }
+    let rsi_value: Option<f64> = if rsi_present == 0u64 { .None } else { .Some(rsi) }
+    if neuratrade.scalping.check_rsi_exit(position_side, rsi_value, exit_rsi_period, exit_rsi_long_level, exit_rsi_short_level, candle_count) { 1 } else { 0 }
+}
+
+@export("neuratrade_blood_evaluate_scalping")
+pub fn evaluate_scalping(input: [u8], mut output: [u8]) -> i64 {
+    let text = try {
+        std.text.from_utf8_slice(input)?
+    } catch {
+        _ => return ERR_MALFORMED_SCALPING_INPUT,
+    }
+    let response = match neuratrade.scalping_wire.evaluate_scalping_json(text) {
+        .Some(value) => value,
+        .None => return ERR_MALFORMED_SCALPING_INPUT,
+    }
+    let encoded = std.json.encode(response)
+    let bytes = std.bytes.of_str(encoded)
+    if output.len() < bytes.len() { return ERR_RESEARCH_OUTPUT_TOO_SMALL }
+    for i in 0..bytes.len() {
+        output[i] = bytes[i]
+    }
+    bytes.len().to_i64()
+}
+
 @export("neuratrade_blood_robustness_score")
 pub fn robustness_score(total_return_pct: f64, drawdown_pct: f64, sharpe_ratio: f64, trades: f64, profit_factor: f64, expectancy: f64, mut output: [f64]) -> i64 {
     write_single(mut output, neuratrade.performance_metrics.robustness_score(

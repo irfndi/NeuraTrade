@@ -109,6 +109,33 @@ const bloodFfiSymbols = {
     args: [FFIType.ptr, FFIType.u64, FFIType.ptr, FFIType.u64],
     returns: FFIType.i64,
   },
+  neuratrade_blood_evaluate_scalping: {
+    args: [FFIType.ptr, FFIType.u64, FFIType.ptr, FFIType.u64],
+    returns: FFIType.i64,
+  },
+  neuratrade_blood_evaluate_scalping_market: {
+    args: [
+      FFIType.ptr,
+      FFIType.u64,
+      FFIType.ptr,
+      FFIType.u64,
+      FFIType.ptr,
+      FFIType.u64,
+    ],
+    returns: FFIType.i64,
+  },
+  neuratrade_blood_check_rsi_exit: {
+    args: [
+      FFIType.u64,
+      FFIType.u64,
+      FFIType.double,
+      FFIType.u64,
+      FFIType.double,
+      FFIType.double,
+      FFIType.u64,
+    ],
+    returns: FFIType.i64,
+  },
   blood_thread_enter: { args: [], returns: FFIType.i32 },
   blood_last_trap_code: { args: [], returns: FFIType.i32 },
 } as const;
@@ -244,7 +271,7 @@ function validateBufferContract(
 }
 
 function isDocumentedBloodError(code: bigint): boolean {
-  return code === -1n || (code <= -10n && code >= -14n);
+  return code === -1n || (code <= -10n && code >= -16n);
 }
 
 function bloodErrorName(code: bigint): string {
@@ -261,6 +288,10 @@ function bloodErrorName(code: bigint): string {
       return "malformed flattened trade input";
     case -14n:
       return "malformed risk evaluation input";
+    case -15n:
+      return "malformed scalping evaluation input";
+    case -16n:
+      return "malformed scalping fact input";
     default:
       return `unknown error ${code}`;
   }
@@ -340,6 +371,22 @@ export type BloodRiskViolation = typeof bloodRiskViolationSchema.Type;
 export type BloodRiskViolationKind = BloodRiskViolation["kind"];
 
 const bloodRiskViolationsSchema = S.Array(bloodRiskViolationSchema);
+
+export const bloodScalpingResponseSchema = S.Union([
+  S.Struct({
+    kind: S.Literal("exit_levels"),
+    stop_loss: S.Number,
+    take_profit: S.Number,
+    scale_out_price: S.NullOr(S.Number),
+  }),
+  S.Struct({ kind: S.Literal("atr_calibration"), multiplier: S.Number }),
+  S.Struct({
+    kind: S.Literal("scale_out_price"),
+    price: S.NullOr(S.Number),
+  }),
+]);
+
+export type BloodScalpingResponse = typeof bloodScalpingResponseSchema.Type;
 
 export class BloodBridge {
   private readonly library: BloodLibrary;
@@ -831,6 +878,209 @@ export class BloodBridge {
         throw this.poison(
           "invalid_response",
           "Blood risk evaluation returned an invalid violation shape",
+        );
+      }
+      return parsed.value;
+    }
+  }
+
+  private runScalarBitsCall(
+    label: string,
+    maximum: bigint,
+    invoke: () => bigint,
+  ): number {
+    if (this.failure) throw this.failure;
+    let written: bigint;
+    try {
+      written = invoke();
+    } catch (cause) {
+      throw this.poison(
+        "ffi_call_failed",
+        `Blood ${label} invocation failed at the C ABI boundary`,
+        cause,
+      );
+    }
+    if (written === 0n) {
+      const trap = this.library.symbols.blood_last_trap_code();
+      if (trap !== 0) {
+        throw this.poison(
+          "blood_trap",
+          `Blood bridge trapped with code ${trap}`,
+        );
+      }
+    }
+    if (written < 0n) {
+      throw this.bloodInvocationError(label, written);
+    }
+    if (written > maximum) {
+      throw this.poison(
+        "invalid_response",
+        `Blood bridge returned ${written} for ${label}; expected at most ${maximum}`,
+      );
+    }
+    return Number(written);
+  }
+
+  evaluateScalpingMarket(
+    closes: Float64Array,
+    volumes: Float64Array,
+    scalars: Float64Array,
+  ): number {
+    requireFloat64Array(closes, "scalping market closes input");
+    requireFloat64Array(volumes, "scalping market volumes input");
+    requireFloat64Array(scalars, "scalping market scalar input");
+    for (const [label, input] of [
+      ["closes", closes],
+      ["volumes", volumes],
+      ["scalars", scalars],
+    ] as const) {
+      if (usesSharedOrResizableStorage(input)) {
+        throw new BloodBridgeError(
+          "invalid_request",
+          `Blood scalping market ${label} input must use fixed, non-shared backing storage`,
+        );
+      }
+    }
+    return this.runScalarBitsCall("scalping market evaluation", 7n, () =>
+      this.library.symbols.neuratrade_blood_evaluate_scalping_market(
+        f64Pointer(closes),
+        BigInt(closes.length),
+        f64Pointer(volumes),
+        BigInt(volumes.length),
+        f64Pointer(scalars),
+        BigInt(scalars.length),
+      ),
+    );
+  }
+
+  checkRsiExit(
+    side: "long" | "short",
+    rsi: number | null,
+    exitRsiPeriod: number,
+    exitRsiLongLevel: number,
+    exitRsiShortLevel: number,
+    candleCount: number,
+  ): boolean {
+    if (
+      !Number.isSafeInteger(exitRsiPeriod) ||
+      exitRsiPeriod < 0 ||
+      !Number.isSafeInteger(candleCount) ||
+      candleCount < 0
+    ) {
+      throw new BloodBridgeError(
+        "invalid_request",
+        "Blood RSI exit period and candle count must be non-negative safe integers",
+      );
+    }
+    const result = this.runScalarBitsCall("RSI exit evaluation", 1n, () =>
+      this.library.symbols.neuratrade_blood_check_rsi_exit(
+        side === "long" ? 0n : 1n,
+        rsi === null ? 0n : 1n,
+        rsi ?? 0,
+        BigInt(exitRsiPeriod),
+        exitRsiLongLevel,
+        exitRsiShortLevel,
+        BigInt(candleCount),
+      ),
+    );
+    return result === 1;
+  }
+
+  evaluateScalping(input: Uint8Array): BloodScalpingResponse {
+    if (this.failure) throw this.failure;
+    if (!isUint8Array(input)) {
+      throw new BloodBridgeError(
+        "invalid_request",
+        "Blood scalping evaluation input must be a Uint8Array",
+      );
+    }
+    if (input.length === 0) {
+      throw new BloodBridgeError(
+        "invalid_request",
+        "Blood scalping evaluation input must not be empty",
+      );
+    }
+    if (usesSharedOrResizableStorage(input)) {
+      throw new BloodBridgeError(
+        "invalid_request",
+        "Blood scalping evaluation input must use fixed, non-shared backing storage",
+      );
+    }
+
+    const maxCapacity = 1024 * 1024;
+    let capacity = Math.min(
+      maxCapacity,
+      Math.max(4096, input.length * 2 + 1024),
+    );
+    for (;;) {
+      const output = new Uint8Array(capacity);
+      let written: bigint;
+      try {
+        written = this.library.symbols.neuratrade_blood_evaluate_scalping(
+          ptr(input),
+          BigInt(input.length),
+          ptr(output),
+          BigInt(output.length),
+        );
+      } catch (cause) {
+        throw this.poison(
+          "ffi_call_failed",
+          "Blood scalping evaluation failed at the C ABI boundary",
+          cause,
+        );
+      }
+      if (written === 0n) {
+        const trap = this.library.symbols.blood_last_trap_code();
+        if (trap !== 0) {
+          throw this.poison(
+            "blood_trap",
+            `Blood bridge trapped with code ${trap}`,
+          );
+        }
+        throw this.poison(
+          "invalid_response",
+          "Blood scalping evaluation returned an empty response",
+        );
+      }
+      if (written === -1n) {
+        if (capacity >= maxCapacity) {
+          throw new BloodBridgeError(
+            "blood_error",
+            "Blood scalping evaluation output exceeds the bridge safety bound",
+          );
+        }
+        capacity = Math.min(maxCapacity, capacity * 4);
+        continue;
+      }
+      if (written < 0n) {
+        throw this.bloodInvocationError("scalping evaluation", written);
+      }
+      if (written > BigInt(output.length)) {
+        throw this.poison(
+          "invalid_response",
+          `Blood bridge reported ${written} scalping response bytes in a ${output.length}-byte buffer`,
+        );
+      }
+
+      const bytes = output.subarray(0, Number(written));
+      let decoded: unknown;
+      try {
+        decoded = JSON.parse(new TextDecoder().decode(bytes));
+      } catch (cause) {
+        throw this.poison(
+          "invalid_response",
+          "Blood scalping evaluation returned malformed JSON",
+          cause,
+        );
+      }
+      const parsed = S.decodeUnknownOption(bloodScalpingResponseSchema)(
+        decoded,
+        { onExcessProperty: "error" },
+      );
+      if (Option.isNone(parsed)) {
+        throw this.poison(
+          "invalid_response",
+          "Blood scalping evaluation returned an invalid response shape",
         );
       }
       return parsed.value;
