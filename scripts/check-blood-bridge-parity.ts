@@ -29,6 +29,16 @@ function fixedCases(): SmaCase[] {
       values: [0, -0, 1.5, -2.25, Number.POSITIVE_INFINITY, 4],
       period: 3,
     },
+    {
+      name: "opposite-infinities",
+      values: [0, Number.POSITIVE_INFINITY, Number.NEGATIVE_INFINITY, 0, 1],
+      period: 2,
+    },
+    {
+      name: "nan-input",
+      values: [Number.NaN, 1, 2, 3],
+      period: 2,
+    },
   ];
 }
 
@@ -51,6 +61,11 @@ function seededCases(seed: number, count: number): SmaCase[] {
   return cases;
 }
 
+function sameSmaValue(actual: number, expected: number): boolean {
+  if (Number.isNaN(actual) && Number.isNaN(expected)) return true;
+  return bitsOf(actual) === bitsOf(expected);
+}
+
 function compareSeries(case_: SmaCase): { equal: boolean; detail?: string } {
   const expected = calculateSMA(case_.values, case_.period);
   const actual = calculateSmaThroughBlood(case_.values, case_.period);
@@ -61,7 +76,7 @@ function compareSeries(case_: SmaCase): { equal: boolean; detail?: string } {
     };
   }
   for (let index = 0; index < expected.length; index++) {
-    if (bitsOf(actual[index]) !== bitsOf(expected[index])) {
+    if (!sameSmaValue(actual[index], expected[index])) {
       return {
         equal: false,
         detail: `index ${index}: blood=${actual[index]} (0x${bitsOf(actual[index]).toString(16)}) ts=${expected[index]} (0x${bitsOf(expected[index]).toString(16)})`,
@@ -86,7 +101,7 @@ function checkParity(): void {
     );
   }
   console.log(
-    `blood bridge sma parity: ${cases.length}/${cases.length} cases, ${comparedPoints} input points, exact f64 bit match with TS`,
+    `blood bridge sma parity: ${cases.length}/${cases.length} cases, ${comparedPoints} input points, exact f64 bit match for non-NaN outputs and semantic NaN match with TS`,
   );
 }
 

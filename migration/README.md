@@ -8,7 +8,7 @@ Update only statuses as work merges; paths, inclusive source line ranges, and LO
 
 The separate current-runtime report reads committed `HEAD`, not the working tree. It reports added paths, Git-detected moves within the runtime, missing baseline paths, and paths with changed LOC. Those changes do not alter the baseline or grant retirement credit.
 
-The isolated package in `blood/` is not yet authoritative for any runtime slice. The bridge shared library is cutover infrastructure: it is packaged beside the Bun CLI and exercised by test-only parity and smoke checks, but production command paths do not call it yet. Run `make blood-check blood-test blood-build` using the root `.blood-version` pin. The root `.tla-blood-version` pin is for the separate model-checker workflow; this package does not fetch or build that checker.
+The isolated package in `blood/` is not yet authoritative for any runtime slice. The bridge shared library is cutover infrastructure: it is packaged beside the Bun CLI and exercised by test-only parity and smoke checks, but production command paths do not call it yet. The production boundary is the function-specific Blood C ABI loaded through `bun:ffi`; this covers Bun/native Linux packaging only. Cloudflare Workers cannot load `bun:ffi` or the Linux ELF library, so worker paths that import the TypeScript indicators and symbol statistics remain on the pure TypeScript implementations until a separate wasm32 bridge is designed and built. Run `make blood-check blood-test blood-build` using the root `.blood-version` pin. The root `.tla-blood-version` pin is for the separate model-checker workflow; this package does not fetch or build that checker.
 
 ## Shadow grid replay
 

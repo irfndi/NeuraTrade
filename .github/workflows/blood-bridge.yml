@@ -13,6 +13,7 @@ on:
       - "scripts/check-blood-bridge-parity.ts"
       - "services/neuratrade-cli-ts/src/blood/**"
       - "services/neuratrade-cli-ts/src/scalping/indicators.ts"
+      - "services/neuratrade-cli-ts/tests/integration/blood-bridge.test.ts"
   push:
     branches: [main]
     paths: *blood-bridge-paths

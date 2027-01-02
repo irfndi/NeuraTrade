@@ -248,8 +248,9 @@ blood-bridge-check-binary: ## Compile the standalone Blood bridge parity checker
 	@mkdir -p bin
 	@bun build scripts/check-blood-bridge-parity.ts --compile --outfile bin/neuratrade-blood-bridge-check
 
-blood-bridge-parity: blood-bridge-build ## Run the TypeScript-to-Blood bridge parity and fail-closed check
+blood-bridge-parity: blood-bridge-build ## Run the TypeScript-to-Blood bridge parity, integration, and fail-closed checks
 	@bun scripts/check-blood-bridge-parity.ts
+	@cd services/neuratrade-cli-ts && NEURATRADE_BLOOD_BRIDGE_INTEGRATION=1 bun test tests/integration/blood-bridge.test.ts
 
 blood-bridge-bench: blood-bridge-build blood-bridge-subprocess-build ## Measure bun:ffi versus long-lived subprocess bridge latency
 	@bun scripts/bench-blood-bridge.ts
