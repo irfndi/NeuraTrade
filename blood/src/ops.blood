@@ -199,8 +199,19 @@ pub fn parse_bitget_candles(text: str) -> Result<Vec<neuratrade.candles.Candle>,
     .Ok(move candles)
 }
 
+/// Bitget wants minute granularities lowercase (5m) but hour/day/week uppercase
+/// (1H, 1D, 1W); CLI callers spell everything lowercase, so map the suffix.
+pub fn bitget_granularity(timeframe: str) -> str {
+    if timeframe.len() < 2u64 { return timeframe.clone() }
+    let stem = timeframe[0u64..timeframe.len() - 1u64]
+    if timeframe.ends_with("h") { return "${stem}H" }
+    if timeframe.ends_with("d") { return "${stem}D" }
+    if timeframe.ends_with("w") { return "${stem}W" }
+    timeframe.clone()
+}
+
 pub fn bitget_candles_url(symbol: str, timeframe: str, limit: u64) -> str {
-    "https://api.bitget.com/api/v2/mix/market/candles?symbol=$symbol&productType=USDT-FUTURES&granularity=$timeframe&limit=$limit"
+    "https://api.bitget.com/api/v2/mix/market/candles?symbol=$symbol&productType=USDT-FUTURES&granularity=${bitget_granularity(timeframe)}&limit=$limit"
 }
 
 pub fn fetch_bitget_candles(symbol: str, timeframe: str, limit: u64) -> Result<Vec<neuratrade.candles.Candle>, neuratrade.contract.OpError> needs { http.Client } {
