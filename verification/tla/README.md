@@ -82,3 +82,52 @@ The real model must exit 0. The two broken configurations keep the same
 invariants and must exit 12: admitting a second owner violates
 `SingleWriter`, and applying a booked fill again on restart violates
 `NoDuplicateFill`.
+
+## Hill-climb promotion and stage ladder
+
+`HillClimbPromotion` models the product-side state machine of
+[`docs/specs/strategy-hill-climbing.md`](../../docs/specs/strategy-hill-climbing.md)
+and `blood/src/hill_climb_core.blood`: the champion promotion write protocol
+and the capital-stage ladder checkpoint (`evaluate_checkpoint`).
+
+The promotion side abstracts the compare-and-swap on
+`hill_climb.lineage_generation` from `apply_promotion` and the profile
+preservation contract of `promotion_preserves_profile`. A claim is prepared
+against the generation the writer read, committed once, and may be retried
+when the write response is lost; the generation guard rejects the retry of
+an already committed write instead of double-incrementing. Claim evidence
+(walk-forward, holdout, deflated Sharpe) is assumed, not modeled. The write
+itself is abstracted to the local risk policy and live-enablement bit;
+connections, deployment stage, and capital are not modeled because the
+preservation contract treats them identically.
+
+The ladder side mirrors the checkpoint over a three-tier seed/growth/scale
+ladder in small integer units: completion before the high-water update, the
+below-floor halt, drawdown demotion to the eligible tier on the pinned high
+water, equity demotion, and upward hysteresis of two consecutive qualifying
+checkpoints with at most one tier per checkpoint. Amounts, fees, portfolio
+composition, and rebalancing mechanics are not modeled; equity is an
+unconstrained small integer input per checkpoint.
+
+The checked invariants include: a promotion never enables live trading and
+never loosens the local risk caps, `lineage_generation` is monotonic and a
+single claim never bumps it twice under retries, entries stay latched once
+blocked, completion is terminal and never raises the tier, demotion steps
+down at least one tier on breach (halt at the bottom tier only), advancement
+never skips a tier and requires hysteresis, rebalancing enabled, and equity
+in the next band.
+
+Run the advisory checks from the repository root:
+
+```sh
+tla-blood verification/tla/HillClimbPromotion.tla
+tla-blood verification/tla/HillClimbPromotion.tla --cfg verification/tla/HillClimbPromotionBrokenWrite.cfg
+tla-blood verification/tla/HillClimbPromotion.tla --cfg verification/tla/HillClimbPromotionBrokenRetry.cfg
+tla-blood verification/tla/HillClimbPromotion.tla --cfg verification/tla/HillClimbPromotionBrokenHysteresis.cfg
+```
+
+The real model must exit 0. The three broken configurations keep the same
+invariants and must exit 12: a promotion write reaching outside
+`lineage_generation` violates `PromotionNeverEnablesLive`, an unguarded
+retry violates `NoDoubleIncrement`, and single-checkpoint advancement
+violates `HysteresisTwoPasses`.
