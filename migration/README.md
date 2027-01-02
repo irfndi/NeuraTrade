@@ -10,7 +10,30 @@ The separate current-runtime report reads committed `HEAD`, not the working tree
 
 The isolated package in `blood/` is not part of the runtime or deploy. Run `make blood-check blood-test blood-build` using the root `.blood-version` pin. The root `.tla-blood-version` pin is for the separate model-checker workflow; this package does not fetch or build that checker.
 
-### Money, candles and risk (shadow only)
+## Shadow grid replay
+
+Run `make blood-grid-parity` against `fixtures/parity/grid-parity.json`. Set
+`GRID_PARITY_FIXTURE` to use another copy, or pass its path as a positional
+argument via `GRID_PARITY_ARGS`. With the CLI's locked Bun dependencies installed,
+`make blood-grid-parity GRID_PARITY_ARGS='--fuzz-seeds 20270102:128'` also checks
+generated candle paths against the actual offline TypeScript engine.
+The Blood replay properties can also be repeated with
+`cd blood && blood test --seeds 20270102:128` on the pinned toolchain.
+
+The oracle is TypeScript: Blood compares the ordered fills, modeled fees and
+capital ledger, final position and cursor, and pause/kill state without numerical
+tolerance. In particular, short entry slippage divides by the slippage factor,
+position size compounds with capital, and close accounting uses the modeled
+return rather than Rust's cash ledger. The separate integer-micro rung-crossing
+signal mirrors `nt-grid::evaluate`.
+
+The grid counter entries cover the shadow paper decisions and offline replay
+within those frozen slices; they do not mark any legacy code retired or claim
+coverage of live orders, contract sizing, reconciliation, database recovery,
+funding feeds, or Rust resume/risk-ledger state. Nothing wires this module into
+the CLI, deployment, or order placement.
+
+## Money, candles and risk (shadow only)
 
 Run `make blood-parity` against [PR #503's frozen fixtures](https://github.com/irfndi/NeuraTrade/pull/503). To use a separate fixture checkout, set `PARITY_FIXTURES_DIR` to its `fixtures/money-risk-parity` directory. The runner compares all three domains against the TypeScript column, including the rows where Rust disagrees; neither legacy implementation is changed. `make blood-test` runs the seeded properties without requiring the fixtures.
 

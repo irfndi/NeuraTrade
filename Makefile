@@ -195,7 +195,7 @@ native-ship: ## Print the box deploy recipe (set BOX_HOST; prints only)
 	@echo "scp crates/target/x86_64-unknown-linux-gnu/release/nt-cli $${BOX_HOST:?set BOX_HOST}:/opt/neuratrade/bin/nt-cli"
 	@echo "ssh $${BOX_HOST:?set BOX_HOST} 'pm2 restart nt-cli'"
 
-.PHONY: blood-check blood-test blood-build blood-parity migration-status
+.PHONY: blood-check blood-test blood-build blood-parity blood-grid-parity migration-status
 
 PARITY_FIXTURES_DIR ?= fixtures/money-risk-parity
 
@@ -222,6 +222,11 @@ blood-test: ## Run the isolated Blood smoke test and seeded properties
 
 blood-build: ## Build and smoke-run the isolated Blood scaffold
 	@$(pinned-blood) "$$tool" build neuratrade.main -o ./neuratrade-blood && ./neuratrade-blood
+
+blood-grid-parity: ## Check isolated Blood grid replay against TypeScript grid fixtures
+	@$(pinned-blood) tmp=$$(mktemp -d); trap 'rm -rf "$$tmp"' EXIT; \
+		"$$tool" build neuratrade.grid_parity.main -o "$$tmp/replay"; \
+		cd ..; python3 scripts/check-blood-grid-parity.py --replay-dir "$$tmp" $(GRID_PARITY_ARGS)
 
 blood-parity: override export PARITY_FIXTURES_DIR := $(value PARITY_FIXTURES_DIR)
 blood-parity: ## Compare the isolated Blood port to the frozen TS parity fixtures

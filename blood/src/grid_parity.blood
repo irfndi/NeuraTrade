@@ -1,0 +1,151 @@
+namespace neuratrade.grid_parity
+
+priv fn numeric(object: std.json.Cursor, key: str) -> f64 fails { std.json.Bad } {
+    object.field(key)?.as_f64()?
+}
+
+priv fn decimal_field(object: std.json.Cursor, key: str) -> decimal.Decimal
+    fails { std.json.Bad, std.Malformed, std.Overflow, decimal.Inexact } {
+    neuratrade.grid.number(numeric(object, key)?)?
+}
+
+priv fn side(value: neuratrade.grid.Side) -> str {
+    match value { .Long => "long", .Short => "short" }
+}
+
+priv fn reason(value: neuratrade.grid.Reason) -> str {
+    match value {
+        .Entry => "entry", .Target => "target", .Stop => "stop", .Liquidation => "liquidation",
+    }
+}
+
+priv fn encode(result: neuratrade.grid.Replay) -> str {
+    let fills = Vec.new<str>()
+    for fill in result.fills {
+        fills.push("{\"ts_ms\":${fill.ts_ms},\"side\":\"${side(fill.side)}\",\"reason\":\"${reason(fill.reason)}\",\"price\":\"${fill.price.normalize().to_str()}\",\"qty\":\"${fill.qty.normalize().to_str()}\"}")
+    }
+    let ledger = Vec.new<str>()
+    for close in result.ledger {
+        let fill = close.fill
+        ledger.push("{\"entry_ts_ms\":${close.entry_ts_ms},\"ts_ms\":${fill.ts_ms},\"side\":\"${side(fill.side)}\",\"reason\":\"${reason(fill.reason)}\",\"capital_before\":\"${close.capital_before.normalize().to_str()}\",\"capital_after\":\"${close.capital_after.normalize().to_str()}\",\"realized_pnl\":\"${close.realized_pnl.normalize().to_str()}\",\"fee\":\"${close.fee.normalize().to_str()}\"}")
+    }
+    let state = result.state
+    let position = match state.position {
+        .Some(p) => "{\"side\":\"${side(p.side)}\",\"price\":\"${p.price.normalize().to_str()}\",\"qty\":\"${p.qty.normalize().to_str()}\",\"entry_ts_ms\":${p.entry_ts_ms}}",
+        .None => "null",
+    }
+    let last = match state.last_ts_ms { .Some(ts) => "$ts", .None => "null" }
+    let fill_rows = std.text.join(fills, ",")
+    let close_rows = std.text.join(ledger, ",")
+    "{\"fills\":[$fill_rows],\"ledger\":[$close_rows],\"final_state\":{\"capital\":\"${state.capital.normalize().to_str()}\",\"peak_capital\":\"${state.peak_capital.normalize().to_str()}\",\"last_ts_ms\":$last,\"position\":$position},\"native_state\":{\"paused\":${state.paused},\"killed\":${state.killed}}}"
+}
+
+priv fn observe(line: str) -> str fails {
+    std.json.Bad, std.Malformed, std.Overflow, std.DivByZero, decimal.Inexact, decimal.InvalidScale, neuratrade.grid.InvalidInput
+} {
+    let bytes = std.bytes.of_str(line)
+    let root = std.json.Cursor.new(bytes.view_of())
+    let raw = root.field("config")?
+    let config = neuratrade.grid.Config {
+        step_bp: numeric(raw, "step_bp")?,
+        target_ratio_x100: numeric(raw, "target_ratio_x100")?,
+        grid_max_grids: raw.field("grid_max_grids")?.as_u64()?,
+        slippage_bps: numeric(raw, "slippage_bps")?,
+        grid_pause_after_loss_bars: raw.field("grid_pause_after_loss_bars")?.as_u64()?,
+        trend_filter_period: raw.field("trend_filter_period")?.as_u64()?,
+        only_with_trend: raw.bool_or("only_with_trend", false)?,
+        chop_gate_adx: numeric(raw, "chop_gate_adx")?,
+        leverage: numeric(raw, "leverage")?,
+        maker_fee_bp: numeric(raw, "maker_fee_bp")?,
+        taker_fee_bp: numeric(raw, "taker_fee_bp")?,
+        max_position_pct: numeric(raw, "max_position_pct")?,
+        max_drawdown_pct: numeric(raw, "max_drawdown_pct")?,
+    }
+    let bars = root.field("candles")?
+    let candles = Vec.new<neuratrade.grid.Candle>()
+    while bars.next_elem()? is .Some(bar) {
+        candles.push(neuratrade.grid.Candle {
+            ts_ms: bar.field("ts_ms")?.as_i64()?,
+            open: decimal_field(bar, "open")?,
+            high: decimal_field(bar, "high")?,
+            low: decimal_field(bar, "low")?,
+            close: decimal_field(bar, "close")?,
+        })
+    }
+    let initial = decimal_field(root, "initial_capital")?
+    encode(neuratrade.grid.replay(initial, config, candles.items.slice(0u64, candles.len()))?)
+}
+
+pub fn main() -> u8 needs { std.sys.Stdio } {
+    let bytes = std.sys.Stdio.read_all_bytes(16_777_216u64) ?? return 1u8
+    let input = bytes.to_str() ?? return 1u8
+    let line_no = 0u64
+    for line in input.lines() {
+        line_no += 1u64
+        if line.is_empty() { continue }
+        let result = observe(line) ?? {
+            std.sys.Stdio.write_err_bytes("invalid grid replay input at line $line_no\n") ?? ()
+            return 1u8
+        }
+        std.sys.Stdio.write_out("$result\n") ?? return 1u8
+    }
+    0u8
+}
+
+test "paper grid replay conserves capital and preserves a single position" (seed: u64, mut tape: std.Tape) {
+    let initial = decimal.Decimal.from_u64(100u64 + tape.pick(10_000u64))
+    let config = neuratrade.grid.Config {
+        step_bp: 100.0, target_ratio_x100: 100.0, grid_max_grids: 1u64 + tape.pick(6u64),
+        slippage_bps: tape.pick(60u64).to_f64(), grid_pause_after_loss_bars: tape.pick(5u64),
+        trend_filter_period: 0u64, only_with_trend: false, chop_gate_adx: 0.0,
+        leverage: 1.0 + tape.pick(8u64).to_f64(), maker_fee_bp: 6.0, taker_fee_bp: 9.0,
+        max_position_pct: 10.0, max_drawdown_pct: 100.0,
+    }
+    let candles = Vec.new<neuratrade.grid.Candle>()
+    let n = 1u64 + tape.pick(32u64)
+    for i in 0u64..n {
+        let mid = 80u64 + tape.pick(40u64)
+        let center = decimal.Decimal.from_u64(mid)
+        candles.push(neuratrade.grid.Candle {
+            ts_ms: i.to_i64(), open: center, close: center,
+            low: decimal.Decimal.from_u64(mid - tape.pick(8u64)),
+            high: decimal.Decimal.from_u64(mid + tape.pick(8u64)),
+        })
+    }
+    let empty = neuratrade.grid.replay(initial, config, [])?
+    assert empty.fills.is_empty() && empty.ledger.is_empty() && empty.state.last_ts_ms is .None
+    let first = candles[0u64]
+    assert (neuratrade.grid.replay(initial, config, [first, first]) ?? empty).state.last_ts_ms is .None
+    let cap = config.grid_max_grids.to_i64()
+    let crossings = neuratrade.grid.rung_crossings([100_000_000, 115_000_000, 120_000_000, 85_000_000, 80_000_000], 100, cap)?
+    assert crossings.len() == 2u64
+    assert crossings[0u64].at == 1u64 && crossings[0u64].rung == cap
+    assert crossings[1u64].at == 3u64 && crossings[1u64].rung == -cap
+    assert crossings[0u64].price_micros == 100_000_000 + cap * 1_000_000
+    assert crossings[1u64].price_micros == 100_000_000 - cap * 1_000_000
+    let result = neuratrade.grid.replay(initial, config, candles.items.slice(0u64, candles.len()))?
+    let repeated = neuratrade.grid.replay(initial, config, candles.items.slice(0u64, candles.len()))?
+    assert neuratrade.grid_parity.encode(result) == neuratrade.grid_parity.encode(repeated)
+    assert result.state.peak_capital.ge(result.state.capital)
+    assert result.state.paused <= config.grid_pause_after_loss_bars
+    assert result.state.last_ts_ms == .Some((n - 1u64).to_i64())
+    let balance = initial
+    let open = false
+    let closures = 0u64
+    for fill in result.fills {
+        assert fill.price.is_positive() && fill.qty.is_positive()
+        assert (fill.reason == .Entry) != open
+        open = !open
+        if !open { closures += 1u64 }
+    }
+    assert closures == result.ledger.len()
+    assert open == (result.state.position is .Some(_))
+    for close in result.ledger {
+        assert close.capital_before.cmp(balance) == .Equal
+        assert close.capital_after.checked_sub(balance)?.cmp(close.realized_pnl) == .Equal
+        assert !close.fee.is_negative()
+        assert !close.capital_after.is_negative()
+        balance = close.capital_after
+    }
+    assert balance.cmp(result.state.capital) == .Equal
+}
