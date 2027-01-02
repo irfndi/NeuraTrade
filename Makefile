@@ -195,7 +195,7 @@ native-ship: ## Print the box deploy recipe (set BOX_HOST; prints only)
 	@echo "scp crates/target/x86_64-unknown-linux-gnu/release/nt-cli $${BOX_HOST:?set BOX_HOST}:/opt/neuratrade/bin/nt-cli"
 	@echo "ssh $${BOX_HOST:?set BOX_HOST} 'pm2 restart nt-cli'"
 
-.PHONY: blood-check blood-test blood-build blood-parity blood-grid-parity migration-status
+.PHONY: blood-check blood-test blood-build blood-parity blood-grid-parity migration-status scalping-signal-fixtures
 
 PARITY_FIXTURES_DIR ?= fixtures/money-risk-parity
 
@@ -239,3 +239,6 @@ blood-parity: ## Compare the isolated Blood port to the frozen TS parity fixture
 
 migration-status: ## Measure progress against the frozen Blood migration baseline
 	@python3 scripts/blood-migration-counter.py
+
+scalping-signal-fixtures: ## Verify frozen TypeScript scalping signal-flow golden fixtures
+	@bun scripts/check-scalping-signal-parity.ts
