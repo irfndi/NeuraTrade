@@ -77,8 +77,12 @@ jobs:
 
       - name: Check deliberately broken kill-switch guard
         run: |
-          status=0
+          output="$RUNNER_TEMP/broken-kill-switch.log"
+          statuses=(0 0)
           ./tla-blood/tla-blood verification/tla/RiskApproval.tla \
-            --cfg verification/tla/RiskApprovalBrokenKillSwitch.cfg || status=$?
-          echo "RiskApprovalBrokenKillSwitch exited $status (expected 12)"
-          test "$status" -eq 12
+            --cfg verification/tla/RiskApprovalBrokenKillSwitch.cfg 2>&1 \
+            | tee "$output" || statuses=("${PIPESTATUS[@]}")
+          echo "RiskApprovalBrokenKillSwitch exited ${statuses[0]} (expected 12)"
+          test "${statuses[0]}" -eq 12
+          test "${statuses[1]}" -eq 0
+          grep -Fq 'Invariant NoEntryWithEngagedKillSwitch is violated' "$output"
