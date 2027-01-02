@@ -1,0 +1,489 @@
+[
+  {
+    "name": "basic_long_short",
+    "inputs": {
+      "market": {
+        "exchange": "bybit-futures",
+        "symbol": "BTC/USDT:USDT",
+        "timeframe": "15m"
+      },
+      "initial_capital": 1000,
+      "config": {
+        "step_bp": 100,
+        "target_ratio_x100": 100,
+        "grid_max_grids": 2,
+        "slippage_bps": 50,
+        "grid_pause_after_loss_bars": 0,
+        "trend_filter_period": 0,
+        "chop_gate_adx": 0,
+        "leverage": 1,
+        "maker_fee_bp": 6,
+        "taker_fee_bp": 6,
+        "max_position_pct": 10,
+        "max_drawdown_pct": 100
+      },
+      "rust_risk": {
+        "min_capital": 100,
+        "max_position_pct": 10,
+        "max_notional_pct": 100,
+        "max_drawdown_pct": 15,
+        "max_daily_loss_pct": 5,
+        "max_trades_per_day": 10,
+        "max_leverage": 10
+      },
+      "candles": [
+        {
+          "ts_ms": 0,
+          "open": 100,
+          "high": 100.3,
+          "low": 99.8,
+          "close": 100.1,
+          "volume": 1
+        },
+        {
+          "ts_ms": 7200000,
+          "open": 100,
+          "high": 100.5,
+          "low": 98.5,
+          "close": 99.5,
+          "volume": 1
+        },
+        {
+          "ts_ms": 14400000,
+          "open": 100.5,
+          "high": 100.6,
+          "low": 99.9,
+          "close": 100.4,
+          "volume": 1
+        },
+        {
+          "ts_ms": 21600000,
+          "open": 100,
+          "high": 101.6,
+          "low": 99.3,
+          "close": 101.2,
+          "volume": 1
+        },
+        {
+          "ts_ms": 28800000,
+          "open": 100.8,
+          "high": 102.6,
+          "low": 100.2,
+          "close": 102.3,
+          "volume": 1
+        },
+        {
+          "ts_ms": 36000000,
+          "open": 102.3,
+          "high": 102.5,
+          "low": 102.1,
+          "close": 102.2,
+          "volume": 1
+        }
+      ]
+    },
+    "ts": {
+      "fills": [
+        {
+          "ts_ms": 7200000,
+          "side": "long",
+          "reason": "entry",
+          "price": "99.495",
+          "qty": "1.0050756319413035831"
+        },
+        {
+          "ts_ms": 14400000,
+          "side": "long",
+          "reason": "target",
+          "price": "100.5",
+          "qty": "1.0050756319413035831"
+        },
+        {
+          "ts_ms": 21600000,
+          "side": "short",
+          "reason": "entry",
+          "price": "100.49751243781094527",
+          "qty": "0.99593519951995199523"
+        },
+        {
+          "ts_ms": 28800000,
+          "side": "short",
+          "reason": "stop",
+          "price": "103.02608",
+          "qty": "0.99593519951995199523"
+        }
+      ],
+      "ledger": [
+        {
+          "entry_ts_ms": 7200000,
+          "ts_ms": 14400000,
+          "side": "long",
+          "reason": "target",
+          "capital_before": "1000",
+          "capital_after": "1000.8901010101010101",
+          "realized_pnl": "0.8901010101010101",
+          "fee": "0.12"
+        },
+        {
+          "entry_ts_ms": 21600000,
+          "ts_ms": 28800000,
+          "side": "short",
+          "reason": "stop",
+          "capital_before": "1000.8901010101010101",
+          "capital_after": "998.25170475843136314",
+          "realized_pnl": "-2.63839625166964696",
+          "fee": "0.12010681212121212121"
+        }
+      ],
+      "final_state": {
+        "capital": "998.25170475843136314",
+        "peak_capital": "1000.8901010101010101",
+        "last_ts_ms": 36000000,
+        "position": null
+      },
+      "native_state": {
+        "paused": 0,
+        "killed": false
+      }
+    },
+    "rust": {
+      "fills": [
+        {
+          "price": "99.495",
+          "qty": "1.005075",
+          "reason": "entry",
+          "side": "long",
+          "ts_ms": 7200000
+        },
+        {
+          "price": "100.5",
+          "qty": "1.005075",
+          "reason": "target",
+          "side": "long",
+          "ts_ms": 14400000
+        },
+        {
+          "price": "100.495",
+          "qty": "0.995074",
+          "reason": "entry",
+          "side": "short",
+          "ts_ms": 21600000
+        },
+        {
+          "price": "103.023555",
+          "qty": "0.995074",
+          "reason": "stop",
+          "side": "short",
+          "ts_ms": 28800000
+        }
+      ],
+      "final_state": {
+        "capital": "998.251888",
+        "last_ts_ms": 36000000,
+        "peak_capital": "1000.889495",
+        "position": null
+      },
+      "ledger": [
+        {
+          "capital_after": "1000.889495",
+          "capital_before": "1000",
+          "entry_ts_ms": 7200000,
+          "fee": "0.120605",
+          "realized_pnl": "0.889495",
+          "reason": "target",
+          "side": "long",
+          "ts_ms": 14400000
+        },
+        {
+          "capital_after": "998.251888",
+          "capital_before": "1000.889495",
+          "entry_ts_ms": 21600000,
+          "fee": "0.121508",
+          "realized_pnl": "-2.637607",
+          "reason": "stop",
+          "side": "short",
+          "ts_ms": 28800000
+        }
+      ],
+      "native_ledger": {
+        "entries": [
+          {
+            "fee": "0.059999",
+            "gross": "-99.999937",
+            "net": "-100.059936",
+            "reason": "entry",
+            "side": "long",
+            "signed_qty": "1.005075",
+            "ts_ms": 7200000
+          },
+          {
+            "fee": "0.060606",
+            "gross": "101.010037",
+            "net": "100.949431",
+            "reason": "target",
+            "side": "long",
+            "signed_qty": "-1.005075",
+            "ts_ms": 14400000
+          },
+          {
+            "fee": "0.059999",
+            "gross": "99.999961",
+            "net": "99.939962",
+            "reason": "entry",
+            "side": "short",
+            "signed_qty": "-0.995074",
+            "ts_ms": 21600000
+          },
+          {
+            "fee": "0.061509",
+            "gross": "-102.51606",
+            "net": "-102.577569",
+            "reason": "stop",
+            "side": "short",
+            "signed_qty": "0.995074",
+            "ts_ms": 28800000
+          }
+        ],
+        "fees": "0.242113",
+        "gross": "-1.505999",
+        "net": "-1.748112"
+      },
+      "native_state": {
+        "bars_consumed": 6,
+        "day_fills": 4,
+        "day_index": 0,
+        "day_start_capital": "1000",
+        "fill_count": 4,
+        "open_entry_net": null,
+        "window_fills": []
+      }
+    }
+  },
+  {
+    "name": "symmetric_zero_slip",
+    "inputs": {
+      "market": {
+        "exchange": "bybit-futures",
+        "symbol": "BTC/USDT:USDT",
+        "timeframe": "15m"
+      },
+      "initial_capital": 1000,
+      "config": {
+        "step_bp": 100,
+        "target_ratio_x100": 100,
+        "grid_max_grids": 2,
+        "slippage_bps": 0,
+        "grid_pause_after_loss_bars": 0,
+        "trend_filter_period": 0,
+        "chop_gate_adx": 0,
+        "leverage": 1,
+        "maker_fee_bp": 6,
+        "taker_fee_bp": 6,
+        "max_position_pct": 10,
+        "max_drawdown_pct": 100
+      },
+      "rust_risk": {
+        "min_capital": 100,
+        "max_position_pct": 10,
+        "max_notional_pct": 100,
+        "max_drawdown_pct": 15,
+        "max_daily_loss_pct": 5,
+        "max_trades_per_day": 10,
+        "max_leverage": 10
+      },
+      "candles": [
+        {
+          "ts_ms": 0,
+          "open": 100,
+          "high": 100.3,
+          "low": 99.8,
+          "close": 100.1,
+          "volume": 1
+        },
+        {
+          "ts_ms": 7200000,
+          "open": 100,
+          "high": 100.5,
+          "low": 98.5,
+          "close": 99.5,
+          "volume": 1
+        },
+        {
+          "ts_ms": 14400000,
+          "open": 100.5,
+          "high": 100.6,
+          "low": 99.9,
+          "close": 100.4,
+          "volume": 1
+        },
+        {
+          "ts_ms": 21600000,
+          "open": 100,
+          "high": 101.6,
+          "low": 99.3,
+          "close": 101.2,
+          "volume": 1
+        },
+        {
+          "ts_ms": 28800000,
+          "open": 100.8,
+          "high": 102.6,
+          "low": 100.2,
+          "close": 102.3,
+          "volume": 1
+        },
+        {
+          "ts_ms": 36000000,
+          "open": 102.3,
+          "high": 102.5,
+          "low": 102.1,
+          "close": 102.2,
+          "volume": 1
+        }
+      ]
+    },
+    "ts": {
+      "fills": [
+        {
+          "ts_ms": 7200000,
+          "side": "long",
+          "reason": "entry",
+          "price": "99",
+          "qty": "1.010101010101010101"
+        },
+        {
+          "ts_ms": 14400000,
+          "side": "long",
+          "reason": "target",
+          "price": "100.005",
+          "qty": "1.010101010101010101"
+        },
+        {
+          "ts_ms": 21600000,
+          "side": "short",
+          "reason": "entry",
+          "price": "101",
+          "qty": "0.99098529852985298535"
+        }
+      ],
+      "ledger": [
+        {
+          "entry_ts_ms": 7200000,
+          "ts_ms": 14400000,
+          "side": "long",
+          "reason": "target",
+          "capital_before": "1000",
+          "capital_after": "1000.8951515151515152",
+          "realized_pnl": "0.8951515151515152",
+          "fee": "0.12"
+        }
+      ],
+      "final_state": {
+        "capital": "1000.8951515151515152",
+        "peak_capital": "1000.8951515151515152",
+        "last_ts_ms": 36000000,
+        "position": {
+          "side": "short",
+          "price": "101",
+          "qty": "0.99098529852985298535",
+          "entry_ts_ms": 21600000
+        }
+      },
+      "native_state": {
+        "paused": 0,
+        "killed": false
+      }
+    },
+    "rust": {
+      "fills": [
+        {
+          "price": "99",
+          "qty": "1.010101",
+          "reason": "entry",
+          "side": "long",
+          "ts_ms": 7200000
+        },
+        {
+          "price": "100.005",
+          "qty": "1.010101",
+          "reason": "target",
+          "side": "long",
+          "ts_ms": 14400000
+        },
+        {
+          "price": "101",
+          "qty": "0.990099",
+          "reason": "entry",
+          "side": "short",
+          "ts_ms": 21600000
+        }
+      ],
+      "final_state": {
+        "capital": "1000.894543",
+        "last_ts_ms": 36000000,
+        "peak_capital": "1000.894543",
+        "position": {
+          "entry_ts_ms": 21600000,
+          "price": "101",
+          "qty": "0.990099",
+          "side": "short"
+        }
+      },
+      "ledger": [
+        {
+          "capital_after": "1000.894543",
+          "capital_before": "1000",
+          "entry_ts_ms": 7200000,
+          "fee": "0.120608",
+          "realized_pnl": "0.894543",
+          "reason": "target",
+          "side": "long",
+          "ts_ms": 14400000
+        }
+      ],
+      "native_ledger": {
+        "entries": [
+          {
+            "fee": "0.059999",
+            "gross": "-99.999999",
+            "net": "-100.059998",
+            "reason": "entry",
+            "side": "long",
+            "signed_qty": "1.010101",
+            "ts_ms": 7200000
+          },
+          {
+            "fee": "0.060609",
+            "gross": "101.01515",
+            "net": "100.954541",
+            "reason": "target",
+            "side": "long",
+            "signed_qty": "-1.010101",
+            "ts_ms": 14400000
+          },
+          {
+            "fee": "0.059999",
+            "gross": "99.999999",
+            "net": "99.94",
+            "reason": "entry",
+            "side": "short",
+            "signed_qty": "-0.990099",
+            "ts_ms": 21600000
+          }
+        ],
+        "fees": "0.180607",
+        "gross": "101.01515",
+        "net": "100.834543"
+      },
+      "native_state": {
+        "bars_consumed": 6,
+        "day_fills": 3,
+        "day_index": 0,
+        "day_start_capital": "1000",
+        "fill_count": 3,
+        "open_entry_net": "99.94",
+        "window_fills": []
+      }
+    }
+  }
+]
