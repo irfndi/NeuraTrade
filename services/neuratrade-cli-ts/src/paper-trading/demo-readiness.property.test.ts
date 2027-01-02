@@ -68,8 +68,8 @@ function corruptTrade(
 }
 
 describe("evaluateDemoSoak property coverage", () => {
-  it("never produces non-finite metrics for bounded live-fill PnL sequences", () => {
-    fc.assert(
+  it("never produces non-finite metrics for bounded live-fill PnL sequences", async () => {
+    await fc.assert(
       fc.property(
         fc.array(fc.integer({ min: -50, max: 50 }), {
           minLength: 0,
@@ -96,8 +96,8 @@ describe("evaluateDemoSoak property coverage", () => {
     );
   });
 
-  it("fails closed for every generated incomplete live-fill corruption", () => {
-    fc.assert(
+  it("fails closed for every generated incomplete live-fill corruption", async () => {
+    await fc.assert(
       fc.property(
         fc.integer({ min: 0, max: 49 }),
         fc.constantFrom(

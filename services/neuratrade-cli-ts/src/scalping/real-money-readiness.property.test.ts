@@ -165,8 +165,8 @@ function decimalPerturbations(value: string): readonly string[] {
 }
 
 describe("real-money readiness fingerprint properties", () => {
-  it("is invariant to object key order", () => {
-    fc.assert(
+  it("is invariant to object key order", async () => {
+    await fc.assert(
       fc.property(
         fc.record({
           schema: fc.constant("real-money-readiness/v1"),
@@ -230,8 +230,8 @@ describe("real-money readiness fingerprint properties", () => {
     );
   });
 
-  it("fingerprints decimal values canonically under arbitrary padding", () => {
-    fc.assert(
+  it("fingerprints decimal values canonically under arbitrary padding", async () => {
+    await fc.assert(
       fc.property(
         fc.record({
           gridStepPct: fc.oneof(
@@ -292,11 +292,11 @@ describe("real-money readiness fingerprint properties", () => {
     );
   });
 
-  it("rejects any threshold override that weakens or malforms a default", () => {
+  it("rejects any threshold override that weakens or malforms a default", async () => {
     const numericKeys = Object.entries(DEFAULT_READINESS_THRESHOLDS)
       .filter(([, value]) => S.is(S.Number)(value))
       .map(([key]) => key) as Array<keyof ReadinessThresholds>;
-    fc.assert(
+    await fc.assert(
       fc.property(
         fc.record({
           key: fc.constantFrom(...numericKeys),
@@ -320,12 +320,12 @@ describe("real-money readiness fingerprint properties", () => {
     );
   });
 
-  it("never flips PASS to FAIL when evidence is strictly strengthened", () => {
+  it("never flips PASS to FAIL when evidence is strictly strengthened", async () => {
     const base = baseInput();
     const baseReport = evaluateRealMoneyReadiness(base);
     expect(baseReport.status).toBe("PASS");
 
-    fc.assert(
+    await fc.assert(
       fc.property(
         fc.record({
           extraTrades: fc.integer({ min: 0, max: 500 }),

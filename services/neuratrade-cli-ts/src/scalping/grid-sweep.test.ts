@@ -71,8 +71,8 @@ describe("grid sweep readiness floors", () => {
     });
   });
 
-  it("is monotone: improving any metric never flips a PASS to FAIL", () => {
-    fc.assert(
+  it("is monotone: improving any metric never flips a PASS to FAIL", async () => {
+    await fc.assert(
       fc.property(rowArbitrary, (row) => {
         const base = passesGridSweepFloors(row);
         if (!base) return; // only meaningful for rows that already pass
@@ -115,8 +115,8 @@ describe("grid sweep readiness floors", () => {
     );
   });
 
-  it("is monotone: relaxing any floor never flips a PASS to FAIL", () => {
-    fc.assert(
+  it("is monotone: relaxing any floor never flips a PASS to FAIL", async () => {
+    await fc.assert(
       fc.property(rowArbitrary, floorsArbitrary, (row, floors) => {
         const base = passesGridSweepFloors(row, floors);
         if (!base) return;

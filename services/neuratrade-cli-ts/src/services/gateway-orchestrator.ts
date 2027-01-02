@@ -441,7 +441,6 @@ export const GatewayOrchestratorLive: Layer.Layer<
           JWT_SECRET: jwtSecret,
           ADMIN_API_KEY: adminAPIKey,
           SENTRY_ENVIRONMENT: process.env.SENTRY_ENVIRONMENT ?? "production",
-          SENTRY_DSN: process.env.SENTRY_DSN ?? "",
           AI_API_KEY: config.ai_api_key,
           AI_BASE_URL: config.ai.base_url ?? "",
           AI_PROVIDER: config.ai.provider,

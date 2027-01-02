@@ -116,7 +116,7 @@ describe("computeFillFrequencyPct", () => {
     expect(computeFillFrequencyPct(candles, 2, 80)).toBe(100);
   });
 
-  it("stays within 0..100 and never rises as the grid step widens", () => {
+  it("stays within 0..100 and never rises as the grid step widens", async () => {
     const arbCandle = fc
       .record({
         open: fc.double({ min: 1, max: 1000, noNaN: true }),
@@ -128,7 +128,7 @@ describe("computeFillFrequencyPct", () => {
         high: open + up,
         low: open - down,
       }));
-    fc.assert(
+    await fc.assert(
       fc.property(
         fc.array(arbCandle, { minLength: 1, maxLength: 50 }),
         fc.double({ min: 0.1, max: 5, noNaN: true }),

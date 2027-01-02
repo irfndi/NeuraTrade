@@ -95,6 +95,8 @@ class FakeRepo implements PaperTradingRepositoryService {
   state: FlowTradeState | null = null;
 
   ensureTables = () => Effect.void;
+  /** In-memory flow fake: no grid ledger, explicit no-op fence. */
+  acquireGridLedgerWriter = () => Effect.void;
   getOpenPosition = () => Effect.die(new Error("unused"));
   saveOpenPosition = () => Effect.die(new Error("unused"));
   closePosition = () => Effect.die(new Error("unused"));

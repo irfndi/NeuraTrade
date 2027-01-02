@@ -19,4 +19,5 @@ Package {
         Grant { via: ["http.tls", "tls.io"], source: .Blood, caps: [.Fs, .Net] }
     ]
     toolchain: "0.0.30"
+    ffi: Ffi { symbols: ["neuratrade_blood_abi_version", "neuratrade_blood_calculate_sma"] }
 }

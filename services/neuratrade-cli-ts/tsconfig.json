@@ -14,7 +14,14 @@
     "allowJs": true,
     "types": ["bun"]
   },
-  "include": ["**/*.ts", "**/*.tsx", "**/*.js", "**/*.jsx"],
+  "include": [
+    "**/*.ts",
+    "**/*.tsx",
+    "**/*.js",
+    "**/*.jsx",
+    "../../scripts/check-blood-bridge-parity.ts",
+    "../../scripts/bench-blood-bridge.ts"
+  ],
   "exclude": ["node_modules", "dist"],
   "plugins": [
     {

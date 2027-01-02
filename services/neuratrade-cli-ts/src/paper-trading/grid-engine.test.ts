@@ -6,6 +6,7 @@ import {
 } from "../market-data/gateway.js";
 import type { Candle } from "../market-data/types.js";
 import {
+  GRID_LEDGER_WRITER_BUSY,
   PaperTradingRepository,
   PaperTradingRepositoryError,
   type BreakerNotificationPending,
@@ -93,6 +94,11 @@ class InMemoryPaperRepository implements PaperTradingRepositoryService {
   }
 
   ensureTables() {
+    return Effect.void;
+  }
+
+  /** In-memory fake: no persisted ledger, so the required fence is a no-op. */
+  acquireGridLedgerWriter() {
     return Effect.void;
   }
 
@@ -194,16 +200,26 @@ class InMemoryPaperRepository implements PaperTradingRepositoryService {
           (r) => r.id !== recoveryId,
         );
       }
-      this.gridTrades.push(trade);
-      this.gridState = state;
+      const alreadyBooked = this.gridTrades.some((t) => t.id === trade.id);
+      if (!alreadyBooked) {
+        this.gridTrades.push(trade);
+        this.gridState = state;
+      }
       const pending: BreakerNotificationPending = {
         id: trade.id,
         realizedPnl: trade.capitalAfter.minus(trade.capitalBefore),
         startOfDayCapital: trade.capitalBefore,
         date: trade.closedAt.toISOString().slice(0, 10),
       };
-      this.pendingBreakerNotifications.push(pending);
-      return pending;
+      if (!this.pendingBreakerNotifications.some((n) => n.id === trade.id)) {
+        this.pendingBreakerNotifications.push(pending);
+      }
+      return {
+        ...pending,
+        outcome: alreadyBooked
+          ? ("already_booked" as const)
+          : ("booked" as const),
+      };
     });
   }
 
@@ -654,6 +670,45 @@ describe("grid paper engine", () => {
     const expectedLevel = lastBar.open * (1 - opts.gridStepPct / 100);
     expect(lastBar.low).toBeLessThanOrEqual(expectedLevel);
     expect(orders[0].price).toBeCloseTo(expectedLevel, 6);
+  });
+
+  it("treats writer contention during live entry persistence as backoff, not a kill-switch failure", async () => {
+    const repo = new InMemoryPaperRepository();
+    const { adapter, orders } = makeTrackingFuturesAdapter();
+    const busy = Object.create(repo) as PaperTradingRepositoryService;
+    Object.assign(busy, {
+      saveGridState: () =>
+        Effect.fail(
+          new PaperTradingRepositoryError(
+            "grid ledger writer contention (test injection)",
+            undefined,
+            GRID_LEDGER_WRITER_BUSY,
+          ),
+        ),
+    });
+    let engagements = 0;
+    const killSwitch: KillSwitchService = {
+      ...makeKillSwitch(),
+      engage: () =>
+        Effect.sync(() => {
+          engagements++;
+        }),
+    };
+
+    const result = await runWithRepo(
+      makeOptions({ isLive: true }),
+      busy,
+      makeCandles(20, 1000, "oscillate"),
+      adapter,
+      undefined,
+      undefined,
+      killSwitch,
+    );
+
+    expect(result.action).toBe("hold");
+    expect(result.note).toContain("grid ledger writer busy");
+    expect(orders.length).toBeGreaterThan(0);
+    expect(engagements).toBe(0);
   });
 
   it("refuses to resume a legacy open state without provenance", async () => {
@@ -1143,6 +1198,7 @@ describe("grid paper engine", () => {
 
   it("uses confirmed live fill quantity and fees for capital accounting", () => {
     const result = buildGridCloseTrade({
+      generation: 0,
       options: makeOptions({ isLive: true }),
       state: {
         entryFillSource: "live",
@@ -1159,6 +1215,7 @@ describe("grid paper engine", () => {
       maxPositionPct: 100,
       leverage: 10,
       openedAt: new Date("2026-01-01T00:00:00.000Z"),
+      closedAt: new Date("2026-01-01T00:15:00.000Z"),
       entryEvidence: {
         orderId: "entry",
         filledQty: money("0.5"),
@@ -1189,6 +1246,7 @@ describe("grid paper engine", () => {
 
   it("records a confirmed loss below the allocation floor instead of clamping it away", () => {
     const result = buildGridCloseTrade({
+      generation: 0,
       options: makeOptions({ isLive: true }),
       state: {
         entryFillSource: "live",
@@ -1207,6 +1265,7 @@ describe("grid paper engine", () => {
       maxPositionPct: 50,
       leverage: 10,
       openedAt: new Date("2026-01-01T00:00:00.000Z"),
+      closedAt: new Date("2026-01-01T00:15:00.000Z"),
       entryEvidence: {
         orderId: "entry",
         filledQty: money("0.5"),
@@ -1928,6 +1987,73 @@ describe("grid paper engine", () => {
     expect(repo.confirmedCloseRecoveries).toHaveLength(1);
     expect(repo.confirmedCloseRecoveries[0]?.id).toContain("grid-close:");
     expect(repo.confirmedCloseRecoveries[0]?.payload).toContain("exitOrderId");
+  });
+
+  it("treats grid writer contention during close booking as backoff, not a kill-switch failure", async () => {
+    const repo = new InMemoryPaperRepository();
+    const { adapter, closes } = makeTrackingFuturesAdapter();
+    const candles = makeCandles(20, 1000, "oscillate");
+    const opts = makeOptions({ isLive: true, gridPauseAfterLossBars: 0 });
+    const busy = Object.create(repo) as PaperTradingRepositoryService;
+    Object.assign(busy, {
+      recordGridExit: () =>
+        Effect.fail(
+          new PaperTradingRepositoryError(
+            "grid ledger writer contention (test injection)",
+            undefined,
+            GRID_LEDGER_WRITER_BUSY,
+          ),
+        ),
+    });
+    let engagements = 0;
+    const killSwitch: KillSwitchService = {
+      ...makeKillSwitch(),
+      engage: () =>
+        Effect.sync(() => {
+          engagements++;
+        }),
+    };
+
+    let busyResult: Awaited<ReturnType<typeof runWithRepo>> | null = null;
+    for (let attempt = 0; attempt < 10 && busyResult === null; attempt++) {
+      const result = await runWithRepo(
+        opts,
+        busy,
+        candles,
+        adapter,
+        undefined,
+        undefined,
+        killSwitch,
+      );
+      if (result.note.includes("grid ledger writer busy")) busyResult = result;
+    }
+
+    expect(busyResult).not.toBeNull();
+    expect(busyResult?.action).toBe("hold");
+    expect(closes.length).toBeGreaterThan(0);
+    expect(engagements).toBe(0);
+    expect(repo.confirmedCloseRecoveries).toHaveLength(1);
+    expect(
+      await Effect.runPromise(
+        repo.listRecentGridTrades("binance", "ETH/USDT", "15m", 100),
+      ),
+    ).toHaveLength(0);
+
+    const replayBusyResult = await runWithRepo(
+      opts,
+      busy,
+      candles,
+      adapter,
+      undefined,
+      undefined,
+      killSwitch,
+    );
+    expect(replayBusyResult.action).toBe("hold");
+    expect(replayBusyResult.note).toContain(
+      "confirmed-exit recovery replay deferred",
+    );
+    expect(closes).toHaveLength(1);
+    expect(engagements).toBe(0);
   });
 
   // PR #490 finding 1: the breaker write used to run AFTER the exit commit

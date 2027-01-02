@@ -16,16 +16,6 @@ service TelegramService {
   rpc SendRiskEvent(SendRiskEventRequest) returns (SendRiskEventResponse);
 }
 
-// UserService - Hosted by backend, called by telegram-service
-// Used for user operations without ADMIN_API_KEY
-service UserService {
-  rpc RegisterUser(RegisterUserRequest) returns (RegisterUserResponse);
-  rpc GetUserStatus(GetUserStatusRequest) returns (GetUserStatusResponse);
-  rpc GetUserPreferences(GetUserPreferencesRequest) returns (GetUserPreferencesResponse);
-  rpc SetUserPreferences(SetUserPreferencesRequest) returns (SetUserPreferencesResponse);
-  rpc GetOpportunities(GetOpportunitiesRequest) returns (GetOpportunitiesResponse);
-}
-
 message SendMessageRequest {
   string chat_id = 1;
   string text = 2;

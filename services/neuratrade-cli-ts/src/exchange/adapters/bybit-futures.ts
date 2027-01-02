@@ -179,6 +179,7 @@ export interface BybitOrderRequest {
   readonly qty: string;
   price?: string;
   reduceOnly?: boolean;
+  orderLinkId?: string;
 }
 
 export interface BybitOrderAck {
@@ -472,6 +473,7 @@ export type BybitRequestPayload = {
   timeInForce?: string;
   price?: string;
   reduceOnly?: boolean;
+  orderLinkId?: string;
   tpTriggerBy?: string;
   slTriggerBy?: string;
   tpslMode?: string;
@@ -924,6 +926,7 @@ function makeBybitClientImpl(
       if (order.orderType === "Limit") body.timeInForce = "GTC";
       if (order.price !== undefined) body.price = order.price;
       if (order.reduceOnly === true) body.reduceOnly = true;
+      if (order.orderLinkId !== undefined) body.orderLinkId = order.orderLinkId;
       return post("/v5/order/create", body, BybitOrderAckWireSchema).pipe(
         Effect.map((ack) => ({
           orderId: ack.orderId ?? "",
@@ -1537,6 +1540,9 @@ export function makeBybitFuturesAdapter(
       };
       if (request.type === "limit") order.price = price.toString();
       if (request.reduceOnly === true) order.reduceOnly = true;
+      if (request.clientOid !== undefined && request.clientOid !== "") {
+        order.orderLinkId = request.clientOid;
+      }
       // A proven negative acknowledgement proves no order executed
       // (reviews 6313160180 #1, 6313499252 #1): only a BybitApiError
       // carrying a business retCode — set solely where a decoded
@@ -1639,6 +1645,7 @@ export function makeBybitFuturesAdapter(
         marginMode: request.marginMode,
         leverage: request.leverage,
         reduceOnly: true,
+        clientOid: request.clientOid,
       });
     });
 

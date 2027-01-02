@@ -448,6 +448,7 @@ export function makeSimulatedFuturesExchangeAdapterService(
             marginMode: request.marginMode,
             leverage: request.leverage,
             reduceOnly: true,
+            clientOid: request.clientOid,
           });
         }),
 

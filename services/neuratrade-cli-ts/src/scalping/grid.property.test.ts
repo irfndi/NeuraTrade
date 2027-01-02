@@ -28,8 +28,8 @@ function candlesFromReturns(returns: readonly number[]): CandleLike[] {
 }
 
 describe("runGridBacktest property invariants", () => {
-  it("returns finite equity metrics and coherent trade records for valid candles", () => {
-    fc.assert(
+  it("returns finite equity metrics and coherent trade records for valid candles", async () => {
+    await fc.assert(
       fc.property(returnsArbitrary, (returns) => {
         const result = runGridBacktest(candlesFromReturns(returns), {
           gridStepPct: 0.5,
@@ -69,8 +69,8 @@ describe("runGridBacktest property invariants", () => {
     );
   });
 
-  it("replays the same fill sequence for the same seed", () => {
-    fc.assert(
+  it("replays the same fill sequence for the same seed", async () => {
+    await fc.assert(
       fc.property(returnsArbitrary, fc.integer(), (returns, fillSeed) => {
         const candles = candlesFromReturns(returns);
         const options = {

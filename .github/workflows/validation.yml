@@ -25,7 +25,7 @@ concurrency:
   cancel-in-progress: true
 
 env:
-  BUN_VERSION: "1.4.5"
+  BUN_VERSION: "1.5.0"
 
 jobs:
   frontend-quality:
@@ -56,14 +56,14 @@ jobs:
         run: cd services/telegram-service && bun install --frozen-lockfile
 
       - name: Check Telegram formatting
-        # Pinned (matches autofix's oxfmt@0.62.0): an unpinned formatter track
+        # Pinned (matches autofix's oxfmt@0.84.0): an unpinned formatter track
         # reformats churn across PRs as the tool updates.
-        run: cd services/telegram-service && bunx oxfmt@0.62.0 --check .
+        run: cd services/telegram-service && bunx oxfmt@0.84.0 --check .
 
       - name: Run Telegram lint
-        # Pinned to services/telegram-service/package.json's oxlint (1.97.0),
+        # Pinned to services/telegram-service/package.json's oxlint (1.99.0) through the effect-tsgo bridge,
         # mirroring the oxfmt pin above: an unpinned linter track drifts.
-        run: cd services/telegram-service && ./node_modules/.bin/oxlint .
+        run: cd services/telegram-service && ./node_modules/.bin/effect-tsgo oxlint .
 
       - name: Run Telegram build
         run: cd services/telegram-service && bun run build
@@ -81,15 +81,30 @@ jobs:
       - name: Install TypeScript CLI dependencies
         run: cd services/neuratrade-cli-ts && bun install --frozen-lockfile
 
+      - name: Install pinned Blood
+        run: |
+          scripts/install-blood-toolchain.sh
+          "$HOME/.blood/bin/blood" --version
+          echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
+
+      - name: Verify scalping signal fixtures
+        run: make scalping-signal-fixtures
+
+      - name: Verify Blood indicator parity
+        run: make blood-indicators-parity
+
       - name: Check TypeScript CLI formatting
-        # Pinned (matches autofix's oxfmt@0.62.0): an unpinned formatter track
+        # Pinned (matches autofix's oxfmt@0.84.0): an unpinned formatter track
         # reformats churn across PRs as the tool updates.
-        run: cd services/neuratrade-cli-ts && bunx oxfmt@0.62.0 --check .
+        run: cd services/neuratrade-cli-ts && bunx oxfmt@0.84.0 --check . "$GITHUB_WORKSPACE/scripts/check-blood-bridge-parity.ts" "$GITHUB_WORKSPACE/scripts/bench-blood-bridge.ts"
 
       - name: Run TypeScript CLI lint
-        # Pinned to services/neuratrade-cli-ts/package.json's oxlint (1.97.0,
-        # same as telegram-service's), mirroring oxfmt above.
-        run: cd services/neuratrade-cli-ts && ./node_modules/.bin/oxlint .
+        # Pinned to services/neuratrade-cli-ts/package.json's oxlint (1.99.0,
+        # same as telegram-service's) through the effect-tsgo bridge, mirroring oxfmt above.
+        run: cd services/neuratrade-cli-ts && ./node_modules/.bin/effect-tsgo oxlint . "$GITHUB_WORKSPACE/scripts/check-blood-bridge-parity.ts" "$GITHUB_WORKSPACE/scripts/bench-blood-bridge.ts"
+
+      - name: Check Blood bridge import boundary
+        run: python3 scripts/check-blood-import-boundary.py
 
       - name: Run TypeScript CLI typecheck
         run: cd services/neuratrade-cli-ts && bunx tsc --noEmit
