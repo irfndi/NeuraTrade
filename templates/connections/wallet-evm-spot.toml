@@ -1,0 +1,47 @@
+# Default template: EVM On-Chain Wallet / DEX Spot connection
+# Copy to $NEURATRADE_HOME/connections/<your-id>.toml and configure RPC + signer.
+# Private keys must never be stored in plaintext here.
+
+schema_version = 1
+id = "evm-wallet-default"
+kind = "wallet"
+venue = "uniswap-v3"
+network = "testnet" # testnet | mainnet
+enabled = true
+
+[auth]
+signer_ref = "wallet_signer:hardware:ledger-0"
+# Alternatives:
+# signer_ref = "kms:aws:arn:aws:kms:us-east-1:000000000000:key/example"
+# signer_ref = "file:/run/secrets/evm_signer_key"
+
+[chain]
+chain_id = 42161
+rpc_url_ref = "env:ARBITRUM_RPC_URL"
+ws_url_ref = "env:ARBITRUM_WS_URL"
+wallet_address_ref = "env:EVM_WALLET_ADDRESS"
+gas_limit_gwei = 2
+max_slippage_bps = 30
+
+[limits]
+max_total_capital_usdt = "250.00"
+max_concurrent_profiles = 2
+rate_limit_rps = 5
+max_open_orders = 5
+
+[fees]
+taker_fee_bp = 5
+maker_fee_bp = 0
+default_slippage_bp = 10
+funding_interval_hours = 0
+
+[defaults]
+product_type = "SPOT"
+margin_mode = "cash"
+leverage = 1
+timeframe = "15m"
+
+[attribution]
+# Optional DEX aggregator/router fee recipient or partner code (never a secret).
+builder_code = ""
+builder_fee_bp = 0

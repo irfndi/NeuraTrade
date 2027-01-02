@@ -1,0 +1,77 @@
+# Default template: Multi-Strategy Composite Ensemble (YAML 1.2.2 example)
+# Strictly data-only and version-pinned. Local risk caps live separately in
+# $NEURATRADE_HOME/risk/<risk_policy>.toml and always clamp strategy_risk.
+
+schema_version: 1
+id: default-signal-ensemble
+name: Multi-Strategy Signal Ensemble (Paper)
+profile_version: "0.1.0"
+engine_version: ">=0.1.0 <1.0.0"
+connection: hyperliquid-default
+risk_policy: default-local-risk
+mode: paper
+
+capital:
+  allocated_usdt: "150.00"
+  rebalance_hours: 24
+  compound_profits: true
+
+universe:
+  symbols:
+    - BTC/USDT:USDT
+    - ETH/USDT:USDT
+  product_type: PERP
+  timeframe: 15m
+
+# Portable strategy risk hints — clamped by local risk_policy caps (can only tighten, never loosen).
+strategy_risk:
+  target_position_size_pct: 10
+  target_daily_loss_pct: 2
+  target_drawdown_pct: 5
+  target_leverage: 3
+
+strategy:
+  family: composite
+  steps:
+    - name: trend-sleeve
+      family: signal
+      template: trendFollowing
+      allocation_pct: 50
+      when:
+        - field: adx
+          op: ">="
+          value: 22
+      params:
+        use_atr_stops: true
+        atr_stop_multiplier_x100: 150
+        atr_take_profit_multiplier_x100: 300
+        max_bars_in_trade: 32
+    - name: reversion-sleeve
+      family: signal
+      template: meanReversion
+      allocation_pct: 30
+      when:
+        - field: adx
+          op: "<"
+          value: 22
+      params:
+        use_atr_stops: true
+        atr_stop_multiplier_x100: 200
+        atr_take_profit_multiplier_x100: 250
+        max_bars_in_trade: 24
+    - name: funding-carry-sleeve
+      family: signal
+      template: fundingCarry
+      allocation_pct: 20
+      params:
+        use_funding: true
+        funding_bias_threshold_bp: 1
+        max_bars_in_trade: 64
+
+marketplace:
+  publishable: true
+  slug: neuratrade/default-signal-ensemble
+  version: "0.1.0"
+  license: MIT
+  author: neuratrade
+  copytrade_mode: disabled

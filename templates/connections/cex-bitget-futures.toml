@@ -1,0 +1,37 @@
+# Default template: Bitget USDT-M Futures CEX connection
+# Copy to $NEURATRADE_HOME/connections/<your-id>.toml and set env vars.
+# Never put raw API keys or passphrases in this file.
+
+schema_version = 1
+id = "bitget-futures-default"
+kind = "cex"
+venue = "bitget-futures"
+network = "sandbox" # sandbox | testnet | mainnet
+enabled = true
+
+[auth]
+api_key_ref = "env:BITGET_API_KEY"
+api_secret_ref = "env:BITGET_API_SECRET"
+passphrase_ref = "env:BITGET_API_PASSPHRASE"
+
+[limits]
+max_total_capital_usdt = "500.00"
+max_concurrent_profiles = 4
+rate_limit_rps = 10
+max_open_orders = 20
+
+[fees]
+taker_fee_bp = 6
+maker_fee_bp = 2
+default_slippage_bp = 2
+funding_interval_hours = 8
+
+[defaults]
+product_type = "USDT-FUTURES"
+margin_mode = "isolated"
+leverage = 3
+timeframe = "5m"
+
+[attribution]
+# Optional venue broker/partner identifier for live adapter routing (never a secret).
+broker_id = ""

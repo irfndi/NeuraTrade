@@ -1,0 +1,22 @@
+# Default template: Operator Local Risk Caps (Fail-Closed)
+# Copy to $NEURATRADE_HOME/risk/<your-id>.toml.
+# Local risk caps are NEVER imported from external/marketplace profiles and
+# NEVER loosened by a profile's [strategy_risk] hints or CLI flags.
+
+schema_version = 1
+id = "default-local-risk"
+live_trading_enabled = false # fail-closed; explicit operator opt-in required
+
+[caps]
+min_capital_usdt = "10.00"
+max_position_size_pct = 10
+max_notional_pct = 100
+max_daily_loss_pct = 2
+max_drawdown_pct = 5
+max_trades_per_day = 10
+max_trades_per_window = 25
+max_window_fee_share_bp = 3500
+max_leverage = 3
+allowed_symbols = ["BTC/USDT:USDT", "ETH/USDT:USDT", "SOL/USDT:USDT"]
+allowed_product_types = ["USDT-FUTURES", "PERP"]
+kill_switch_scope = "global" # global | connection | profile
