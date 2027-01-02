@@ -37,9 +37,11 @@ import {
   type CircuitBreakerService,
 } from "../risk/circuit-breaker.js";
 import {
+  isGridLedgerWriterBusy,
   PaperTradingRepository,
   PaperTradingRepositoryError,
   type BreakerNotificationPending,
+  type GridExitRecordResult,
   type PaperTradingRepositoryService,
 } from "./repository.js";
 import type {
@@ -810,12 +812,14 @@ function resolveGridCandleIndex(
   return nextIndex === -1 ? null : nextIndex;
 }
 
+type GridStateSaveStatus = "saved" | "writer_busy" | "failed";
+
 function saveGridStateWithRetry(
   repo: PaperTradingRepositoryService,
   killSwitch: KillSwitchService,
   state: GridPaperState,
   failReason: string,
-): Effect.Effect<boolean, KillSwitchError> {
+): Effect.Effect<GridStateSaveStatus, KillSwitchError> {
   return Effect.gen(function* () {
     for (let attempt = 0; attempt < 3; attempt++) {
       // catchDefect folds a die (e.g. a JSON serialization bug inside the
@@ -833,11 +837,17 @@ function saveGridStateWithRetry(
         ),
         Effect.result,
       );
-      if (saved._tag === "Success") return true;
+      if (saved._tag === "Success") return "saved";
+      if (isGridLedgerWriterBusy(saved.failure)) {
+        yield* Effect.logWarning(
+          "[grid] saveGridState deferred: grid ledger writer is busy",
+        );
+        return "writer_busy";
+      }
       if (attempt < 2) yield* Effect.sleep(200 * (attempt + 1));
     }
     yield* killSwitch.engage(failReason);
-    return false;
+    return "failed";
   });
 }
 
@@ -896,7 +906,16 @@ function reconcileGridLiveState(
         state,
         "state save failed after position adoption",
       );
-      if (!persisted) {
+      if (persisted === "writer_busy") {
+        return {
+          state: input.state,
+          earlyResult: gridHoldResult(
+            input.state,
+            "grid ledger writer busy; live position adoption deferred (backoff)",
+          ),
+        };
+      }
+      if (persisted === "failed") {
         return {
           state,
           earlyResult: gridHoldResult(
@@ -1529,12 +1548,17 @@ function executeLiveGridEntry(
           "state save failed after order placement",
         );
         const note = `[LIVE] placed ${setup.side} ${size.toFixed(6)} then adopted ${currentPosition.success.side} ${currentPosition.success.quantity.toString()} @ ${currentPosition.success.entryPrice.toString()} (fill confirmation lost)`;
-        return persisted
-          ? { state, note }
-          : gridEntryHold(
-              state,
-              "KILL SWITCH ENGAGED: state save failed after order placement",
-            );
+        if (persisted === "saved") return { state, note };
+        if (persisted === "writer_busy") {
+          return gridEntryHold(
+            originalState,
+            "grid ledger writer busy; live entry adoption deferred (backoff)",
+          );
+        }
+        return gridEntryHold(
+          state,
+          "KILL SWITCH ENGAGED: state save failed after order placement",
+        );
       }
       return yield* Effect.fail(
         new ExchangeError(
@@ -1562,12 +1586,17 @@ function executeLiveGridEntry(
       "state save failed after order placement",
     );
     const note = `[LIVE] opened ${setup.side} @ ${state.entryPrice.toFixed(2)} size=${size.toFixed(6)} (leverage=${orderLeverage}x)`;
-    return persisted
-      ? { state, note }
-      : gridEntryHold(
-          state,
-          "KILL SWITCH ENGAGED: state save failed after order placement",
-        );
+    if (persisted === "saved") return { state, note };
+    if (persisted === "writer_busy") {
+      return gridEntryHold(
+        originalState,
+        "grid ledger writer busy; live entry state save deferred (backoff)",
+      );
+    }
+    return gridEntryHold(
+      state,
+      "KILL SWITCH ENGAGED: state save failed after order placement",
+    );
   });
 }
 
@@ -1746,17 +1775,25 @@ interface GridPositionExit {
   readonly paused: number;
 }
 
+type GridClosePositionResult =
+  | (GridCloseTradeResult & {
+      readonly commit: "committed";
+      readonly exitPrice: Decimal;
+      /** Post-exit state, already committed with the trade row. */
+      readonly nextState: GridPaperState;
+    })
+  | {
+      readonly commit: "writer_busy";
+      readonly note: string;
+    };
+
 type GridClosePosition = (
   side: GridPaperPositionSide,
   exitReason: GridPaperTrade["exitReason"],
   theoreticalExitPrice: Decimal,
   exit: GridPositionExit,
 ) => Effect.Effect<
-  GridCloseTradeResult & {
-    readonly exitPrice: Decimal;
-    /** Post-exit state, already committed with the trade row. */
-    readonly nextState: GridPaperState;
-  },
+  GridClosePositionResult,
   | ExchangeError
   | PaperTradingRepositoryError
   | KillSwitchError
@@ -1906,6 +1943,9 @@ function processGridPosition(
       exit.theoreticalExitPrice,
       exit,
     );
+    if (close.commit === "writer_busy") {
+      return { state, earlyResult: gridHoldResult(state, close.note) };
+    }
     return {
       state: close.nextState,
       note: gridPositionExitNote(state, isLive, exit, close),
@@ -2325,24 +2365,38 @@ function deserializeGridState(json: GridStateJson): GridPaperState {
 
 /**
  * Commit a confirmed grid exit locally, retrying the SAME trade+state (never
- * a second venue order). Returns the committed breaker notification, or null
- * after logging every failed attempt.
+ * a second venue order). Lease contention is not retried as a booking failure:
+ * the owning writer is the backoff signal and the next iteration/replay owns
+ * the repair.
  */
+type GridExitCommitResult =
+  | {
+      readonly status: "committed";
+      readonly result: GridExitRecordResult;
+    }
+  | { readonly status: "writer_busy" }
+  | { readonly status: "failed" };
+
 function recordGridExitWithRetries(
   repo: PaperTradingRepositoryService,
   trade: GridPaperTrade,
   nextState: GridPaperState,
   recoveryId?: string,
-): Effect.Effect<
-  { readonly notification: BreakerNotificationPending } | null,
-  never
-> {
+): Effect.Effect<GridExitCommitResult, never> {
   return Effect.gen(function* () {
     for (let attempt = 0; attempt < 3; attempt++) {
       const saved = yield* repo
         .recordGridExit(trade, nextState, recoveryId)
         .pipe(Effect.result);
-      if (saved._tag === "Success") return { notification: saved.success };
+      if (saved._tag === "Success") {
+        return { status: "committed", result: saved.success };
+      }
+      if (isGridLedgerWriterBusy(saved.failure)) {
+        yield* Effect.logWarning(
+          `[grid] recordGridExit ${trade.id} deferred: grid ledger writer is busy`,
+        );
+        return { status: "writer_busy" };
+      }
       yield* Effect.logWarning(
         `[grid] recordGridExit ${trade.id} attempt ${attempt + 1} failed: ${
           saved.failure instanceof Error
@@ -2352,7 +2406,7 @@ function recordGridExitWithRetries(
       );
       if (attempt < 2) yield* Effect.sleep(200 * (attempt + 1));
     }
-    return null;
+    return { status: "failed" };
   });
 }
 
@@ -2367,7 +2421,11 @@ function replayGridConfirmedExitRecoveries(
   options: GridPaperTradingOptions,
   killSwitch: KillSwitchService,
 ): Effect.Effect<
-  { readonly failureNote?: string; readonly booked: number },
+  {
+    readonly failureNote?: string;
+    readonly booked: number;
+    readonly writerBusy?: boolean;
+  },
   PaperTradingRepositoryError | KillSwitchError,
   never
 > {
@@ -2428,7 +2486,10 @@ function replayGridConfirmedExitRecoveries(
         parsed.state,
         recovery.id,
       );
-      if (committed === null) {
+      if (committed.status === "writer_busy") {
+        return { booked: bookedCount, writerBusy: true };
+      }
+      if (committed.status === "failed") {
         yield* killSwitch.engage(
           `confirmed grid exit ${parsed.trade.id} (order ${parsed.trade.exitOrderId ?? "unknown"}) still cannot be booked; recovery ${recovery.id} retained`,
         );
@@ -2467,11 +2528,27 @@ export function runGridPaperTradingIteration(
     const services = yield* loadGridServices();
     const { repo, gateway, killSwitch, circuitBreaker } = services;
     yield* repo.ensureTables();
-    if (repo.acquireGridLedgerWriter !== undefined) {
-      yield* repo.acquireGridLedgerWriter(
+    const writerClaim = yield* repo
+      .acquireGridLedgerWriter(
         options.exchange,
         options.symbol,
         options.timeframe,
+      )
+      .pipe(Effect.result);
+    if (writerClaim._tag === "Failure") {
+      if (!isGridLedgerWriterBusy(writerClaim.failure)) {
+        return yield* Effect.fail(writerClaim.failure);
+      }
+      const storedState = yield* repo
+        .getGridState(options.exchange, options.symbol, options.timeframe)
+        .pipe(Effect.orElseSucceed(() => null));
+      const state = storedState ?? freshGridState(options);
+      yield* Effect.logWarning(
+        `[grid] writer fence for ${options.exchange}:${options.symbol}:${options.timeframe} is owned by another writer; iteration skipped`,
+      );
+      return gridHoldResult(
+        state,
+        "grid ledger writer busy; iteration skipped (backoff)",
       );
     }
     const executionEnvironment = gridExecutionEnvironment(options);
@@ -2492,6 +2569,12 @@ export function runGridPaperTradingIteration(
       options,
       killSwitch,
     );
+    if (recovery.writerBusy === true) {
+      return gridHoldResult(
+        loadedState.state,
+        "grid ledger writer busy; confirmed-exit recovery replay deferred (backoff)",
+      );
+    }
     if (recovery.failureNote !== undefined) {
       return gridHoldResult(loadedState.state, recovery.failureNote);
     }
@@ -2724,7 +2807,7 @@ function processGridBar(
           close.trade,
           nextState,
         );
-        if (committed === null) {
+        if (committed.status !== "committed") {
           const recoveryId = `grid-close:${close.trade.id}`;
           let recoverySaved = false;
           if (repo.saveConfirmedCloseRecovery !== undefined) {
@@ -2743,6 +2826,17 @@ function processGridBar(
               .pipe(Effect.result);
             recoverySaved = saved._tag === "Success";
           }
+          if (
+            committed.status === "writer_busy" &&
+            (!isLive || recoverySaved)
+          ) {
+            return {
+              commit: "writer_busy" as const,
+              note: isLive
+                ? `grid ledger writer busy; confirmed exit ${close.trade.id} deferred with recovery ${recoveryId} (backoff)`
+                : `grid ledger writer busy; simulated exit ${close.trade.id} deferred (backoff)`,
+            };
+          }
           const reason = `confirmed grid exit ${close.trade.id} (order ${close.trade.exitOrderId ?? "unknown"}) could not be booked locally; recovery ${recoverySaved ? `saved as ${recoveryId}` : "NOT saved — manual reconciliation required"}`;
           yield* killSwitch.engage(reason);
           return yield* Effect.fail(new PaperTradingRepositoryError(reason));
@@ -2756,12 +2850,13 @@ function processGridBar(
         yield* deliverGridNotificationIfQueueEmpty(
           repo,
           circuitBreaker,
-          committed.notification,
+          committed.result,
         );
-        return { ...close, nextState };
+        return { ...close, commit: "committed" as const, nextState };
       });
 
     let exitBooked = false;
+    let operationEarlyResult: GridPaperTradingIterationResult | undefined;
     if (state.side === null && input.entriesBlocked === true) {
       // Breaker state is known-stale or latched (drain applied a recovered
       // loss this iteration, or a notification remains pending) — block the
@@ -2791,7 +2886,7 @@ function processGridBar(
       });
       state = flatResult.state;
       if (flatResult.note !== undefined) note = flatResult.note;
-      if (flatResult.earlyResult) return flatResult.earlyResult;
+      operationEarlyResult = flatResult.earlyResult;
     } else {
       const positionResult = yield* processGridPosition(
         state,
@@ -2804,8 +2899,10 @@ function processGridBar(
       );
       state = positionResult.state;
       if (positionResult.note !== undefined) note = positionResult.note;
+      operationEarlyResult = positionResult.earlyResult;
       exitBooked = positionResult.exitBooked === true;
     }
+    if (operationEarlyResult) return operationEarlyResult;
 
     return yield* finalizeGridBar({
       state,

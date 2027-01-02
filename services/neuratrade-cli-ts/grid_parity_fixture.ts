@@ -82,6 +82,8 @@ let state: GridPaperState | null = null;
 
 const repo: PaperTradingRepositoryService = {
   ensureTables: () => Effect.void,
+  // In-memory fixture: no persisted ledger, explicit no-op fence.
+  acquireGridLedgerWriter: () => Effect.void,
   getOpenPosition: () =>
     Effect.fail(
       new PaperTradingRepositoryError("replay: no open-position path"),
@@ -129,13 +131,19 @@ const repo: PaperTradingRepositoryService = {
     }),
   recordGridExit: (t: GridPaperTrade, next: GridPaperState) =>
     Effect.sync(() => {
-      trades.push(t);
-      state = next;
+      const alreadyBooked = trades.some((trade) => trade.id === t.id);
+      if (!alreadyBooked) {
+        trades.push(t);
+        state = next;
+      }
       return {
         id: t.id,
         realizedPnl: t.capitalAfter.minus(t.capitalBefore),
         startOfDayCapital: t.capitalBefore,
         date: t.closedAt.toISOString().slice(0, 10),
+        outcome: alreadyBooked
+          ? ("already_booked" as const)
+          : ("booked" as const),
       };
     }),
   listRecentGridTrades: (ex: string, sym: string, tf: string) =>

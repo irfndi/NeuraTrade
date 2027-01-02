@@ -29,6 +29,7 @@ import {
   type GridPaperTradingOptions,
 } from "../../src/paper-trading/grid-engine.js";
 import {
+  GRID_LEDGER_WRITER_BUSY,
   PaperTradingRepository,
   PaperTradingRepositoryError,
   PaperTradingRepositorySQLite,
@@ -251,11 +252,7 @@ describe("paper ledger writer integration", () => {
       });
       await Effect.runPromise(sameProcessWriter.ensureTables());
       await Effect.runPromise(
-        sameProcessWriter.acquireGridLedgerWriter?.(
-          exchange,
-          symbol,
-          timeframe,
-        ) ?? Effect.die("missing grid ledger writer fence"),
+        sameProcessWriter.acquireGridLedgerWriter(exchange, symbol, timeframe),
       );
 
       const writerB = new PaperTradingRepositorySQLite(openDb(), {
@@ -263,29 +260,62 @@ describe("paper ledger writer integration", () => {
         writerToken: "writer-b",
       });
       await Effect.runPromise(writerB.ensureTables());
-      const secondWriter = await Effect.runPromise(
-        runAs(writerB).pipe(Effect.result),
+      const directFence = await Effect.runPromise(
+        writerB
+          .acquireGridLedgerWriter(exchange, symbol, timeframe)
+          .pipe(Effect.result),
       );
-      expect(secondWriter._tag).toBe("Failure");
-      if (secondWriter._tag === "Failure") {
-        if (!(secondWriter.failure instanceof PaperTradingRepositoryError)) {
+      expect(directFence._tag).toBe("Failure");
+      if (directFence._tag === "Failure") {
+        if (!(directFence.failure instanceof PaperTradingRepositoryError)) {
           throw new Error(
-            `expected writer fence failure, got ${String(secondWriter.failure)}`,
+            `expected writer fence failure, got ${String(directFence.failure)}`,
           );
         }
-        expect(secondWriter.failure.message).toContain(
-          "grid ledger writer already active",
-        );
+        expect(directFence.failure.code).toBe(GRID_LEDGER_WRITER_BUSY);
       }
+      const secondWriter = await Effect.runPromise(runAs(writerB));
+      expect(secondWriter.action).toBe("hold");
+      expect(secondWriter.note).toContain("grid ledger writer busy");
 
       const input = closeInput();
       const firstClose = buildGridCloseTrade(input);
-      await Effect.runPromise(
+      const contendedStateSave = await Effect.runPromise(
+        writerB
+          .saveGridState(
+            flatState(firstClose.capitalAfter, firstClose.peakCapital),
+          )
+          .pipe(Effect.result),
+      );
+      expect(contendedStateSave._tag).toBe("Failure");
+      if (contendedStateSave._tag === "Failure") {
+        expect(contendedStateSave.failure).toBeInstanceOf(
+          PaperTradingRepositoryError,
+        );
+        expect(contendedStateSave.failure.code).toBe(GRID_LEDGER_WRITER_BUSY);
+      }
+      const contendedBooking = await Effect.runPromise(
+        writerB
+          .recordGridExit(
+            firstClose.trade,
+            flatState(firstClose.capitalAfter, firstClose.peakCapital),
+          )
+          .pipe(Effect.result),
+      );
+      expect(contendedBooking._tag).toBe("Failure");
+      if (contendedBooking._tag === "Failure") {
+        expect(contendedBooking.failure).toBeInstanceOf(
+          PaperTradingRepositoryError,
+        );
+        expect(contendedBooking.failure.code).toBe(GRID_LEDGER_WRITER_BUSY);
+      }
+      const firstBooking = await Effect.runPromise(
         writerA.recordGridExit(
           firstClose.trade,
           flatState(firstClose.capitalAfter, firstClose.peakCapital),
         ),
       );
+      expect(firstBooking.outcome).toBe("booked");
 
       // A crash does not remove the lease row. Closing the connection leaves it
       // behind; after the lease expires a replacement process may take ownership.
@@ -298,8 +328,7 @@ describe("paper ledger writer integration", () => {
       });
       await Effect.runPromise(restarted.ensureTables());
       await Effect.runPromise(
-        restarted.acquireGridLedgerWriter?.(exchange, symbol, timeframe) ??
-          Effect.die("missing grid ledger writer fence"),
+        restarted.acquireGridLedgerWriter(exchange, symbol, timeframe),
       );
 
       const replayedClose = buildGridCloseTrade(input);
@@ -307,12 +336,13 @@ describe("paper ledger writer integration", () => {
       expect(replayedClose.trade.closedAt.toISOString()).toBe(
         closedAt.toISOString(),
       );
-      await Effect.runPromise(
+      const replayBooking = await Effect.runPromise(
         restarted.recordGridExit(
           replayedClose.trade,
           flatState(replayedClose.capitalAfter, replayedClose.peakCapital),
         ),
       );
+      expect(replayBooking.outcome).toBe("already_booked");
 
       const trades = await Effect.runPromise(
         restarted.listRecentGridTrades(exchange, symbol, timeframe, 10),

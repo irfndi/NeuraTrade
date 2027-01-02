@@ -345,24 +345,60 @@ interface LadderMemberGeneration {
   readonly startedAt?: string;
 }
 
+export const GRID_LEDGER_WRITER_BUSY = "GRID_LEDGER_WRITER_BUSY" as const;
+export type PaperTradingRepositoryErrorCode = typeof GRID_LEDGER_WRITER_BUSY;
+
+/** Internal ownership conflict carried out of the writer-fence transaction. */
+class GridLedgerWriterBusyError extends Error {
+  readonly code = GRID_LEDGER_WRITER_BUSY;
+  constructor(ledger: string) {
+    super(`grid ledger writer already active for ${ledger}`);
+    this.name = "GridLedgerWriterBusyError";
+  }
+}
+
+function hasGridLedgerWriterBusyCause(err: Error, depth = 0): boolean {
+  if (err instanceof GridLedgerWriterBusyError) return true;
+  if (depth >= 4) return false;
+  return (
+    err.cause instanceof Error &&
+    hasGridLedgerWriterBusyCause(err.cause, depth + 1)
+  );
+}
+
+/** True when a repository failure is grid-writer lease contention. */
+export function isGridLedgerWriterBusy(
+  err: PaperTradingRepositoryError,
+): boolean {
+  return err.code === GRID_LEDGER_WRITER_BUSY;
+}
+
 /**
  * Error raised when paper-trading persistence fails.
  *
  * Extends `Error` so consumers (logs, `describeError`, promise rejections)
  * surface `reason` as `message` instead of the opaque "[object Object]" that
  * a plain tagged class produced. `_tag` is retained for Effect error-channel
- * discrimination.
+ * discrimination. `code` is the machine-readable subcategory for failures a
+ * caller is expected to handle differently (never parse `message`).
  */
 export class PaperTradingRepositoryError extends Error {
   readonly _tag = "PaperTradingRepositoryError" as const;
   override readonly cause?: unknown;
+  readonly code?: PaperTradingRepositoryErrorCode;
   constructor(
     readonly reason: string,
     cause?: unknown,
+    code?: PaperTradingRepositoryErrorCode,
   ) {
     super(reason);
     this.name = "PaperTradingRepositoryError";
     this.cause = cause;
+    this.code =
+      code ??
+      (cause instanceof Error && hasGridLedgerWriterBusyCause(cause)
+        ? GRID_LEDGER_WRITER_BUSY
+        : undefined);
   }
 }
 
@@ -559,6 +595,152 @@ function gridTradeSqlValues(trade: GridPaperTrade): readonly SqlValue[] {
   ];
 }
 
+interface GridTradeReplayRow {
+  readonly exchange: string;
+  readonly symbol: string;
+  readonly timeframe: string;
+  readonly side: string;
+  readonly entry_price_value: string;
+  readonly exit_price_value: string;
+  readonly capital_before_value: string;
+  readonly capital_after_value: string;
+  readonly pnl_pct_value: string;
+  readonly fill_source: string | null;
+  readonly entry_order_id: string | null;
+  readonly entry_client_oid: string | null;
+  readonly exit_order_id: string | null;
+  readonly exit_client_oid: string | null;
+  readonly entry_filled_qty_value: string | null;
+  readonly exit_filled_qty_value: string | null;
+  readonly entry_fee_value: string | null;
+  readonly exit_fee_value: string | null;
+  readonly realized_pnl_pct_value: string | null;
+  readonly strategy_config_fingerprint: string | null;
+  readonly cohort_id: string | null;
+  readonly candidate_lock_at: string | null;
+  readonly dataset_cutoff_at: string | null;
+  readonly entry_opened_at: string | null;
+  readonly execution_environment: string | null;
+  readonly exit_reason: string;
+  readonly opened_at: string;
+  readonly closed_at: string;
+}
+
+function storedDecimalEquals(
+  stored: string | null,
+  expected: Decimal | undefined,
+): boolean {
+  if (expected === undefined) return stored === null;
+  if (stored === null) return false;
+  try {
+    return new Decimal(stored).equals(expected);
+  } catch {
+    return false;
+  }
+}
+
+function storedTextEquals(
+  stored: string | null,
+  expected: string | undefined,
+): boolean {
+  return expected === undefined ? stored === null : stored === expected;
+}
+
+function storedDateEquals(
+  stored: string | null,
+  expected: Date | undefined,
+): boolean {
+  if (expected === undefined) return stored === null;
+  if (stored === null) return false;
+  const storedMs = new Date(stored).getTime();
+  return !Number.isNaN(storedMs) && storedMs === expected.getTime();
+}
+
+function gridTradeReplayMismatches(
+  row: GridTradeReplayRow,
+  trade: GridPaperTrade,
+): string[] {
+  const mismatches: string[] = [];
+  const text = (
+    field: string,
+    stored: string | null,
+    expected: string | undefined,
+  ) => {
+    if (!storedTextEquals(stored, expected)) mismatches.push(field);
+  };
+  const decimal = (
+    field: string,
+    stored: string | null,
+    expected: Decimal | undefined,
+  ) => {
+    if (!storedDecimalEquals(stored, expected)) mismatches.push(field);
+  };
+  const date = (
+    field: string,
+    stored: string | null,
+    expected: Date | undefined,
+  ) => {
+    if (!storedDateEquals(stored, expected)) mismatches.push(field);
+  };
+
+  text("exchange", row.exchange, trade.exchange);
+  text("symbol", row.symbol, trade.symbol);
+  text("timeframe", row.timeframe, trade.timeframe);
+  text("side", row.side, trade.side);
+  decimal("entryPrice", row.entry_price_value, trade.entryPrice);
+  decimal("exitPrice", row.exit_price_value, trade.exitPrice);
+  decimal("capitalBefore", row.capital_before_value, trade.capitalBefore);
+  decimal("capitalAfter", row.capital_after_value, trade.capitalAfter);
+  decimal("pnlPct", row.pnl_pct_value, trade.pnlPct);
+  text("fillSource", row.fill_source, trade.fillSource);
+  text("entryOrderId", row.entry_order_id, trade.entryOrderId);
+  text("entryClientOid", row.entry_client_oid, trade.entryClientOid);
+  text("exitOrderId", row.exit_order_id, trade.exitOrderId);
+  text("exitClientOid", row.exit_client_oid, trade.exitClientOid);
+  decimal("entryFilledQty", row.entry_filled_qty_value, trade.entryFilledQty);
+  decimal("exitFilledQty", row.exit_filled_qty_value, trade.exitFilledQty);
+  decimal("entryFee", row.entry_fee_value, trade.entryFee);
+  decimal("exitFee", row.exit_fee_value, trade.exitFee);
+  decimal("realizedPnlPct", row.realized_pnl_pct_value, trade.realizedPnlPct);
+  text(
+    "strategyConfigFingerprint",
+    row.strategy_config_fingerprint,
+    trade.strategyConfigFingerprint,
+  );
+  text("cohortId", row.cohort_id, trade.cohortId);
+  date("candidateLockAt", row.candidate_lock_at, trade.candidateLockAt);
+  date("datasetCutoffAt", row.dataset_cutoff_at, trade.datasetCutoffAt);
+  date("entryOpenedAt", row.entry_opened_at, trade.entryOpenedAt);
+  text(
+    "executionEnvironment",
+    row.execution_environment,
+    trade.executionEnvironment,
+  );
+  text("exitReason", row.exit_reason, trade.exitReason);
+  date("openedAt", row.opened_at, trade.openedAt);
+  date("closedAt", row.closed_at, trade.closedAt);
+  return mismatches;
+}
+
+function gridExitReplayStateMismatches(
+  trade: GridPaperTrade,
+  state: GridPaperState,
+): string[] {
+  const mismatches: string[] = [];
+  if (
+    state.exchange !== trade.exchange ||
+    state.symbol !== trade.symbol ||
+    state.timeframe !== trade.timeframe
+  ) {
+    mismatches.push("state.ledgerKey");
+  }
+  if (state.side !== null) mismatches.push("state.side");
+  if (!state.capital.equals(trade.capitalAfter)) {
+    mismatches.push("state.capital");
+  }
+  return mismatches;
+}
+
 /**
  * Retries an Effect when it fails with SQLite write contention ("database is
  * locked" / SQLITE_BUSY). The shared WAL database is written by several pm2
@@ -619,6 +801,17 @@ export interface BreakerNotificationPending {
   readonly anchorPending?: boolean;
 }
 
+export type GridExitBookingOutcome = "booked" | "already_booked";
+
+/**
+ * Committed grid-exit booking result. The notification fields stay top-level
+ * (the pre-existing consumer contract); `outcome` is the additive replay
+ * discriminant.
+ */
+export interface GridExitRecordResult extends BreakerNotificationPending {
+  readonly outcome: GridExitBookingOutcome;
+}
+
 /** One member of a pool cash snapshot: identity plus the allocation used
  *  only when the member has never booked (no persisted ladder state). */
 export interface LadderPoolSnapshotMember {
@@ -663,11 +856,12 @@ export interface PaperTradingRepositoryService {
   /**
    * Claim the process-level writer fence for one grid ledger key. The SQLite
    * implementation keeps the lease owned by this OS process and renews it on
-   * every claim/write; an active lease owned by another writer
-   * fails instead of joining the ledger. Optional so in-memory test fakes do
-   * not need to model persistence fencing.
+   * every claim/write; an active lease owned by another writer fails with
+   * code `GRID_LEDGER_WRITER_BUSY` instead of joining the ledger. Required so
+   * omission cannot compile silently; implementations with no persisted grid
+   * ledger (replay/in-memory) must supply an explicit documented no-op.
    */
-  readonly acquireGridLedgerWriter?: (
+  readonly acquireGridLedgerWriter: (
     exchange: string,
     symbol: string,
     timeframe: string,
@@ -848,17 +1042,16 @@ export interface PaperTradingRepositoryService {
    * transaction anchored with), so immediate delivery and replay apply the
    * identical payload. Reconstructing the payload from a pre-close read
    * could use a stale fallback baseline another grid had already superseded
-   * (PR #490 re-review finding 3).
+   * (PR #490 re-review finding 3). `outcome` discriminates a new booking
+   * from an exact idempotent replay; a replay whose fill or post-exit
+   * snapshot diverges from the committed booking fails instead of being
+   * silently accepted.
    */
   readonly recordGridExit: (
     trade: GridPaperTrade,
     state: GridPaperState,
     recoveryId?: string,
-  ) => Effect.Effect<
-    BreakerNotificationPending,
-    PaperTradingRepositoryError,
-    never
-  >;
+  ) => Effect.Effect<GridExitRecordResult, PaperTradingRepositoryError, never>;
 
   readonly listRecentGridTrades: (
     exchange: string,
@@ -1678,9 +1871,7 @@ export class PaperTradingRepositorySQLite implements PaperTradingRepositoryServi
       row.owner_token !== this.writerToken &&
       row.expires_at > now
     ) {
-      throw new Error(
-        `grid ledger writer already active for ${exchange}:${symbol}:${timeframe}`,
-      );
+      throw new GridLedgerWriterBusyError(`${exchange}:${symbol}:${timeframe}`);
     }
     this.db
       .query(
@@ -5107,6 +5298,32 @@ export class PaperTradingRepositorySQLite implements PaperTradingRepositoryServi
     return result.changes > 0;
   }
 
+  /** Read the canonical replay identity of one committed grid close. Caller
+   *  supplies the transaction boundary. */
+  private gridTradeReplayRowInTx(id: string): GridTradeReplayRow | null {
+    return this.db
+      .query(
+        `SELECT exchange, symbol, timeframe, side,
+                COALESCE(entry_price_decimal, CAST(entry_price AS TEXT)) AS entry_price_value,
+                COALESCE(exit_price_decimal, CAST(exit_price AS TEXT)) AS exit_price_value,
+                COALESCE(capital_before_decimal, CAST(capital_before AS TEXT)) AS capital_before_value,
+                COALESCE(capital_after_decimal, CAST(capital_after AS TEXT)) AS capital_after_value,
+                COALESCE(pnl_pct_decimal, CAST(pnl_pct AS TEXT)) AS pnl_pct_value,
+                fill_source, entry_order_id, entry_client_oid, exit_order_id, exit_client_oid,
+                COALESCE(entry_filled_qty_decimal, CAST(entry_filled_qty AS TEXT)) AS entry_filled_qty_value,
+                COALESCE(exit_filled_qty_decimal, CAST(exit_filled_qty AS TEXT)) AS exit_filled_qty_value,
+                COALESCE(entry_fee_decimal, CAST(entry_fee AS TEXT)) AS entry_fee_value,
+                COALESCE(exit_fee_decimal, CAST(exit_fee AS TEXT)) AS exit_fee_value,
+                COALESCE(realized_pnl_pct_decimal, CAST(realized_pnl_pct AS TEXT)) AS realized_pnl_pct_value,
+                strategy_config_fingerprint, cohort_id, candidate_lock_at,
+                dataset_cutoff_at, entry_opened_at, execution_environment,
+                exit_reason, opened_at, closed_at
+         FROM grid_paper_trades
+         WHERE id = ?`,
+      )
+      .get(id) as GridTradeReplayRow | null;
+  }
+
   /**
    * Anchor the UTC day's opening capital the first time the day trades.
    *
@@ -5222,14 +5439,10 @@ export class PaperTradingRepositorySQLite implements PaperTradingRepositoryServi
     trade: GridPaperTrade,
     state: GridPaperState,
     recoveryId?: string,
-  ): Effect.Effect<
-    BreakerNotificationPending,
-    PaperTradingRepositoryError,
-    never
-  > {
+  ): Effect.Effect<GridExitRecordResult, PaperTradingRepositoryError, never> {
     return Effect.try({
       try: () => {
-        let committed: BreakerNotificationPending | null = null;
+        let committed: GridExitRecordResult | null = null;
         this.db
           .transaction(() => {
             this.claimGridLedgerWriterInTx(
@@ -5241,18 +5454,30 @@ export class PaperTradingRepositorySQLite implements PaperTradingRepositoryServi
             // the close already booked: a concurrent/restarted writer may
             // have booked it and advanced state past this snapshot, so
             // writing the stored state would resurrect the closed position.
-            // Still consume the recovery row and keep the (idempotent)
-            // breaker notification.
-            const alreadyBooked = this.tradeExistsInTx(
-              "grid_paper_trades",
-              trade.id,
-            );
-            if (!alreadyBooked) {
+            // The replay must still be the SAME fill and a coherent post-exit
+            // snapshot; a divergent idempotency payload is a booking error,
+            // not a silent success.
+            const stored = this.gridTradeReplayRowInTx(trade.id);
+            const alreadyBooked = stored !== null;
+            if (alreadyBooked) {
+              const mismatches = [
+                ...gridTradeReplayMismatches(stored, trade),
+                ...gridExitReplayStateMismatches(trade, state),
+              ];
+              if (mismatches.length > 0) {
+                throw new Error(
+                  `grid exit replay ${trade.id} diverges from committed booking: ${mismatches.join(", ")}`,
+                );
+              }
+            } else {
               const violation = this.gridProvenanceViolation(trade);
               if (violation !== undefined) throw new Error(violation);
-            }
-            const inserted = this.insertGridTradeRow(trade);
-            if (inserted) {
+              const inserted = this.insertGridTradeRow(trade);
+              if (!inserted) {
+                throw new Error(
+                  `grid exit ${trade.id} insert conflicted without a readable committed row`,
+                );
+              }
               this.upsertGridStateRow(state);
             }
             this.deleteRecoveryRowInTx(recoveryId);
@@ -5273,13 +5498,20 @@ export class PaperTradingRepositorySQLite implements PaperTradingRepositoryServi
               dateKey,
               "grid",
             );
-            committed = this.breakerNotificationById(trade.id);
+            const notification = this.breakerNotificationById(trade.id);
+            if (notification === null) {
+              throw new Error(
+                `grid exit ${trade.id} committed without its breaker notification`,
+              );
+            }
+            committed = {
+              ...notification,
+              outcome: alreadyBooked ? "already_booked" : "booked",
+            };
           })
           .immediate();
         if (committed === null) {
-          throw new Error(
-            `grid exit ${trade.id} committed without its breaker notification`,
-          );
+          throw new Error(`grid exit ${trade.id} produced no booking result`);
         }
         return committed;
       },
