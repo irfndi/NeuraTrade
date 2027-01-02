@@ -1,0 +1,266 @@
+{
+  "schema_version": 1,
+  "scenarios": [
+    {
+      "id": "grid-frozen-trades",
+      "capability_id": "deterministic-replay",
+      "title": "Replay the frozen grid tape",
+      "verification_layer": "integration",
+      "existing_fixtures": [
+        "crates/nt-grid/examples/grid_parity_fixture.candles.csv",
+        "crates/nt-grid/examples/grid_parity_fixture.trades.csv"
+      ],
+      "peer_benchmark": "NautilusTrader — deterministic historical execution",
+      "invariants": [
+        "Two runs emit the same events in the same order.",
+        "The completed trade count, side and exit reason match the frozen CSV; entry and exit prices stay within the documented micro-unit bounds.",
+        "An empty tape emits no fills."
+      ],
+      "oracle": "Compare Blood CSV field-by-field with the frozen TS CSV and the nt-grid grid_parity example. Normalize units and use only the fixture's documented numeric tolerances."
+    },
+    {
+      "id": "ladder-seed-and-exit",
+      "capability_id": "grid-ladder",
+      "title": "Replay ladder seeds, stops and drawdown",
+      "verification_layer": "integration",
+      "existing_fixtures": [
+        "bend/fixtures/ladder-6bar.md",
+        "bend/fixtures/ladder-boundary.md",
+        "bend/fixtures/ladder-drawdown.md"
+      ],
+      "peer_benchmark": "Passivbot — shared futures grid planning under exposure limits",
+      "invariants": [
+        "The 6-bar tape emits the documented entries and exits in order.",
+        "Crossing the boundary closes all filled rungs at the pinned stop price and activates the configured loss pause.",
+        "A drawdown-blocked flat account opens no new rung."
+      ],
+      "oracle": "Use the stated outcomes and units in each fixture, then cross-check against crates/nt-ladder/examples/ladder_parity.rs."
+    },
+    {
+      "id": "ladder-split-run",
+      "capability_id": "restart-and-resume",
+      "title": "Restart between entry and exit",
+      "verification_layer": "e2e",
+      "existing_fixtures": [
+        "bend/fixtures/ladder-6bar.md",
+        "crates/nt-cli/src/main.rs"
+      ],
+      "peer_benchmark": "NautilusTrader — persisted execution state and reconciliation",
+      "invariants": [
+        "Restart after an entry retains the open rung.",
+        "Refeeding the last committed bar does not duplicate a fill.",
+        "Stitched output matches the uninterrupted run; invalid resume state fails without submitting an order."
+      ],
+      "oracle": "Compare Blood split and uninterrupted normalized event tapes and ending equity; run nt-cli ladder-shadow on the same pins as a reference."
+    },
+    {
+      "id": "connection-routing",
+      "capability_id": "named-connection-profiles",
+      "title": "Route two named profiles without credential crossover",
+      "verification_layer": "e2e",
+      "existing_fixtures": [],
+      "peer_benchmark": "Hummingbot — separate per-connector credentials and settings",
+      "invariants": [
+        "Two named profiles sharing one venue dispatch only to their configured account and environment.",
+        "Unknown or empty profile selection fails before a venue client sends a request.",
+        "Logs and exported profiles contain neither credential value."
+      ],
+      "oracle": "New fake-adapter contract with disjoint account IDs and credential sentinels. Assert exact outbound destinations and redacted output; no native named-profile oracle exists."
+    },
+    {
+      "id": "profile-round-trip",
+      "capability_id": "portable-strategy-profiles",
+      "title": "Round-trip a strategy profile without deployment state",
+      "verification_layer": "integration",
+      "existing_fixtures": [
+        "services/neuratrade-cli-ts/src/scalping/strategy-profile.ts"
+      ],
+      "peer_benchmark": "OctoBot — reusable strategy profiles",
+      "invariants": [
+        "Saving and loading retains defaults and per-symbol overrides.",
+        "An empty override map preserves defaults; exact symbol keys win over normalized aliases.",
+        "Malformed profiles fail validation and the export contains no credentials or venue session state."
+      ],
+      "oracle": "Compare parsed effective configuration with TS strategy-profile.ts for shared fields and a strict portable schema for new fields."
+    },
+    {
+      "id": "mode-separation",
+      "capability_id": "paper-demo-live-modes",
+      "title": "Block paper-to-live routing accidents",
+      "verification_layer": "e2e",
+      "existing_fixtures": [
+        "services/neuratrade-cli-ts/tests/e2e/real-money-readiness.e2e.test.ts"
+      ],
+      "peer_benchmark": "Freqtrade — explicit dry-run and live modes",
+      "invariants": [
+        "Paper orders never reach a private venue endpoint.",
+        "Demo execution reaches only the stubbed demo endpoint.",
+        "Missing or stale live evidence causes a nonzero exit and no live submit."
+      ],
+      "oracle": "Inject endpoint spies and compare Blood CLI outcomes with the TS real-money readiness cases; live endpoints remain stubbed."
+    },
+    {
+      "id": "order-interleavings",
+      "capability_id": "order-fill-reconciliation",
+      "title": "Check duplicate fills and restart interleavings",
+      "verification_layer": "tla_plus",
+      "existing_fixtures": [
+        "docs/state-machines.md"
+      ],
+      "peer_benchmark": "NautilusTrader — venue event reconciliation",
+      "invariants": [
+        "A venue fill ID contributes to the ledger at most once.",
+        "Total applied fill quantity does not exceed original order quantity.",
+        "Restart cannot erase an applied fill or replay it into the ledger."
+      ],
+      "oracle": "Model submit, partial fill, duplicate delivery, cancel and restart in tla-blood with explicit bounds. Use an intentionally non-idempotent variant to verify that the checker can produce a counterexample."
+    },
+    {
+      "id": "sizing-boundaries",
+      "capability_id": "venue-orderability",
+      "title": "Fuzz tick sizes and order minimums",
+      "verification_layer": "fuzz",
+      "existing_fixtures": [
+        "crates/nt-ladder/tests/sizing.rs"
+      ],
+      "peer_benchmark": "Passivbot — exposure-aware futures order sizing",
+      "invariants": [
+        "Every positive emitted quantity is on-step, meets minimum notional and stays under the cap.",
+        "An impossible minimum, invalid increment or unaffordable quantity produces no order.",
+        "Values immediately below, at and above a threshold are reproducible from the recorded seed."
+      ],
+      "oracle": "Compare shared inputs with nt-ladder sizing tests and widened integer arithmetic; record the minimized seed for any mismatch."
+    },
+    {
+      "id": "loss-latch-interleavings",
+      "capability_id": "kill-and-circuit-breaker",
+      "title": "Check loss latch, exits, and reset",
+      "verification_layer": "tla_plus",
+      "existing_fixtures": [
+        "docs/state-machines.md"
+      ],
+      "peer_benchmark": "Freqtrade — protection locks block new entries",
+      "invariants": [
+        "No new exposure order is accepted while either latch is active.",
+        "A permitted reduce-only exit can shrink but cannot flip a position.",
+        "A day rollover clears only the modeled daily-loss latch, not a manual kill switch."
+      ],
+      "oracle": "Model bounded entry, exit, latch, rollover and restart transitions from SM-BREAK and SM-KILL; record bounds and require a counterexample for a bypass mutation."
+    },
+    {
+      "id": "risk-approval-implication",
+      "capability_id": "lean-arithmetic-proofs",
+      "title": "Prove fixed-width approvals imply all caps",
+      "verification_layer": "lean",
+      "existing_fixtures": [
+        "LAWS.bend",
+        "PROOF.bend"
+      ],
+      "peer_benchmark": "NautilusTrader — fixed-point execution and pre-trade risk; the proof obligation is NeuraTrade-specific",
+      "invariants": [
+        "Approval implies all six modeled cap predicates.",
+        "A quotient above U32.max is rejected, not accepted at a saturated boundary.",
+        "An exact U32.max quotient is accepted when the applicable cap is U32.max and all other guards pass."
+      ],
+      "oracle": "Translate LAW definitions and integer units into Lean, check the theorem without sorry or extra axioms, and separately test Blood decision results against theorem boundary examples."
+    },
+    {
+      "id": "state-model-soundness",
+      "capability_id": "tla-state-models",
+      "title": "Check crash recovery around a pending submit",
+      "verification_layer": "tla_plus",
+      "existing_fixtures": [
+        "docs/state-machines.md"
+      ],
+      "peer_benchmark": "NautilusTrader — reconciliation of external activity; crash model is NeuraTrade-specific",
+      "invariants": [
+        "A submitted intent maps to at most one modeled venue order after an acknowledgement is lost.",
+        "A risk denial produces no pending submit, including after restart.",
+        "A crash after a committed ledger write cannot cause a second ledger application."
+      ],
+      "oracle": "Explore bounded lost-ack, restart and redelivery traces in tla-blood; check a mutation that drops persisted intent identity and require a counterexample."
+    },
+    {
+      "id": "integer-fee-net",
+      "capability_id": "precision-and-fee-parity",
+      "title": "Fuzz fee-aware ledger totals at representation limits",
+      "verification_layer": "fuzz",
+      "existing_fixtures": [
+        "crates/nt-ledger/src/lib.rs",
+        "crates/nt-execution/src/lib.rs",
+        "LAWS.bend"
+      ],
+      "peer_benchmark": "NautilusTrader — fixed-precision accounting",
+      "invariants": [
+        "Net equals gross minus fees for every in-range fixture.",
+        "Zero fills yield zero totals, and adding zero fees does not alter gross or net.",
+        "A computation outside the declared representation does not silently wrap or yield a plausible approved total."
+      ],
+      "oracle": "Use widened integer arithmetic as the reference, applying documented fee rounding once per fill; compare in-range totals with Rust and fee_honesty."
+    },
+    {
+      "id": "promotion-screen",
+      "capability_id": "research-search-promotion",
+      "title": "Promote only eligible confirmed candidates",
+      "verification_layer": "integration",
+      "existing_fixtures": [
+        "bend/search.bend",
+        "bend/guards.bend",
+        "bend/fixtures/shared_guard_panel.md",
+        "services/neuratrade-cli-ts/autoresearch/goals.ts"
+      ],
+      "peer_benchmark": "Passivbot — parameter search over repeated backtests",
+      "invariants": [
+        "The screen floor is strict; a score exactly at the floor is rejected.",
+        "Non-finite screen scores are rejected.",
+        "A candidate failing any confirm guard cannot replace the incumbent."
+      ],
+      "oracle": "Compare screen/keep decisions with the TS loop and Bend kernel vectors; compare only supported finite screen-score ranges and keep out-of-domain decisions explicit."
+    },
+    {
+      "id": "chronological-holdout",
+      "capability_id": "out-of-sample-validation",
+      "title": "Check chronological research windows",
+      "verification_layer": "fuzz",
+      "existing_fixtures": [
+        "services/neuratrade-cli-ts/src/scalping/readiness.ts",
+        "services/neuratrade-cli-ts/src/cli/scalp.ts"
+      ],
+      "peer_benchmark": "Jesse — held-out optimization and backtest research",
+      "invariants": [
+        "Every scored test bar is later than all training bars in its fold.",
+        "Altering a held-out bar does not change candidates already selected for that fold.",
+        "Empty or insufficient windows produce no promotion verdict."
+      ],
+      "oracle": "Compare with TS for shared fold and gate semantics; use generated timestamps and a hand-built boundary split as an independent oracle."
+    },
+    {
+      "id": "mcp-read-only-default",
+      "capability_id": "mcp-tools",
+      "title": "Require explicit scope for state-changing tools",
+      "verification_layer": "e2e",
+      "existing_fixtures": [],
+      "peer_benchmark": "Coinbase AgentKit — wallet action providers exposed to MCP clients",
+      "invariants": [
+        "Read-only clients can retrieve an allowed status query.",
+        "Unknown tools and malformed arguments fail before an action handler runs.",
+        "A write-capable action without explicit scope cannot create a venue intent."
+      ],
+      "oracle": "Use an in-process MCP client and a fake adapter to inspect tool results and count actual dispatches. This is a new contract, not an existing TS command."
+    },
+    {
+      "id": "copytrade-revocation",
+      "capability_id": "copytrade-consent-and-bounds",
+      "title": "Preserve follower bounds when delivery is retried",
+      "verification_layer": "tla_plus",
+      "existing_fixtures": [],
+      "peer_benchmark": "OctoBot — product-level copytrade reference, not a verified open-source implementation",
+      "invariants": [
+        "A leader event cannot authorize a trade without active follower consent.",
+        "After revocation no queued or repeated signal initiates new follower exposure.",
+        "Repeated event IDs do not duplicate an order and no follower limit can be bypassed by the leader."
+      ],
+      "oracle": "Model an optional future feature in a bounded tla-blood spec with consent, identity, cap, and delivery state. Do not assume an existing TS/Rust oracle."
+    }
+  ]
+}
