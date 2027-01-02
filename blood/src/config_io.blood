@@ -123,7 +123,12 @@ pub fn validate_home(home: str) needs { std.sys.Fs } fails { neuratrade.config_s
 
     let risks: Vec<neuratrade.config_schema.LocalRiskPolicy> = Vec.new()
     if std.sys.Fs.exists(risk_dir) ?? false {
-        for entry in std.sys.Fs.list(risk_dir) ?? Vec.new() {
+        let entries = try {
+            std.sys.Fs.list(risk_dir)?
+        } catch {
+            std.sys.IoError { .. } => fail neuratrade.config_schema.err_missing_file(risk_dir),
+        }
+        for entry in entries {
             let name = entry.name
             if name.ends_with(".toml") || name.ends_with(".yaml") || name.ends_with(".yml") {
                 risks.push(load_risk_policy(std.path.join(risk_dir, name))?)
@@ -132,7 +137,12 @@ pub fn validate_home(home: str) needs { std.sys.Fs } fails { neuratrade.config_s
     }
     let conns: Vec<neuratrade.config_schema.ConnectionConfig> = Vec.new()
     if std.sys.Fs.exists(conn_dir) ?? false {
-        for entry in std.sys.Fs.list(conn_dir) ?? Vec.new() {
+        let entries = try {
+            std.sys.Fs.list(conn_dir)?
+        } catch {
+            std.sys.IoError { .. } => fail neuratrade.config_schema.err_missing_file(conn_dir),
+        }
+        for entry in entries {
             let name = entry.name
             if name.ends_with(".toml") || name.ends_with(".yaml") || name.ends_with(".yml") {
                 conns.push(load_connection(std.path.join(conn_dir, name))?)
@@ -141,7 +151,12 @@ pub fn validate_home(home: str) needs { std.sys.Fs } fails { neuratrade.config_s
     }
     let profiles: Vec<neuratrade.config_schema.ProfileConfig> = Vec.new()
     if std.sys.Fs.exists(prof_dir) ?? false {
-        for entry in std.sys.Fs.list(prof_dir) ?? Vec.new() {
+        let entries = try {
+            std.sys.Fs.list(prof_dir)?
+        } catch {
+            std.sys.IoError { .. } => fail neuratrade.config_schema.err_missing_file(prof_dir),
+        }
+        for entry in entries {
             let name = entry.name
             if name.ends_with(".toml") || name.ends_with(".yaml") || name.ends_with(".yml") {
                 profiles.push(load_profile(std.path.join(prof_dir, name))?)
@@ -149,8 +164,38 @@ pub fn validate_home(home: str) needs { std.sys.Fs } fails { neuratrade.config_s
         }
     }
 
+    // Fail closed on ambiguous bindings: duplicate connection or risk ids.
+    for i in 0..conns.len() {
+        for j in i + 1u64..conns.len() {
+            if conns[i].id == conns[j].id {
+                fail neuratrade.config_schema.err_type("connections", "duplicate connection id in home")
+            }
+        }
+    }
+    for i in 0..risks.len() {
+        for j in i + 1u64..risks.len() {
+            if risks[i].id == risks[j].id {
+                fail neuratrade.config_schema.err_type("risk", "duplicate risk policy id in home")
+            }
+        }
+    }
+
     for p in profiles {
-        if p.connection == "simulated" { continue }
+        let policies: Vec<neuratrade.config_schema.LocalRiskPolicy> = Vec.new()
+        for r in risks {
+            if r.id == p.risk_policy { policies.push(r.clone()) }
+        }
+        if policies.is_empty() {
+            fail neuratrade.config_schema.err_live_gate("risk_policy", "profile references an unknown risk policy")
+        }
+        if p.connection == "simulated" {
+            // Simulated profiles carry no real capital, but mode validation
+            // still applies: live mode requires a real mainnet connection.
+            if p.mode == "live" {
+                fail neuratrade.config_schema.err_live_gate("mode", "simulated connection cannot run live")
+            }
+            continue
+        }
         let matching: Vec<neuratrade.config_schema.ConnectionConfig> = Vec.new()
         for c in conns {
             if c.id == p.connection { matching.push(c.clone()) }
@@ -159,13 +204,6 @@ pub fn validate_home(home: str) needs { std.sys.Fs } fails { neuratrade.config_s
             fail neuratrade.config_schema.err_live_gate("connection", "profile references an unknown connection")
         }
         let conn = matching[0].clone()
-        let policies: Vec<neuratrade.config_schema.LocalRiskPolicy> = Vec.new()
-        for r in risks {
-            if r.id == p.risk_policy { policies.push(r.clone()) }
-        }
-        if policies.is_empty() {
-            fail neuratrade.config_schema.err_live_gate("risk_policy", "profile references an unknown risk policy")
-        }
         neuratrade.config_schema.check_live_gate(p.clone(), conn.clone(), policies[0].clone())?
         let bound: Vec<neuratrade.config_schema.ProfileConfig> = Vec.new()
         for q in profiles {
