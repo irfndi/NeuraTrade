@@ -155,6 +155,10 @@ export interface GridPaperTrade {
   readonly exitReason: "target" | "stop" | "liquidation";
   readonly openedAt: Date;
   readonly closedAt: Date;
+  /** Wall-clock booking/risk instant, separate from the deterministic fill
+   *  timestamp `closedAt`. Replay closes book "now" while their fill timestamp
+   *  is historical, so day-scoped risk reads key on this when present. */
+  readonly bookedAt?: Date;
   readonly fillSource?: "simulated" | "live";
   readonly entryOrderId?: string;
   readonly entryClientOid?: string;

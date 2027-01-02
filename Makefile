@@ -4,6 +4,7 @@
 # services/telegram-service.
 
 APP_NAME=neuratrade
+OXFMT_VERSION := 0.84.0
 
 RED=\033[0;31m
 GREEN=\033[0;32m
@@ -70,11 +71,11 @@ build-ts: cli-ts-setup ## Type-check and compile the TypeScript CLI
 fmt: ## Format TS code
 	@if [ -d "services/telegram-service" ] && command -v bun >/dev/null 2>&1; then \
 		echo "$(GREEN)Formatting Telegram service...$(NC)"; \
-		cd services/telegram-service && bunx oxfmt; \
+		cd services/telegram-service && bunx oxfmt@$(OXFMT_VERSION); \
 	fi
 	@if [ -d "services/neuratrade-cli-ts" ] && command -v bun >/dev/null 2>&1; then \
 		echo "$(GREEN)Formatting TypeScript CLI...$(NC)"; \
-		cd services/neuratrade-cli-ts && bunx oxfmt; \
+		root="$$(pwd)"; cd services/neuratrade-cli-ts && bunx oxfmt@$(OXFMT_VERSION) . "$$root/scripts/check-blood-bridge-parity.ts" "$$root/scripts/bench-blood-bridge.ts"; \
 	fi
 
 fmt-check: ## Check if code is formatted (for CI)
@@ -83,9 +84,9 @@ fmt-check: ## Check if code is formatted (for CI)
 	fi; \
 	if command -v bun >/dev/null 2>&1; then \
 		echo "$(GREEN)Checking Telegram formatting...$(NC)"; \
-		(cd services/telegram-service && bunx oxfmt --check .) || exit $$?; \
+		(cd services/telegram-service && bunx oxfmt@$(OXFMT_VERSION) --check .) || exit $$?; \
 		echo "$(GREEN)Checking TypeScript CLI formatting...$(NC)"; \
-		(cd services/neuratrade-cli-ts && bunx oxfmt --check .) || exit $$?; \
+		root="$$(pwd)"; (cd services/neuratrade-cli-ts && bunx oxfmt@$(OXFMT_VERSION) --check . "$$root/scripts/check-blood-bridge-parity.ts" "$$root/scripts/bench-blood-bridge.ts") || exit $$?; \
 		echo "$(GREEN)Format checks passed!$(NC)"; \
 	elif [ -n "$$CI" ] && [ "$$ALLOW_SKIP" != "1" ]; then \
 		echo "$(RED)bun not found: fmt-check cannot run, refusing a false green (ALLOW_SKIP=1 to skip)$(NC)" >&2; exit 1; \
@@ -99,9 +100,9 @@ lint: ## Run lints
 	fi; \
 	if command -v bun >/dev/null 2>&1; then \
 		echo "$(GREEN)Running Telegram lint...$(NC)"; \
-		(cd services/telegram-service && bunx oxlint .) || exit $$?; \
+		(cd services/telegram-service && bunx effect-tsgo oxlint .) || exit $$?; \
 		echo "$(GREEN)Running TypeScript CLI lint...$(NC)"; \
-		(cd services/neuratrade-cli-ts && bunx oxlint .) || exit $$?; \
+		root="$$(pwd)"; (cd services/neuratrade-cli-ts && bunx effect-tsgo oxlint . "$$root/scripts/check-blood-bridge-parity.ts" "$$root/scripts/bench-blood-bridge.ts") || exit $$?; \
 	elif [ -n "$$CI" ] && [ "$$ALLOW_SKIP" != "1" ]; then \
 		echo "$(RED)bun not found: lint cannot run, refusing a false green (ALLOW_SKIP=1 to skip)$(NC)" >&2; exit 1; \
 	else \
@@ -195,13 +196,14 @@ native-ship: ## Print the box deploy recipe (set BOX_HOST; prints only)
 	@echo "scp crates/target/x86_64-unknown-linux-gnu/release/nt-cli $${BOX_HOST:?set BOX_HOST}:/opt/neuratrade/bin/nt-cli"
 	@echo "ssh $${BOX_HOST:?set BOX_HOST} 'pm2 restart nt-cli'"
 
-.PHONY: blood-check blood-test blood-build blood-parity blood-grid-parity blood-paper-fill-parity migration-status
+.PHONY: blood-check blood-test blood-build blood-bridge-build blood-bridge-subprocess-build blood-bridge-check-binary blood-bridge-import-boundary blood-bridge-parity blood-bridge-bench blood-bridge-package blood-grid-parity blood-parity blood-indicators-parity blood-ladder-parity blood-paper-fill-parity migration-status parity-typecheck scalping-signal-fixtures zig-toolchain
 
 PARITY_FIXTURES_DIR ?= fixtures/money-risk-parity
 PAPER_FILL_FUZZ_SEEDS ?= 0:100
 
 define pinned-blood
 set -eu; \
+root=$$(pwd); \
 version=$$(cat .blood-version); \
 tool="$$HOME/.blood/toolchains/v$$version/blood"; \
 if [ ! -x "$$tool" ]; then \
@@ -212,25 +214,34 @@ actual=$$("$$tool" --version); \
 case "$$actual" in "blood $$version"|"blood $$version "*) ;; \
 	*) echo "Expected Blood $$version; found $$actual" >&2; exit 1 ;; \
 esac; \
-cd blood;
+cd blood; \
+export BLOOD_CC="$$root/scripts/zig/blood-cc-zig.sh";
 endef
 
-blood-check: ## Check the isolated Blood package with the pinned toolchain
+zig-toolchain: ## Prewarm the pinned Zig compiler driver used by Blood builds
+	@./scripts/zig/ensure-zig.sh >/dev/null
+
+blood-check: zig-toolchain ## Check the isolated Blood package with the pinned toolchain
 	@$(pinned-blood) "$$tool" check
 
-blood-test: ## Run the isolated Blood smoke test and seeded properties
+blood-test: zig-toolchain ## Run the isolated Blood smoke test and seeded properties
 	@$(pinned-blood) "$$tool" test
 
-blood-build: ## Build and smoke-run the isolated Blood scaffold
+blood-build: zig-toolchain ## Build and smoke-run the isolated Blood scaffold
 	@$(pinned-blood) "$$tool" build neuratrade.main -o ./neuratrade-blood && ./neuratrade-blood
 
-blood-grid-parity: ## Check isolated Blood grid replay against TypeScript grid fixtures
+blood-grid-parity: zig-toolchain ## Check isolated Blood grid replay against TypeScript grid fixtures
 	@$(pinned-blood) tmp=$$(mktemp -d); trap 'rm -rf "$$tmp"' EXIT; \
 		"$$tool" build neuratrade.grid_parity.main -o "$$tmp/replay"; \
 		cd ..; python3 scripts/check-blood-grid-parity.py --replay-dir "$$tmp" $(GRID_PARITY_ARGS)
 
+blood-ladder-parity: zig-toolchain ## Check isolated Blood ladder replay against TypeScript ladder fixtures
+	@$(pinned-blood) tmp=$$(mktemp -d); trap 'rm -rf "$$tmp"' EXIT; \
+		"$$tool" build neuratrade.ladder_parity.main -o "$$tmp/replay"; \
+		cd ..; python3 scripts/check-blood-ladder-parity.py --replay-dir "$$tmp" $(LADDER_PARITY_ARGS)
+
 blood-parity: override export PARITY_FIXTURES_DIR := $(value PARITY_FIXTURES_DIR)
-blood-parity: ## Compare the isolated Blood port to the frozen TS parity fixtures
+blood-parity: zig-toolchain ## Compare the isolated Blood port to the frozen TS parity fixtures
 	@$(pinned-blood) tmp=$$(mktemp -d); trap 'rm -rf "$$tmp"' EXIT; \
 		"$$tool" build neuratrade.parity.main -o "$$tmp/blood-parity"; \
 		cd ..; \
@@ -238,11 +249,48 @@ blood-parity: ## Compare the isolated Blood port to the frozen TS parity fixture
 		"$$tmp/blood-parity" < "$$tmp/inputs" > "$$tmp/observed"; \
 		python3 scripts/check-blood-money-risk-parity.py --observed "$$tmp/observed" -- "$$PARITY_FIXTURES_DIR"
 
-blood-paper-fill-parity: ## Compare Blood paper fills to TS goldens and seeded differential fuzz
+blood-paper-fill-parity: zig-toolchain ## Compare Blood paper fills to TS goldens and seeded differential fuzz
 	@$(pinned-blood) tmp=$$(mktemp -d); trap 'rm -rf "$$tmp"' EXIT; \
 		"$$tool" build neuratrade.paper_fill_parity.main -o "$$tmp/replay"; \
 		cd ..; \
 		python3 scripts/check-blood-paper-fill-parity.py --replay-dir "$$tmp" --fuzz-seeds "$(PAPER_FILL_FUZZ_SEEDS)"
 
+blood-bridge-build: zig-toolchain ## Build the Blood shared library used by bun:ffi
+	@$(pinned-blood) ../scripts/build-blood-cdylib.sh "$$tool"; \
+		cd ..; python3 scripts/check-blood-bridge-abi.py
+
+blood-bridge-subprocess-build: zig-toolchain ## Build the benchmark-only Blood subprocess candidate
+	@$(pinned-blood) BLOOD_CC="$$(cd .. && pwd)/scripts/zig/blood-cc-zig.sh" "$$tool" build neuratrade.bridge_subprocess.main -o ./neuratrade-blood-subprocess
+
+blood-bridge-check-binary: ## Compile the standalone Blood bridge parity checker
+	@mkdir -p bin
+	@bun build scripts/check-blood-bridge-parity.ts --compile --outfile bin/neuratrade-blood-bridge-check
+
+blood-bridge-import-boundary: ## Check that production runtime modules do not import the test-only Blood bridge
+	@python3 scripts/check-blood-import-boundary.py
+
+blood-bridge-parity: blood-bridge-build blood-bridge-import-boundary ## Run the TypeScript-to-Blood bridge parity, integration, and fail-closed checks
+	@NEURATRADE_BLOOD_BRIDGE_ENABLE=1 bun scripts/check-blood-bridge-parity.ts
+	@cd services/neuratrade-cli-ts && NEURATRADE_BLOOD_BRIDGE_ENABLE=1 NEURATRADE_BLOOD_BRIDGE_INTEGRATION=1 bun test tests/integration/blood-bridge.test.ts
+
+blood-bridge-bench: blood-bridge-build blood-bridge-subprocess-build ## Measure bun:ffi versus long-lived subprocess bridge latency
+	@NEURATRADE_BLOOD_BRIDGE_ENABLE=1 bun scripts/bench-blood-bridge.ts
+
+blood-bridge-package: blood-bridge-build build-ts blood-bridge-check-binary ## Build the CLI Docker image and run the bridge smoke image
+	@docker build -f packaging/neuratrade-cli.Dockerfile --target runtime -t neuratrade-cli:local .
+	@docker run --rm --entrypoint /bin/sh neuratrade-cli:local -c 'test ! -e /opt/neuratrade/libneuratrade-blood.so && test -z "$$NEURATRADE_BLOOD_LIBRARY" && test -z "$$NEURATRADE_BLOOD_BRIDGE_ENABLE"'
+	@echo "production runtime image: no Blood library or bridge environment"
+	@docker build -f packaging/neuratrade-cli.Dockerfile --target bridge-smoke -t neuratrade-cli:bridge-smoke .
+	@docker run --rm neuratrade-cli:bridge-smoke
+
 migration-status: ## Measure progress against the frozen Blood migration baseline
 	@python3 scripts/blood-migration-counter.py
+
+blood-indicators-parity: zig-toolchain ## Check isolated Blood indicator/statistic arithmetic against TypeScript
+	@bun scripts/blood-indicators-parity.ts
+
+parity-typecheck: ## Strictly typecheck the root Blood parity harnesses
+	@cd services/neuratrade-cli-ts && ./node_modules/.bin/tsc --ignoreConfig --noEmit --strict --skipLibCheck --target ES2024 --module ESNext --moduleResolution bundler --allowImportingTsExtensions --types bun ../../scripts/check-scalping-signal-parity.ts ../../scripts/blood-indicators-parity.ts
+
+scalping-signal-fixtures: parity-typecheck zig-toolchain ## Verify frozen TypeScript scalping signal-flow golden fixtures
+	@bun scripts/check-scalping-signal-parity.ts

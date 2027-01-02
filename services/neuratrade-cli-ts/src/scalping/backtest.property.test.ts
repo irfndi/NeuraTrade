@@ -63,8 +63,8 @@ function makeCandleArb(): fc.Arbitrary<CandleLike[]> {
 }
 
 describe("Backtest property invariants", () => {
-  it("non-empty candles produce finite totalReturnPct, maxDrawdownPct, sharpeRatio", () => {
-    fc.assert(
+  it("non-empty candles produce finite totalReturnPct, maxDrawdownPct, sharpeRatio", async () => {
+    await fc.assert(
       fc.property(makeCandleArb(), (candles) => {
         const result = runBacktest({ ...baseOpts, candles, feePct: 0 });
         return (
@@ -77,8 +77,8 @@ describe("Backtest property invariants", () => {
     );
   });
 
-  it("feePct=0 and slippageBps=0 means totalFeesPaid === 0", () => {
-    fc.assert(
+  it("feePct=0 and slippageBps=0 means totalFeesPaid === 0", async () => {
+    await fc.assert(
       fc.property(makeCandleArb(), (candles) => {
         const result = runBacktest({
           ...baseOpts,
@@ -92,8 +92,8 @@ describe("Backtest property invariants", () => {
     );
   });
 
-  it("isFutures=false means totalFundingCost === 0", () => {
-    fc.assert(
+  it("isFutures=false means totalFundingCost === 0", async () => {
+    await fc.assert(
       fc.property(makeCandleArb(), (candles) => {
         const result = runBacktest({
           ...baseOpts,
@@ -108,8 +108,8 @@ describe("Backtest property invariants", () => {
     );
   });
 
-  it("random exit-engine configs produce finite results", () => {
-    fc.assert(
+  it("random exit-engine configs produce finite results", async () => {
+    await fc.assert(
       fc.property(
         makeCandleArb(),
         fc.boolean(),

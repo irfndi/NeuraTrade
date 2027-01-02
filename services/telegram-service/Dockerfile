@@ -1,19 +1,22 @@
 # syntax=docker/dockerfile:1
 
-FROM oven/bun:1.4.0-alpine AS builder
+FROM oven/bun:1.5.0-alpine AS builder
 
 WORKDIR /app
 
 # Copy package files
 COPY package.json bun.lock ./
-RUN bun install --frozen-lockfile
+# Skip lifecycle scripts: the prepare hook runs `effect-tsgo patch --oxlint`,
+# which patches dev-only toolchain binaries and fails on Alpine's musl libc.
+# It is not needed for the `bun build` bundle produced below.
+RUN bun install --frozen-lockfile --ignore-scripts
 
 # Copy source and build
 COPY . .
 RUN bun run build:bun
 
 # Final stage
-FROM oven/bun:1.4.0-alpine
+FROM oven/bun:1.5.0-alpine
 
 # Run as non-root bun user
 USER bun

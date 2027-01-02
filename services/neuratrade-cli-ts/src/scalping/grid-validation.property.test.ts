@@ -4,8 +4,8 @@ import type { CandleLike } from "./types.js";
 import { validateCandleDataQuality } from "./grid-validation.js";
 
 describe("grid validation data-quality properties", () => {
-  it("never accepts a non-finite OHLCV value", () => {
-    fc.assert(
+  it("never accepts a non-finite OHLCV value", async () => {
+    await fc.assert(
       fc.property(
         fc.constantFrom("open", "high", "low", "close", "volume"),
         (field) => {
@@ -39,8 +39,8 @@ describe("grid validation data-quality properties", () => {
     );
   });
 
-  it("rejects every generated cadence gap", () => {
-    fc.assert(
+  it("rejects every generated cadence gap", async () => {
+    await fc.assert(
       fc.property(fc.integer({ min: 1, max: 96 }), (extraBars) => {
         const rows: CandleLike[] = [
           {

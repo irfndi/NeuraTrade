@@ -142,7 +142,7 @@ describe("BitgetFuturesSafety", () => {
 
   it("fails closed for malformed decimal order values", async () => {
     await fc.assert(
-      fc.asyncProperty(
+      fc.property(
         fc.constantFrom("", "NaN", "Infinity", "1e-3", "--1"),
         async (size) => {
           const result = await run(baseOrder({ size }));

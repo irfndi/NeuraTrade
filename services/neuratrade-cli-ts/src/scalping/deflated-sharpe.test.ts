@@ -42,8 +42,8 @@ describe("inverseNormalCdf", () => {
     expect(() => inverseNormalCdf(Number.NaN)).toThrow(RangeError);
   });
 
-  it("stays monotonic across the whole domain", () => {
-    fc.assert(
+  it("stays monotonic across the whole domain", async () => {
+    await fc.assert(
       fc.property(
         fc.double({ min: 0.0001, max: 0.9998, noNaN: true }),
         fc.double({ min: 0.0001, max: 0.9998, noNaN: true }),
@@ -309,8 +309,8 @@ describe("deflatedSharpe", () => {
     ).toThrow(RangeError);
   });
 
-  it("always returns a probability in [0, 1]", () => {
-    fc.assert(
+  it("always returns a probability in [0, 1]", async () => {
+    await fc.assert(
       fc.property(
         fc.double({ min: -1, max: 1, noNaN: true }),
         fc.array(fc.double({ min: -1, max: 1, noNaN: true }), {
@@ -331,8 +331,8 @@ describe("deflatedSharpe", () => {
     );
   });
 
-  it("never rewards a losing candidate with a robust verdict", () => {
-    fc.assert(
+  it("never rewards a losing candidate with a robust verdict", async () => {
+    await fc.assert(
       fc.property(
         fc.double({ min: -0.9, max: -0.01, noNaN: true }),
         fc.array(fc.double({ min: -1, max: 1, noNaN: true }), {

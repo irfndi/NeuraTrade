@@ -8,7 +8,7 @@ Update only statuses as work merges; paths, inclusive source line ranges, and LO
 
 The separate current-runtime report reads committed `HEAD`, not the working tree. It reports added paths, Git-detected moves within the runtime, missing baseline paths, and paths with changed LOC. Those changes do not alter the baseline or grant retirement credit.
 
-The isolated package in `blood/` is not part of the runtime or deploy. Run `make blood-check blood-test blood-build` using the root `.blood-version` pin. The root `.tla-blood-version` pin is for the separate model-checker workflow; this package does not fetch or build that checker.
+The isolated package in `blood/` is not yet authoritative for any runtime slice. The bridge shared library is cutover infrastructure exercised only by test-only parity and smoke checks. Production command paths do not call it, the production runtime image neither copies the library nor sets bridge environment variables, bridge construction requires `NEURATRADE_BLOOD_BRIDGE_ENABLE=1`, and `scripts/check-blood-import-boundary.py` is enforced in CI. Only the separate bridge-smoke image receives the library and explicit test-only opt-in. The production boundary is the function-specific Blood C ABI loaded through `bun:ffi`; this covers Bun/native Linux packaging only. Cloudflare Workers cannot load `bun:ffi` or the Linux ELF library, so worker paths that import the TypeScript indicators and symbol statistics remain on the pure TypeScript implementations until a separate wasm32 bridge is designed and built. The packaged Linux artifact is built through the `.zig-version`-pinned hermetic `zig cc` driver (`scripts/zig/blood-cc-zig.sh`), while `scripts/install-blood-toolchain.sh` and `scripts/blood-toolchain-pins.txt` pin the Blood release archive hashes. Run `make blood-check blood-test blood-build` using the root `.blood-version` pin. The root `.tla-blood-version` pin is for the separate model-checker workflow; this package does not fetch or build that checker.
 
 ## Shadow grid replay
 
@@ -46,3 +46,37 @@ Run `make blood-parity` against [PR #503's frozen fixtures](https://github.com/i
 Run `make blood-paper-fill-parity`. It checks `fixtures/paper-fill-parity/scenarios.json` and then runs the seeded differential fuzz range in `PAPER_FILL_FUZZ_SEEDS` (default `0:100`) against the production TypeScript spot engine and an in-memory SQLite ledger. The fixture inputs drive controlled partial entry and close-fill evidence, gap fallback prices, scale-outs, fees, signal exits, open positions, and long/short stop or take-profit exits.
 
 The Blood module is offline and shadow-only. It mirrors the shared spot/futures paper fill decisions and accounting: exit priority, gap-aware fallback fill prices, explicit close-fill price and fee evidence, partial scale-out sizing, realized PnL percentage, entry/exit fee deduction, and scaled-out position updates. It deliberately excludes ledger I/O, persistence transactions, venue adapters, sizing, leverage policy, ladder, and grid logic. The baseline slices marked `shadow-only` are therefore narrow arithmetic and decision ranges inside `engine.ts`, `futures-engine.ts`, and `repository.ts`; the surrounding integration glue remains `remaining`.
+
+## Shadow ladder replay
+
+Run `make blood-ladder-parity` against `fixtures/parity/ladder-parity.json`.
+Set `LADDER_PARITY_FIXTURE` to use another copy, or pass its path as a
+positional argument via `LADDER_PARITY_ARGS`. With the CLI's locked Bun
+dependencies installed, `make blood-ladder-parity
+LADDER_PARITY_ARGS='--fuzz-seeds 20270102:128'` also checks generated candle
+paths against the offline TypeScript ladder engine through
+`services/neuratrade-cli-ts/scripts/blood-ladder-oracle.ts`.
+
+The oracle drives the pure TypeScript `advanceLadderBar` state machine and the
+Blood replay mirrors it field for field: rung arming and fills, target/stop/
+liquidation/max-hold exits, per-position drawdown exits, funding accrued at
+close for whole 8h intervals, the `maxNotionalPct` sizing cap, maintenance-
+margin liquidation pricing, and SMA trend filtering (including warmup bars,
+where an NaN trend skips the bar unless entries are blocked). Inputs carry the
+ladder config and sizing knobs explicitly, including `trend_filter_period`,
+`funding_rate_pct8h`, `max_position_drawdown_pct`, `maintenance_margin_rate`
+and `max_notional_pct` (`< 0` means no cap). Candle volume is required, not
+defaulted.
+
+The ledger `fee` is not a booked debit: both engines model fees inside the
+closed rung's return. The harness reconstructs that capital impact as
+`capital_before * clamp(max_position_pct, 0, 100) * max(1, leverage) *
+fee_bps / (max(1, floor(rungs)) * 1_000_000)`, with zero fee on liquidation,
+so the clamps are applied exactly like the TypeScript engine.
+
+Exact Decimal.js parity is only claimed inside Blood's fixed-scale envelope:
+nonzero monetary values must be at least `1e-9` and below `1e20`. The checker
+rejects inputs or observations outside that envelope instead of comparing them
+silently, rejects duplicate JSON keys, bounds `first_bar_index` (<= 4096),
+candle counts and integer config fields, and applies a subprocess timeout.
+The shadow module remains isolated from the runtime, deploy, and order paths.
