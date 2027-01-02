@@ -29,13 +29,31 @@ def normalize_value(value):
     return value
 
 
-def run(command, scenarios, cwd=ROOT):
-    wire = "".join(json.dumps(case["inputs"], allow_nan=False) + "\n" for case in scenarios)
-    result = subprocess.run(command, cwd=cwd, input=wire, text=True, check=True, capture_output=True)
-    rows = [json.loads(line) for line in result.stdout.splitlines()]
-    if len(rows) != len(scenarios):
-        raise ValueError(f"{command[0]}: expected {len(scenarios)} observations, got {len(rows)}")
+def encode_inputs(scenarios):
+    return "".join(json.dumps(case["inputs"], allow_nan=False) + "\n" for case in scenarios)
+
+
+def decode_outputs(label, stdout, count):
+    rows = [json.loads(line) for line in stdout.splitlines()]
+    if len(rows) != count:
+        raise ValueError(f"{label}: expected {count} observations, got {len(rows)}")
     return rows
+
+
+def replay_blood(scenarios, replay_dir):
+    result = subprocess.run(
+        ["./replay"], cwd=replay_dir, input=encode_inputs(scenarios),
+        text=True, check=True, capture_output=True,
+    )
+    return decode_outputs("Blood replay", result.stdout, len(scenarios))
+
+
+def replay_ts(scenarios):
+    result = subprocess.run(
+        ["bun", "run", "scripts/blood-grid-oracle.ts"], cwd=CLI, input=encode_inputs(scenarios),
+        text=True, check=True, capture_output=True,
+    )
+    return decode_outputs("TypeScript oracle", result.stdout, len(scenarios))
 
 
 def compare(label, scenarios, expected, actual):
@@ -98,23 +116,23 @@ def seed_range(value):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--program", required=True, type=Path)
+    parser.add_argument("--replay-dir", required=True, type=Path,
+                        help="directory containing the locally built replay binary")
     parser.add_argument("fixtures", nargs="?", type=Path, default=Path(
         os.environ.get("GRID_PARITY_FIXTURE", ROOT / "fixtures/parity/grid-parity.json")))
     parser.add_argument("--fuzz-seeds", type=seed_range, metavar="START:COUNT")
     args = parser.parse_args()
-    blood = [str(args.program.resolve())]
     try:
         cases = json.loads(args.fixtures.read_text(encoding="utf-8"))
         if not cases or len({case["name"] for case in cases}) != len(cases):
             raise ValueError("expected nonempty fixtures with unique case names")
-        passed = compare("grid golden", cases, [case["ts"] for case in cases], run(blood, cases))
+        passed = compare("grid golden", cases, [case["ts"] for case in cases],
+                         replay_blood(cases, args.replay_dir))
         if args.fuzz_seeds:
             start, count = args.fuzz_seeds
             scenarios = list(generate(start, count, cases[0]["inputs"]))
-            oracle = ["bun", "run", "scripts/blood-grid-oracle.ts"]
-            passed &= compare("grid differential", scenarios, run(oracle, scenarios, cwd=CLI),
-                              run(blood, scenarios))
+            passed &= compare("grid differential", scenarios, replay_ts(scenarios),
+                              replay_blood(scenarios, args.replay_dir))
     except subprocess.CalledProcessError as error:
         print(error.stderr.rstrip(), file=sys.stderr)
         return 1

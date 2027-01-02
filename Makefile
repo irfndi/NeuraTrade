@@ -224,7 +224,7 @@ blood-build: ## Build and smoke-run the isolated Blood scaffold
 blood-grid-parity: ## Check isolated Blood grid replay against TypeScript grid fixtures
 	@$(pinned-blood) tmp=$$(mktemp -d); trap 'rm -rf "$$tmp"' EXIT; \
 		"$$tool" build neuratrade.grid_parity.main -o "$$tmp/replay"; \
-		cd ..; python3 scripts/check-blood-grid-parity.py --program "$$tmp/replay" $(GRID_PARITY_ARGS)
+		cd ..; python3 scripts/check-blood-grid-parity.py --replay-dir "$$tmp" $(GRID_PARITY_ARGS)
 
 migration-status: ## Measure progress against the frozen Blood migration baseline
 	@python3 scripts/blood-migration-counter.py
