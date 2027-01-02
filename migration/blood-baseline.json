@@ -6,8 +6,8 @@
   "files": [
     {"path": "crates/nt-cli/src/main.rs", "loc": 857, "status": "remaining"},
     {"path": "crates/nt-execution/src/lib.rs", "loc": 65, "status": "remaining"},
-    {"path": "crates/nt-grid/src/engine.rs", "loc": 564, "status": "remaining"},
-    {"path": "crates/nt-grid/src/lib.rs", "loc": 78, "status": "remaining"},
+    {"path": "crates/nt-grid/src/engine.rs", "loc": 564, "status": "shadow-only"},
+    {"path": "crates/nt-grid/src/lib.rs", "loc": 78, "status": "shadow-only"},
     {"path": "crates/nt-grid/src/sleeves.rs", "loc": 519, "status": "remaining"},
     {
       "path": "crates/nt-ladder/src/lib.rs",
@@ -109,10 +109,10 @@
       "path": "services/neuratrade-cli-ts/src/paper-trading/grid-engine.ts",
       "loc": 2636,
       "slices": [
-        {"name": "state and arithmetic", "start_line": 1, "end_line": 500, "loc": 469, "status": "remaining"},
+        {"name": "state and arithmetic", "start_line": 1, "end_line": 500, "loc": 469, "status": "shadow-only"},
         {"name": "services and market input", "start_line": 501, "end_line": 964, "loc": 444, "status": "remaining"},
         {"name": "fill evidence and order reconciliation", "start_line": 965, "end_line": 1503, "loc": 520, "status": "remaining"},
-        {"name": "entry execution and state transitions", "start_line": 1504, "end_line": 2096, "loc": 575, "status": "remaining"},
+        {"name": "entry execution and state transitions", "start_line": 1504, "end_line": 2096, "loc": 575, "status": "shadow-only"},
         {"name": "serialization and iteration setup", "start_line": 2097, "end_line": 2378, "loc": 276, "status": "remaining"},
         {"name": "iteration and persistence", "start_line": 2379, "end_line": 2741, "loc": 352, "status": "remaining"}
       ]

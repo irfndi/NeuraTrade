@@ -1,0 +1,335 @@
+namespace neuratrade.grid
+
+@derive(Copy)
+pub struct Candle {
+    ts_ms: i64,
+    open: decimal.Decimal,
+    high: decimal.Decimal,
+    low: decimal.Decimal,
+    close: decimal.Decimal,
+}
+
+@derive(Copy)
+pub struct Config {
+    step_bp: f64,
+    target_ratio_x100: f64,
+    grid_max_grids: u64,
+    slippage_bps: f64,
+    grid_pause_after_loss_bars: u64,
+    trend_filter_period: u64,
+    only_with_trend: bool,
+    chop_gate_adx: f64,
+    leverage: f64,
+    maker_fee_bp: f64,
+    taker_fee_bp: f64,
+    max_position_pct: f64,
+    max_drawdown_pct: f64,
+}
+
+@derive(Copy, Eq)
+pub enum Side { Long, Short }
+
+@derive(Copy, Eq)
+pub enum Reason { Entry, Target, Stop, Liquidation }
+
+@derive(Copy)
+pub struct Position { side: Side, price: decimal.Decimal, qty: decimal.Decimal, entry_ts_ms: i64 }
+
+@derive(Copy)
+pub struct Fill { ts_ms: i64, side: Side, reason: Reason, price: decimal.Decimal, qty: decimal.Decimal }
+
+@derive(Copy)
+pub struct Close {
+    entry_ts_ms: i64,
+    fill: Fill,
+    capital_before: decimal.Decimal,
+    capital_after: decimal.Decimal,
+    realized_pnl: decimal.Decimal,
+    fee: decimal.Decimal,
+}
+
+@derive(Copy)
+pub struct State {
+    capital: decimal.Decimal,
+    peak_capital: decimal.Decimal,
+    last_ts_ms: Option<i64>,
+    position: Option<Position>,
+    paused: u64,
+    killed: bool,
+}
+
+pub struct Replay { fills: Vec<Fill>, ledger: Vec<Close>, state: State }
+pub struct InvalidInput {}
+
+pub struct RungSignal { at: u64, rung: i64, price_micros: i64 }
+
+pub fn rung_crossings(closes_micros: [i64], step_bp: i64, rungs: i64) -> Vec<RungSignal> fails { std.Overflow, std.DivByZero } {
+    let signals = Vec.new<RungSignal>()
+    if closes_micros.len() == 0u64 || step_bp <= 0 || rungs <= 0 { return move signals }
+    let anchor = closes_micros[0u64]
+    if anchor <= 0 { return move signals }
+    let high = 0i64
+    let low = 0i64
+    for at in 1u64..closes_micros.len() {
+        let scaled = closes_micros[at].checked_mul(10_000)? / anchor
+        let up = scaled.checked_sub(10_000)? / step_bp
+        let down = 10_000i64.checked_sub(scaled)? / step_bp
+        let capped_up = if up > rungs { rungs } else { up }
+        let capped_down = if down > rungs { rungs } else { down }
+        let crossed = 0i64
+        if capped_up > high {
+            high = capped_up
+            crossed = high
+        } else if capped_down > low {
+            low = capped_down
+            crossed = -low
+        }
+        if crossed != 0 {
+            let factor = 10_000i64.checked_add(crossed.checked_mul(step_bp)?)?
+            let price = anchor.checked_mul(factor)? / 10_000
+            signals.push(RungSignal { at, rung: crossed, price_micros: price })
+        }
+    }
+    move signals
+}
+
+pub fn State.new(initial: decimal.Decimal) -> State {
+    State {
+        capital: initial, peak_capital: initial, last_ts_ms: .None,
+        position: .None, paused: 0u64, killed: false,
+    }
+}
+
+priv fn scale_for(value: decimal.Decimal) -> u8 {
+    let (lo, hi, _, dp) = value.to_parts()
+    let top = hi.to_u64()
+    let middle = lo >> 32u64
+    let bottom = lo & 0xffff_ffffu64
+    let digits = 1i64
+    while top > 0u64 || middle > 0u64 || bottom >= 10u64 {
+        let upper = ((top % 10u64) << 32u64) + middle
+        let lower = ((upper % 10u64) << 32u64) + bottom
+        top = top / 10u64
+        middle = upper / 10u64
+        bottom = lower / 10u64
+        digits += 1
+    }
+    let places = 20 + dp.to_i64() - digits
+    if places < 0 { 0u8 } else if places > 28 { 28u8 } else { places.to_u8() }
+}
+
+priv fn add(a: decimal.Decimal, b: decimal.Decimal) -> decimal.Decimal fails { std.Overflow } {
+    let rough = a.checked_add(b, .TowardZero)?
+    rough.round_dp(scale_for(rough), .HalfAwayFromZero)?
+}
+
+priv fn sub(a: decimal.Decimal, b: decimal.Decimal) -> decimal.Decimal fails { std.Overflow } {
+    add(a, b.neg())?
+}
+
+priv fn mul(a: decimal.Decimal, b: decimal.Decimal) -> decimal.Decimal fails { std.Overflow, decimal.InvalidScale } {
+    let rough = a.checked_mul(b, .TowardZero)?
+    a.mul_rounded(b, scale_for(rough), .HalfAwayFromZero)?
+}
+
+priv fn div(a: decimal.Decimal, b: decimal.Decimal) -> decimal.Decimal fails { std.DivByZero, std.Overflow, decimal.InvalidScale } {
+    let rough = a.checked_div(b, .TowardZero)?
+    a.div_rounded(b, scale_for(rough), .HalfAwayFromZero)?
+}
+
+// The TS engine computes option ratios in binary64 before giving them to decimal.Decimal.js.
+pub fn number(value: f64) -> decimal.Decimal fails { std.Malformed, std.Overflow, decimal.Inexact } {
+    let text = ""
+    std.text.push_f64_shortest(mut text, value)
+    decimal.Decimal.parse_exact(text)?
+}
+
+priv fn drawdown(state: State, config: Config) -> bool fails { std.Overflow, std.DivByZero, decimal.InvalidScale, std.Malformed, decimal.Inexact } {
+    if config.max_drawdown_pct >= 100.0 || !state.peak_capital.is_positive() { return false }
+    let drop = div(sub(state.peak_capital, state.capital)?, state.peak_capital)?
+    mul(drop, decimal.Decimal.from_i64(100))?.ge(number(config.max_drawdown_pct)?)
+}
+
+priv fn entry(state: State, bar: Candle, config: Config, trend: f64, step: decimal.Decimal, slip: decimal.Decimal) -> Option<Position>
+    fails { std.Overflow, std.DivByZero, decimal.InvalidScale, std.Malformed, decimal.Inexact } {
+    let buy = sub(bar.open, step)?
+    let sell = add(bar.open, step)?
+    let use_trend = config.only_with_trend && config.trend_filter_period > 0u64
+    let (side, price) = if (!use_trend || bar.close.to_f64() > trend) && bar.low.le(buy) {
+        (Side.Long, mul(buy, slip)?)
+    } else if (!use_trend || bar.close.to_f64() < trend) && bar.high.ge(sell) {
+        (Side.Short, div(sell, slip)?)
+    } else { return .None }
+    if !price.is_positive() { return .None }
+    let qty = div(mul(state.capital, number(config.max_position_pct / 100.0)?)?, price)?
+    if !qty.is_positive() { return .None }
+    .Some(Position { side, price, qty, entry_ts_ms: bar.ts_ms })
+}
+
+priv fn exit(position: Position, bar: Candle, config: Config, step: decimal.Decimal, slip: decimal.Decimal) -> Option<Fill>
+    fails { std.Overflow, std.DivByZero, decimal.InvalidScale, std.Malformed, decimal.Inexact } {
+    let long = position.side == .Long
+    let distance = mul(step, number(config.target_ratio_x100 / 100.0)?)?
+    let stop_distance = mul(step, decimal.Decimal.from_u64(config.grid_max_grids))?
+    let target = if long { add(position.price, distance)? } else { sub(position.price, distance)? }
+    let stop = if long { sub(position.price, stop_distance)? } else { add(position.price, stop_distance)? }
+    let liquidated = false
+    let liquidation = decimal.Decimal.ZERO
+    if config.leverage > 1.0 {
+        let margin = (1.0 / config.leverage).max(0.01)
+        liquidation = mul(position.price, number(if long { 1.0 - margin } else { 1.0 + margin })?)?
+        liquidated = liquidation.is_positive() && if long { bar.low.le(liquidation) } else { bar.high.ge(liquidation) }
+    }
+    let (reason, price) = if liquidated {
+        (Reason.Liquidation, if long { div(liquidation, slip)? } else { mul(liquidation, slip)? })
+    } else if if long { bar.high.ge(target) } else { bar.low.le(target) } {
+        (Reason.Target, target)
+    } else if if long { bar.low.le(stop) } else { bar.high.ge(stop) } {
+        (Reason.Stop, if long { div(stop, slip)? } else { mul(stop, slip)? })
+    } else { return .None }
+    .Some(Fill { ts_ms: bar.ts_ms, side: position.side, reason, price, qty: position.qty })
+}
+
+priv fn close(capital: decimal.Decimal, position: Position, fill: Fill, config: Config) -> Close
+    fails { std.Overflow, std.DivByZero, decimal.InvalidScale, std.Malformed, decimal.Inexact } {
+    let target = fill.reason == .Target
+    let maker = config.maker_fee_bp / 100.0 / 100.0
+    let taker = config.taker_fee_bp / 100.0 / 100.0
+    let fee_rate = number(if target { maker * 2.0 } else { maker + taker })?
+    let leverage = number(config.leverage)?
+    let floor = mul(capital, number(1.0 - config.max_position_pct / 100.0)?)?
+    let after = if fill.reason == .Liquidation { floor } else {
+        let delta = if fill.side == .Long { sub(fill.price, position.price)? } else { sub(position.price, fill.price)? }
+        let net = sub(div(delta, position.price)?, fee_rate)?
+        let leveraged = mul(net, leverage)?
+        let factor = add(decimal.Decimal.ONE, mul(leveraged, number(config.max_position_pct / 100.0)?)?)?
+        floor.max(mul(capital, factor)?)
+    }
+    let fee_bp = if target { config.maker_fee_bp * 2.0 } else { config.maker_fee_bp + config.taker_fee_bp }
+    let allocated = mul(capital, number(config.max_position_pct)?)?
+    let fee = div(mul(mul(allocated, leverage)?, number(fee_bp)?)?, decimal.Decimal.from_i64(1_000_000))?
+    Close {
+        entry_ts_ms: position.entry_ts_ms, fill, capital_before: capital, capital_after: after,
+        realized_pnl: sub(after, capital)?, fee,
+    }
+}
+
+pub struct Decision { state: State, fill: Option<Fill>, close: Option<Close> }
+
+pub fn advance(previous: State, bar: Candle, config: Config, trend: f64, adx: f64) -> Decision
+    fails { std.Overflow, std.DivByZero, decimal.InvalidScale, std.Malformed, decimal.Inexact } {
+    let state = previous
+    let fill: Option<Fill> = .None
+    let closed: Option<Close> = .None
+    if state.last_ts_ms is .Some(last) {
+        if bar.ts_ms <= last { return Decision { state, fill, close: closed } }
+    }
+    let breached = drawdown(state, config)?
+    if state.killed && state.position is .None && breached {
+        return Decision { state, fill, close: closed }
+    }
+    state.last_ts_ms = .Some(bar.ts_ms)
+    if state.paused > 0u64 {
+        state.paused = state.paused - 1u64
+    } else if state.position is .Some(position) {
+        let step = mul(bar.open, number(config.step_bp / 100.0 / 100.0)?)?
+        let slip = number(1.0 + config.slippage_bps / 10_000.0)?
+        if exit(position, bar, config, step, slip)? is .Some(exit_fill) {
+            let booked = close(state.capital, position, exit_fill, config)?
+            state.capital = booked.capital_after
+            state.peak_capital = state.peak_capital.max(state.capital)
+            state.paused = if exit_fill.reason == .Stop { config.grid_pause_after_loss_bars } else { 0u64 }
+            state.killed = exit_fill.reason == .Liquidation || drawdown(state, config)?
+            state.position = .None
+            fill = .Some(exit_fill)
+            closed = .Some(booked)
+        }
+    } else {
+        state.killed = breached
+        if !breached && !(config.chop_gate_adx > 0.0 && adx >= config.chop_gate_adx) {
+            let step = mul(bar.open, number(config.step_bp / 100.0 / 100.0)?)?
+            let slip = number(1.0 + config.slippage_bps / 10_000.0)?
+            if entry(state, bar, config, trend, step, slip)? is .Some(position) {
+                state.position = .Some(position)
+                fill = .Some(Fill {
+                    ts_ms: bar.ts_ms, side: position.side, reason: .Entry, price: position.price, qty: position.qty,
+                })
+            }
+        }
+    }
+    Decision { state, fill, close: closed }
+}
+
+priv struct Adx { tr: f64, plus: f64, minus: f64, dx_sum: f64, value: f64 }
+
+priv fn update_adx(mut adx: Adx, previous: Candle, current: Candle, index: u64) {
+    let high = current.high.to_f64()
+    let low = current.low.to_f64()
+    let previous_close = previous.close.to_f64()
+    let tr = (high - low).max((high - previous_close).abs()).max((low - previous_close).abs())
+    let up = high - previous.high.to_f64()
+    let down = previous.low.to_f64() - low
+    let plus = if up > down && up > 0.0 { up } else { 0.0 }
+    let minus = if down > up && down > 0.0 { down } else { 0.0 }
+    if index <= 14u64 {
+        adx.tr += tr
+        adx.plus += plus
+        adx.minus += minus
+    } else {
+        adx.tr = adx.tr * 13.0 / 14.0 + tr
+        adx.plus = adx.plus * 13.0 / 14.0 + plus
+        adx.minus = adx.minus * 13.0 / 14.0 + minus
+        let plus_di = if adx.tr == 0.0 { 0.0 } else { adx.plus / adx.tr * 100.0 }
+        let minus_di = if adx.tr == 0.0 { 0.0 } else { adx.minus / adx.tr * 100.0 }
+        let sum = plus_di + minus_di
+        let dx = if sum == 0.0 { 0.0 } else { (plus_di - minus_di).abs() / sum * 100.0 }
+        if index <= 28u64 {
+            adx.dx_sum += dx
+            if index == 28u64 { adx.value = adx.dx_sum / 14.0 }
+        } else {
+            adx.value = (adx.value * 13.0 + dx) / 14.0
+        }
+    }
+}
+
+pub fn replay(initial: decimal.Decimal, config: Config, candles: [Candle]) -> Replay
+    fails { InvalidInput, std.Overflow, std.DivByZero, decimal.InvalidScale, std.Malformed, decimal.Inexact } {
+    if initial.is_negative() || !(config.step_bp >= 0.0 && config.step_bp < 10_000.0)
+        || !(config.target_ratio_x100 >= 0.0 && config.grid_max_grids > 0u64)
+        || !(config.slippage_bps >= 0.0 && config.leverage > 0.0)
+        || !(config.maker_fee_bp >= 0.0 && config.taker_fee_bp >= 0.0)
+        || !(config.max_position_pct >= 0.0 && config.max_position_pct <= 100.0)
+        || !(config.max_drawdown_pct >= 0.0 && config.chop_gate_adx >= 0.0) {
+        fail InvalidInput {}
+    }
+    let state = State.new(initial)
+    let fills = Vec.new<Fill>()
+    let ledger = Vec.new<Close>()
+    let adx = Adx { tr: 0.0, plus: 0.0, minus: 0.0, dx_sum: 0.0, value: 0.0 }
+    let i = 0u64
+    for candle in candles {
+        if !candle.low.is_positive() || candle.low.gt(candle.open) || candle.low.gt(candle.close)
+            || candle.high.lt(candle.open) || candle.high.lt(candle.close) {
+            fail InvalidInput {}
+        }
+        if i > 0u64 {
+            let previous = candles[i - 1u64]
+            if previous.ts_ms >= candle.ts_ms { fail InvalidInput {} }
+            if config.chop_gate_adx > 0.0 { update_adx(mut adx, previous, candle, i) }
+        }
+        let period = config.trend_filter_period
+        if i >= period {
+            let trend = 0.0
+            if period > 0u64 && config.only_with_trend {
+                for j in (i + 1u64 - period)..(i + 1u64) { trend += candles[j].close.to_f64() }
+                trend = trend / period.to_f64()
+            }
+            let next = advance(state, candle, config, trend, adx.value)?
+            state = next.state
+            if next.fill is .Some(fill) { fills.push(fill) }
+            if next.close is .Some(booked) { ledger.push(booked) }
+        }
+        i += 1u64
+    }
+    Replay { fills: move fills, ledger: move ledger, state }
+}
