@@ -29,6 +29,33 @@ pub service RunnerPorts {
     fn compare_replace(path: str, expected: Option<str>, next: str) -> Result<CasOutcome, PortError>
 }
 
+/// One phase evaluation request handed to the injected evaluator port.
+pub struct EvalRequest {
+    pub candidate_id: str,
+    pub trial_index: u32,
+    pub phase: Phase,
+    pub knobs: neuratrade.hill_climb_core.LadderKnobs,
+}
+
+/// Portable phase result: metrics in comparator units, the unrounded ranking
+/// score, and the confirm-cohort Sharpe diagnostics inputs. `None` metrics
+/// mean missing or insufficient evidence and never count as a pass.
+pub struct TrialSample {
+    pub metrics: Option<neuratrade.hill_climb_core.PhaseMetrics> = .None,
+    pub score: f64 = std.f64.NEG_INFINITY,
+    pub sharpe: Option<f64> = .None,
+    pub skewness: f64 = 0.0,
+    pub kurtosis: f64 = 0.0,
+    pub n_obs: u64 = 0u64,
+    pub reason: str = "",
+}
+
+/// Injected evaluation port so the runner state machine stays IO-free; the
+/// Live layer wires the pure ladder engine over the pinned dataset.
+pub service HillClimbEvaluator {
+    fn evaluate(request: EvalRequest) -> Result<TrialSample, str>
+}
+
 pub layer RunnerPorts.Live: RunnerPorts needs { std.sys.Clock, std.sys.Fs, std.sys.Random } {
     fn now_ms() -> u64 {
         std.sys.Clock.now() / 1_000_000u64
@@ -1066,6 +1093,8 @@ pub struct ChampionRecord {
     pub guards_pass: bool,
     pub pins_hash: str,
     pub revision: u64 = 0u64,
+    /// Retained confirm-cohort metrics of the incumbent (tie-break comparators).
+    pub metrics: Option<neuratrade.hill_climb_core.PhaseMetrics> = .None,
 }
 
 pub fn load_champion(root: str) -> Result<Option<ChampionRecord>, HillClimbError> needs { RunnerPorts } {
@@ -1110,6 +1139,7 @@ pub fn save_champion(root: str, record: ChampionRecord) -> Result<ChampionRecord
         guards_pass: record.guards_pass,
         pins_hash: record.pins_hash.clone(),
         revision: expected_revision.saturating_add(1u64),
+        metrics: record.metrics,
     }
     match RunnerPorts.compare_replace(path, raw, std.json.encode(next)) {
         .Ok(.Applied) => .Ok(next),
@@ -1398,4 +1428,225 @@ pub fn publish_with_phases(root: str, run: RunRecord, now_ms: u64, candidate_id:
     let outcome = publish_complete(mut state, now_ms, incumbent_ref, .Some(evidence), claim_ref)?
     save_run(root, state)?
     .Ok(outcome)
+}
+
+// ---------------------------------------------------------------------------
+// Deterministic proposal recipe and evaluation-driven trial loop
+// ---------------------------------------------------------------------------
+
+/// Pinned recipe: candidate `trial_index` is the `mutate` draw from a PRNG
+/// seeded only by the run seed and the trial index, so test decisions and
+/// replays are identical. Never reads the wall clock.
+pub fn propose_candidate(run_seed: u64, trial_index: u64, seed_knobs: neuratrade.hill_climb_core.LadderKnobs, space: neuratrade.hill_climb_core.MutableKnobs) -> neuratrade.hill_climb_core.LadderKnobs {
+    let state = run_seed.wrapping_add(0x9e3779b97f4a7c15u64.wrapping_mul(trial_index.wrapping_add(1u64)))
+    state = (state ^ (state >> 30u64)).wrapping_mul(0xbf58476d1ce4e5b9u64)
+    state = (state ^ (state >> 27u64)).wrapping_mul(0x94d049bb133111ebu64)
+    state = state ^ (state >> 31u64)
+    let rng = std.rand.seeded(state)
+    neuratrade.hill_climb_core.mutate(mut rng, seed_knobs, space)
+}
+
+/// Pinned search frame: the seed knob vector, the mutable lattice and the
+/// keep/claim bars. Supplied by the caller so the loop holds no profile IO.
+pub struct DriveSettings {
+    pub seed_knobs: neuratrade.hill_climb_core.LadderKnobs,
+    pub space: neuratrade.hill_climb_core.MutableKnobs,
+    pub keep_bars: neuratrade.config_schema.HillClimbBars,
+    pub claim_bars: neuratrade.config_schema.HillClimbBars,
+}
+
+/// Outcome of driving a run to budget exhaustion: the terminal record and the
+/// counts of candidates admitted past screen and promoted to the incumbent.
+pub struct DriveOutcome {
+    pub run: RunRecord,
+    pub screen_passed: u32,
+    pub confirm_passed: u32,
+    pub incumbent_ref: Option<str>,
+    pub deflated_sharpe: Option<neuratrade.hill_climb_evidence.DeflatedSharpeVerdict>,
+}
+
+priv fn record_trial_ledger(root: str, run: RunRecord, candidate_id: str, phase: Phase, verdict: CandidateVerdict, stop_reason: Option<StopReason>) -> Result<(), HillClimbError> needs { RunnerPorts } {
+    append_ledger(root, LedgerRecord {
+        run_id: run.run_id.clone(),
+        connection_id: run.connection_id.clone(),
+        profile_id: run.profile_id.clone(),
+        candidate_id: candidate_id.clone(),
+        phase: phase,
+        verdict: verdict,
+        pins_hash: run.dataset.content_hash.clone(),
+        cost_compute_ms: 0u64,
+        stop_reason: stop_reason,
+    })
+}
+
+/// A failed evaluator call ends the run as evaluation_failure: the trial is
+/// recorded and never counted finished, and nothing is published as complete.
+priv fn halt_evaluation_failure(root: str, mut run: RunRecord, candidate_id: str, phase: Phase) -> Result<(), HillClimbError> needs { RunnerPorts } {
+    record_trial_ledger(root, run, candidate_id, phase, .Failed, .Some(.EvaluationFailure))?
+    finish_trial(mut run, RunnerPorts.now_ms())?
+    run.state = .Stopped
+    run.active_since_ms = .None
+    run.stop_reason = .Some(.EvaluationFailure)
+    .Ok(())
+}
+
+/// Drives a run through its budgeted trial loop against the injected
+/// evaluator port. Each admitted trial proposes one candidate from the pinned
+/// recipe, screens it against the incumbent tolerance, confirms survivors
+/// against keep guards and the incumbent tie-breaks, appends every verdict to
+/// ledger.jsonl and stops on budget exhaustion with no implicit claim.
+pub fn drive_run(root: str, run: RunRecord, settings: DriveSettings) -> Result<DriveOutcome, HillClimbError> needs { RunnerPorts, HillClimbEvaluator } {
+    let current = run.clone()
+    let incumbent_score: Option<f64> = .None
+    let incumbent_metrics: Option<neuratrade.hill_climb_core.PhaseMetrics> = .None
+    let incumbent_guards = false
+    let incumbent_ref: Option<str> = .None
+    let champion_revision = 0u64
+    match load_champion(root)? {
+        .Some(champion) => {
+            if champion.connection_id == current.connection_id && champion.profile_id == current.profile_id
+                && champion.pins_hash == current.dataset.content_hash {
+                incumbent_score = .Some(champion.score)
+                incumbent_metrics = champion.metrics
+                incumbent_guards = champion.guards_pass
+                incumbent_ref = .Some(champion.incumbent_ref.clone())
+                champion_revision = champion.revision
+            }
+        },
+        .None => (),
+    }
+    let trial_sharpes: Vec<f64> = Vec.new()
+    let incumbent_diag: Option<neuratrade.hill_climb_evidence.SharpeDiagnostics> = .None
+    let screen_passed = 0u32
+    let confirm_passed = 0u32
+    let failed = false
+    loop {
+        match admit_trial(mut current, RunnerPorts.now_ms()) {
+            .Ok(.Admitted) => (),
+            .Ok(.Exhausted) => break,
+            .Err(e) => return .Err(e.clone()),
+        }
+        let trial_index = current.progress.trials_started - 1u32
+        let candidate_id = "cand-${trial_index}"
+        let knobs = propose_candidate(current.seed, trial_index.to_u64(), settings.seed_knobs, settings.space)
+        // Screen: finite score and the documented incumbent tolerance.
+        let screen = match HillClimbEvaluator.evaluate(EvalRequest {
+            candidate_id: candidate_id.clone(),
+            trial_index: trial_index,
+            phase: .Screen,
+            knobs: knobs,
+        }) {
+            .Ok(sample) => sample,
+            .Err(_) => {
+                halt_evaluation_failure(root, mut current, candidate_id.clone(), .Screen)?
+                failed = true
+                break
+            },
+        }
+        let screen_ok = match screen.metrics {
+            .Some(_) => neuratrade.hill_climb_core.screen_passes(screen.score, incumbent_score),
+            .None => false,
+        }
+        if !screen_ok {
+            record_trial_ledger(root, current, candidate_id.clone(), .Screen, .Rejected, .None)?
+            finish_trial(mut current, RunnerPorts.now_ms())?
+            continue
+        }
+        screen_passed += 1u32
+        record_trial_ledger(root, current, candidate_id.clone(), .Screen, .Kept, .None)?
+        // Confirm: always evaluate keep guards, compare against the incumbent.
+        let confirm = match HillClimbEvaluator.evaluate(EvalRequest {
+            candidate_id: candidate_id.clone(),
+            trial_index: trial_index,
+            phase: .Confirm,
+            knobs: knobs,
+        }) {
+            .Ok(sample) => sample,
+            .Err(_) => {
+                halt_evaluation_failure(root, mut current, candidate_id.clone(), .Confirm)?
+                failed = true
+                break
+            },
+        }
+        match confirm.sharpe {
+            .Some(value) => if std.f64.is_finite(value) { trial_sharpes.push(value) },
+            .None => (),
+        }
+        match confirm.metrics {
+            .None => {
+                record_trial_ledger(root, current, candidate_id.clone(), .Confirm, .Inconclusive, .None)?
+                finish_trial(mut current, RunnerPorts.now_ms())?
+                continue
+            },
+            .Some(m) => {
+                let guards = neuratrade.hill_climb_core.keep_guards_pass(m, settings.keep_bars)
+                let better = match (incumbent_score, incumbent_metrics) {
+                    (.Some(score), .Some(inc)) => neuratrade.hill_climb_core.confirm_better(confirm.score, m, score, inc),
+                    _ => std.f64.is_finite(confirm.score),
+                }
+                // A guard-failing candidate may lead while the incumbent also
+                // fails; a promotable incumbent is never replaced by a failing one.
+                let replace = better && (guards || !incumbent_guards)
+                if replace {
+                    confirm_passed += 1u32
+                    incumbent_score = .Some(confirm.score)
+                    incumbent_metrics = .Some(m)
+                    incumbent_guards = guards
+                    let next_ref = "candidate://${current.run_id}/${candidate_id}"
+                    incumbent_ref = .Some(next_ref.clone())
+                    let saved = save_champion(root, ChampionRecord {
+                        connection_id: current.connection_id.clone(),
+                        profile_id: current.profile_id.clone(),
+                        incumbent_ref: next_ref,
+                        score: confirm.score,
+                        guards_pass: guards,
+                        pins_hash: current.dataset.content_hash.clone(),
+                        revision: champion_revision,
+                        metrics: .Some(m),
+                    })?
+                    champion_revision = saved.revision
+                    match confirm.sharpe {
+                        .Some(value) => {
+                            incumbent_diag = .Some(neuratrade.hill_climb_evidence.SharpeDiagnostics {
+                                observed_sharpe: value,
+                                skewness: confirm.skewness,
+                                kurtosis: confirm.kurtosis,
+                                n_obs: confirm.n_obs,
+                                trial_sharpes: trial_sharpes.clone(),
+                                effective_trials: .None,
+                            })
+                        },
+                        .None => incumbent_diag = .None,
+                    }
+                    record_trial_ledger(root, current, candidate_id.clone(), .Confirm, .Kept, .None)?
+                } else {
+                    let verdict = if !guards { CandidateVerdict.GuardFailed } else { CandidateVerdict.Rejected }
+                    record_trial_ledger(root, current, candidate_id.clone(), .Confirm, verdict, .None)?
+                }
+            },
+        }
+        finish_trial(mut current, RunnerPorts.now_ms())?
+    }
+    let deflated: Option<neuratrade.hill_climb_evidence.DeflatedSharpeVerdict> = .None
+    if !failed && incumbent_ref is .Some(_) {
+        let verdict = neuratrade.hill_climb_evidence.deflated_sharpe_verdict(incumbent_diag)
+        let outcome = match verdict {
+            .Robust => CandidateVerdict.Kept,
+            .NotRobust => CandidateVerdict.Rejected,
+            .Invalid => CandidateVerdict.Inconclusive,
+        }
+        record_trial_ledger(root, current, "incumbent", .DeflatedSharpe, outcome, .None)?
+        deflated = .Some(verdict)
+    }
+    save_run(root, current)?
+    if current.state.is_terminal() {
+        release_active(root, current.run_id)?
+    }
+    .Ok(DriveOutcome {
+        run: current,
+        screen_passed: screen_passed,
+        confirm_passed: confirm_passed,
+        incumbent_ref: incumbent_ref,
+        deflated_sharpe: deflated,
+    })
 }
