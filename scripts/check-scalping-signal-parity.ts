@@ -228,20 +228,75 @@ function expandConfig(overrides: {
   };
 }
 
-function deepEqual(a: unknown, b: unknown, tolerance = 0): boolean {
+type ComparisonPathSegment = string | number;
+
+const exactNumericKeys = new Set([
+  "timestamp",
+  "candleCount",
+  "sampleSize",
+  "maxBarsInTrade",
+  "rsiPeriod",
+  "breakoutLookback",
+  "trendFilterFastPeriod",
+  "trendFilterSlowPeriod",
+  "trendFilterPeriod",
+  "volumeLookback",
+  "minConfluence",
+  "minCategoryConfluence",
+  "momentumConfirmBars",
+  "trendFastPeriod",
+  "trendSlowPeriod",
+  "exitRsiPeriod",
+  "volatilityLookback",
+  "adaptiveLookback",
+]);
+
+function nearestPathKey(
+  path: readonly ComparisonPathSegment[],
+): string | undefined {
+  for (let index = path.length - 1; index >= 0; index--) {
+    const segment = path[index];
+    if (typeof segment === "string") return segment;
+  }
+  return undefined;
+}
+
+function exactNumericPath(path: readonly ComparisonPathSegment[]): boolean {
+  const key = nearestPathKey(path);
+  if (key === undefined) return false;
+  if (exactNumericKeys.has(key)) return true;
+  return (
+    path[path.length - 1] === 0 && (key === "candles" || key === "fundingRates")
+  );
+}
+
+function numericClose(
+  a: number,
+  b: number,
+  tolerance: number,
+  exact: boolean,
+): boolean {
+  if (Object.is(a, b) || (a === 0 && b === 0)) return true;
+  if (!Number.isFinite(a) || !Number.isFinite(b) || exact) return false;
+  const scale = Math.max(1, Math.abs(a), Math.abs(b));
+  return Math.abs(a - b) <= tolerance * scale;
+}
+
+function deepEqual(
+  a: unknown,
+  b: unknown,
+  tolerance = 0,
+  path: readonly ComparisonPathSegment[] = [],
+): boolean {
   if (typeof a === "number" && typeof b === "number") {
-    return (
-      Object.is(a, b) ||
-      (a === 0 && b === 0) ||
-      (Number.isFinite(a) &&
-        Number.isFinite(b) &&
-        Math.abs(a - b) <= tolerance)
-    );
+    return numericClose(a, b, tolerance, exactNumericPath(path));
   }
   if (Array.isArray(a) && Array.isArray(b)) {
     return (
       a.length === b.length &&
-      a.every((value, index) => deepEqual(value, b[index], tolerance))
+      a.every((value, index) =>
+        deepEqual(value, b[index], tolerance, [...path, index]),
+      )
     );
   }
   if (a && b && typeof a === "object" && typeof b === "object") {
@@ -250,8 +305,10 @@ function deepEqual(a: unknown, b: unknown, tolerance = 0): boolean {
     const keys = Object.keys(left).sort();
     const rightKeys = Object.keys(right).sort();
     return (
-      deepEqual(keys, rightKeys, tolerance) &&
-      keys.every((key) => deepEqual(left[key], right[key], tolerance))
+      deepEqual(keys, rightKeys, tolerance, path) &&
+      keys.every((key) =>
+        deepEqual(left[key], right[key], tolerance, [...path, key]),
+      )
     );
   }
   return Object.is(a, b);
@@ -293,9 +350,7 @@ function coverageFailures(
     );
   }
   if (entryDuplicates.length > 0) {
-    failures.push(
-      `${kind} fixture duplicates: ${entryDuplicates.join(", ")}`,
-    );
+    failures.push(`${kind} fixture duplicates: ${entryDuplicates.join(", ")}`);
   }
 
   const specByName = new Map<string, CaseCoverage>();
