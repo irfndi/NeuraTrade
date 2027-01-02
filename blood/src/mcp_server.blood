@@ -26,21 +26,26 @@ pub struct EmptyArgs {}
 const MARKET_SCHEMA: str = "{\"type\":\"object\",\"properties\":{\"symbol\":{\"type\":\"string\"},\"venue\":{\"type\":\"string\",\"default\":\"bitget\"},\"timeframe\":{\"type\":\"string\",\"default\":\"5m\"},\"limit\":{\"type\":\"integer\",\"default\":100,\"minimum\":1,\"maximum\":200},\"input\":{\"type\":\"string\"}},\"required\":[\"symbol\"],\"additionalProperties\":false}"
 const STATE_SCHEMA: str = "{\"type\":\"object\",\"properties\":{\"state\":{\"type\":\"string\"}},\"additionalProperties\":false}"
 const EMPTY_SCHEMA: str = "{\"type\":\"object\",\"additionalProperties\":false}"
+const HILL_CLIMB_START_SCHEMA: str = "{\"type\":\"object\",\"properties\":{\"connection_id\":{\"type\":\"string\",\"minLength\":1},\"profile_id\":{\"type\":\"string\",\"minLength\":1},\"mode\":{\"type\":\"string\",\"enum\":[\"backtest\",\"paper\",\"testnet\"]},\"budget\":{\"type\":\"object\",\"properties\":{\"max_trials\":{\"type\":\"integer\",\"minimum\":1,\"maximum\":4294967295},\"max_compute_ms\":{\"type\":\"integer\",\"minimum\":1}},\"required\":[\"max_trials\",\"max_compute_ms\"],\"additionalProperties\":false},\"seed\":{\"type\":\"integer\",\"minimum\":0}},\"required\":[\"connection_id\",\"profile_id\",\"mode\",\"budget\"],\"additionalProperties\":false}"
+const HILL_CLIMB_RUN_SCHEMA: str = "{\"type\":\"object\",\"properties\":{\"connection_id\":{\"type\":\"string\",\"minLength\":1},\"profile_id\":{\"type\":\"string\",\"minLength\":1},\"run_id\":{\"type\":\"string\",\"minLength\":1}},\"required\":[\"connection_id\",\"profile_id\",\"run_id\"],\"additionalProperties\":false}"
 
-priv fn tool(move name: str, move description: str, schema_raw: str, open_world: bool) -> mcp.Tool fails { mcp.Error } {
+priv fn tool(move name: str, move description: str, schema_raw: str, read_only: bool, destructive: bool, open_world: bool) -> mcp.Tool fails { mcp.Error } {
     let schema = mcp.Schema.parse(schema_raw)?
     mcp.Tool.new(move name, move description, move schema)
-        .with_annotations(mcp.Tool.Annotations { read_only_hint: .Some(true), destructive_hint: .Some(false), open_world_hint: .Some(open_world) })
+        .with_annotations(mcp.Tool.Annotations { read_only_hint: .Some(read_only), destructive_hint: .Some(destructive), open_world_hint: .Some(open_world) })
 }
 
 pub fn catalog() -> mcp.Catalog fails { mcp.Error } {
     let tools = Vec.new<mcp.Tool>()
-    tools.push(tool("nt_system_status", "Service/version/mode/connection posture; read-only evidence.", EMPTY_SCHEMA, false)?)
-    tools.push(tool("nt_market_snapshot", "Latest close, change and range for a symbol (bitget public candles or an input fixture file).", MARKET_SCHEMA, true)?)
-    tools.push(tool("nt_market_candles", "Candle rows for a symbol (bitget public candles or an input fixture file).", MARKET_SCHEMA, true)?)
-    tools.push(tool("nt_portfolio_summary", "Positions and totals from local state; read-only evidence.", STATE_SCHEMA, false)?)
-    tools.push(tool("nt_risk_status", "Risk guard posture and halt flags from local state; read-only evidence.", STATE_SCHEMA, false)?)
-    tools.push(tool("nt_readiness_check", "Readiness evidence checks; never enables live trading.", STATE_SCHEMA, false)?)
+    tools.push(tool("nt_system_status", "Service/version/mode/connection posture; read-only evidence.", EMPTY_SCHEMA, true, false, false)?)
+    tools.push(tool("nt_market_snapshot", "Latest close, change and range for a symbol (bitget public candles or an input fixture file).", MARKET_SCHEMA, true, false, true)?)
+    tools.push(tool("nt_market_candles", "Candle rows for a symbol (bitget public candles or an input fixture file).", MARKET_SCHEMA, true, false, true)?)
+    tools.push(tool("nt_portfolio_summary", "Positions and totals from local state; read-only evidence.", STATE_SCHEMA, true, false, false)?)
+    tools.push(tool("nt_risk_status", "Risk guard posture and halt flags from local state; read-only evidence.", STATE_SCHEMA, true, false, false)?)
+    tools.push(tool("nt_readiness_check", "Readiness evidence checks; never enables live trading.", STATE_SCHEMA, true, false, false)?)
+    tools.push(tool("nt_hill_climb_start", "Start a bounded hill-climb research run for one connection/profile; single active writer, no order authority.", HILL_CLIMB_START_SCHEMA, false, false, false)?)
+    tools.push(tool("nt_hill_climb_status", "Read a hill-climb run snapshot (state, phase, budget, progress); read-only.", HILL_CLIMB_RUN_SCHEMA, true, false, false)?)
+    tools.push(tool("nt_hill_climb_stop", "Idempotently stop a hill-climb run for its bound connection/profile; stops admitting trials.", HILL_CLIMB_RUN_SCHEMA, false, true, false)?)
     mcp.Catalog.new(mcp.Catalog.Spec { tools: move tools })?
 }
 
@@ -94,7 +99,7 @@ fn usage_failure(op: str, move message: str) -> mcp.Tool.Result {
     result
 }
 
-priv fn dispatch(call: mcp.Tool.Call) -> mcp.Tool.Result needs { std.sys.Env, std.sys.Fs, std.sys.Clock, http.Client } {
+priv fn dispatch(call: mcp.Tool.Call) -> mcp.Tool.Result needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Random, http.Client } {
     let request = match call.name {
         "nt_system_status" => {
             let op = neuratrade.ops.OP_SYSTEM_STATUS
@@ -134,6 +139,18 @@ priv fn dispatch(call: mcp.Tool.Call) -> mcp.Tool.Result needs { std.sys.Env, st
             }
             neuratrade.runtime.OpRequest { op: op.clone(), state_path: args.state.clone() }
         },
+        "nt_hill_climb_start" | "nt_hill_climb_status" | "nt_hill_climb_stop" => {
+            let op = match call.name {
+                "nt_hill_climb_start" => neuratrade.hill_climb_ops.OP_HILL_CLIMB_START,
+                "nt_hill_climb_status" => neuratrade.hill_climb_ops.OP_HILL_CLIMB_STATUS,
+                _ => neuratrade.hill_climb_ops.OP_HILL_CLIMB_STOP,
+            }
+            let home = neuratrade.state.home_dir()
+            let outcome = neuratrade.hill_climb_ops.execute(home, op, call.arguments_raw.clone())
+            let result = mcp.Tool.Result.text(outcome.envelope_json.clone())
+            if !outcome.ok || outcome.exit is .GateFailure { result.status = .Error }
+            return result
+        },
         _ => return mcp.Tool.Result.error("unknown tool '${call.name}'"),
     }
     let outcome = neuratrade.runtime.execute(request)
@@ -145,7 +162,7 @@ priv fn dispatch(call: mcp.Tool.Call) -> mcp.Tool.Result needs { std.sys.Env, st
 
 /// Runs the stdio server until EOF or broken pipe. Exit 0 on clean EOF; exit 2
 /// when the server itself cannot be constructed.
-pub fn serve() -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Clock, http.Client } fails { mcp.stdio.Error } {
+pub fn serve() -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Random, http.Client } fails { mcp.stdio.Error } {
     let cat = catalog() catch { err => return 2u8 }
     let session = mcp.Session.new(mcp.Session.Config.new(SERVER_NAME.clone(), neuratrade.ops.SERVICE_VERSION.clone()), move cat) catch { err => return 2u8 }
     let runner = mcp.stdio.Runner.new()

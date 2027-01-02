@@ -1,0 +1,593 @@
+/// nt_hill_climb_ops: typed operation surface over nt_hill_climb_runner for
+/// CLI `strategy hill-climb {start|status|stop}` and MCP
+/// `nt_hill_climb_{start,status,stop}` (docs/specs/strategy-hill-climbing.md
+/// sections 1 and 5). Raw arguments are validated strictly before decode and
+/// every failure is a typed HillClimbError. No order authority, credentials or
+/// exchange endpoints; ACP is not implemented here.
+namespace neuratrade.hill_climb_ops
+
+pub const OP_HILL_CLIMB_START: str = "strategy.hill_climb.start"
+pub const OP_HILL_CLIMB_STATUS: str = "strategy.hill_climb.status"
+pub const OP_HILL_CLIMB_STOP: str = "strategy.hill_climb.stop"
+
+priv fn invalid_request(field: str, message: str) -> neuratrade.hill_climb_runner.HillClimbError {
+    neuratrade.hill_climb_runner.invalid_request(field, message)
+}
+
+pub fn is_hill_climb_op(op: str) -> bool {
+    op == OP_HILL_CLIMB_START || op == OP_HILL_CLIMB_STATUS || op == OP_HILL_CLIMB_STOP
+}
+
+@derive(std.Json)
+pub struct HillClimbEnvelope<T: std.Json> {
+    v: u64,
+    op: str,
+    mode: str,
+    ok: bool,
+    result: Option<T> = .None,
+    error: Option<neuratrade.hill_climb_runner.HillClimbError> = .None,
+}
+
+pub struct HillClimbOutcome {
+    envelope_json: str,
+    ok: bool,
+    exit: neuratrade.contract.ExitKind,
+    human: str,
+}
+
+// ---------------------------------------------------------------------------
+// Enum renderings shared by the human summary and path errors
+// ---------------------------------------------------------------------------
+
+pub fn error_category_str(category: neuratrade.hill_climb_runner.ErrorCategory) -> str {
+    match category {
+        .Usage => "usage",
+        .Auth => "auth",
+        .RiskGate => "risk_gate",
+        .Venue => "venue",
+        .State => "state",
+        .Internal => "internal",
+    }
+}
+
+pub fn error_code_str(code: neuratrade.hill_climb_runner.ErrorCode) -> str {
+    match code {
+        .InvalidRequest => "invalid_request",
+        .ProfileNotFound => "profile_not_found",
+        .Unauthorized => "unauthorized",
+        .RunNotFound => "run_not_found",
+        .RunConflict => "run_conflict",
+        .SnapshotUnavailable => "snapshot_unavailable",
+        .ProvenanceMismatch => "provenance_mismatch",
+        .PromotionBlocked => "promotion_blocked",
+        .StorageFailure => "storage_failure",
+    }
+}
+
+fn research_mode_str(mode: neuratrade.hill_climb_runner.ResearchMode) -> str {
+    match mode {
+        .Backtest => "backtest",
+        .Paper => "paper",
+        .Testnet => "testnet",
+    }
+}
+
+pub fn run_state_str(state: neuratrade.hill_climb_runner.RunState) -> str {
+    match state {
+        .Queued => "queued",
+        .Running => "running",
+        .Paused => "paused",
+        .Stopping => "stopping",
+        .Stopped => "stopped",
+        .Completed => "completed",
+        .Failed => "failed",
+    }
+}
+
+fn phase_str(phase: Option<neuratrade.hill_climb_runner.Phase>) -> str {
+    match phase {
+        .Some(.Screen) => "screen",
+        .Some(.Confirm) => "confirm",
+        .Some(.WalkForward) => "walk_forward",
+        .Some(.Holdout) => "holdout",
+        .Some(.DeflatedSharpe) => "deflated_sharpe",
+        .None => "none",
+    }
+}
+
+fn stop_reason_str(reason: Option<neuratrade.hill_climb_runner.StopReason>) -> str {
+    match reason {
+        .Some(.OperatorStop) => "operator_stop",
+        .Some(.BudgetExhausted) => "budget_exhausted",
+        .Some(.Claimed) => "claimed",
+        .Some(.EvidenceRejected) => "evidence_rejected",
+        .Some(.EvaluationFailure) => "evaluation_failure",
+        .None => "none",
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Strict raw-argument validation and decode (section 5 wire types)
+// ---------------------------------------------------------------------------
+
+priv fn decode_budget(raw: [u8]) -> Result<neuratrade.hill_climb_runner.RunBudget, neuratrade.hill_climb_runner.HillClimbError> {
+    let cursor = std.json.Cursor.new(raw)
+    let kind = cursor.kind() catch { _ => return .Err(invalid_request("budget", "budget must be a JSON object")) }
+    if kind != .Object {
+        return .Err(invalid_request("budget", "budget must be a JSON object"))
+    }
+    let max_trials: Option<u64> = .None
+    let max_compute_ms: Option<u64> = .None
+    loop {
+        let next = cursor.next_field() catch { _ => return .Err(invalid_request("budget", "budget is not valid JSON")) }
+        match next {
+            .None => break,
+            .Some(field) => {
+                let key = field.key_str() catch { _ => return .Err(invalid_request("budget", "budget key is not valid JSON")) }
+                match key {
+                    "max_trials" => {
+                        if max_trials is .Some(_) {
+                            return .Err(invalid_request("budget.max_trials", "duplicate argument 'max_trials'"))
+                        }
+                        let value = field.value.as_u64() catch {
+                            _ => return .Err(invalid_request("budget.max_trials", "max_trials must be an integer")),
+                        }
+                        if value == 0u64 || value > 4_294_967_295u64 {
+                            return .Err(invalid_request("budget.max_trials", "max_trials must be between 1 and 4294967295"))
+                        }
+                        max_trials = .Some(value)
+                    },
+                    "max_compute_ms" => {
+                        if max_compute_ms is .Some(_) {
+                            return .Err(invalid_request("budget.max_compute_ms", "duplicate argument 'max_compute_ms'"))
+                        }
+                        let value = field.value.as_u64() catch {
+                            _ => return .Err(invalid_request("budget.max_compute_ms", "max_compute_ms must be an integer")),
+                        }
+                        if value == 0u64 {
+                            return .Err(invalid_request("budget.max_compute_ms", "max_compute_ms must be positive"))
+                        }
+                        max_compute_ms = .Some(value)
+                    },
+                    _ => return .Err(invalid_request("budget", "unknown argument '$key'")),
+                }
+            },
+        }
+    }
+    let trials = match max_trials {
+        .Some(value) => value,
+        .None => return .Err(invalid_request("budget.max_trials", "missing required argument 'max_trials'")),
+    }
+    let compute = match max_compute_ms {
+        .Some(value) => value,
+        .None => return .Err(invalid_request("budget.max_compute_ms", "missing required argument 'max_compute_ms'")),
+    }
+    .Ok(neuratrade.hill_climb_runner.RunBudget { max_trials: trials.to_u32(), max_compute_ms: compute })
+}
+
+pub fn decode_research_mode(raw: str) -> Option<neuratrade.hill_climb_runner.ResearchMode> {
+    match raw {
+        "backtest" => .Some(.Backtest),
+        "paper" => .Some(.Paper),
+        "testnet" => .Some(.Testnet),
+        _ => .None,
+    }
+}
+
+/// Decodes a `HillClimbStartRequest` JSON object, rejecting unknown keys,
+/// duplicate keys, wrong scalar types, non-positive budgets and out-of-range
+/// integers as typed `invalid_request` errors before any runner call.
+pub fn decode_start_request(raw: str) -> Result<neuratrade.hill_climb_runner.HillClimbStartRequest, neuratrade.hill_climb_runner.HillClimbError> {
+    let bytes = std.bytes.of_str(raw)
+    let cursor = std.json.Cursor.new(bytes.view_of())
+    let kind = cursor.kind() catch { _ => return .Err(invalid_request("arguments", "arguments must be a JSON object")) }
+    if kind != .Object {
+        return .Err(invalid_request("arguments", "arguments must be a JSON object"))
+    }
+    let connection_id: Option<str> = .None
+    let profile_id: Option<str> = .None
+    let mode: Option<neuratrade.hill_climb_runner.ResearchMode> = .None
+    let budget: Option<neuratrade.hill_climb_runner.RunBudget> = .None
+    let seed: Option<u64> = .None
+    let saw_seed = false
+    loop {
+        let next = cursor.next_field() catch { _ => return .Err(invalid_request("arguments", "arguments are not valid JSON")) }
+        match next {
+            .None => break,
+            .Some(field) => {
+                let key = field.key_str() catch { _ => return .Err(invalid_request("arguments", "arguments are not valid JSON")) }
+                match key {
+                    "connection_id" => {
+                        if connection_id is .Some(_) {
+                            return .Err(invalid_request("connection_id", "duplicate argument 'connection_id'"))
+                        }
+                        let value = field.value.as_str() catch {
+                            _ => return .Err(invalid_request("connection_id", "connection_id must be a string")),
+                        }
+                        if value.is_empty() {
+                            return .Err(invalid_request("connection_id", "connection_id must be nonempty"))
+                        }
+                        connection_id = .Some(value)
+                    },
+                    "profile_id" => {
+                        if profile_id is .Some(_) {
+                            return .Err(invalid_request("profile_id", "duplicate argument 'profile_id'"))
+                        }
+                        let value = field.value.as_str() catch {
+                            _ => return .Err(invalid_request("profile_id", "profile_id must be a string")),
+                        }
+                        if value.is_empty() {
+                            return .Err(invalid_request("profile_id", "profile_id must be nonempty"))
+                        }
+                        profile_id = .Some(value)
+                    },
+                    "mode" => {
+                        if mode is .Some(_) {
+                            return .Err(invalid_request("mode", "duplicate argument 'mode'"))
+                        }
+                        let value = field.value.as_str() catch {
+                            _ => return .Err(invalid_request("mode", "mode must be a string")),
+                        }
+                        match decode_research_mode(value) {
+                            .Some(parsed) => mode = .Some(parsed),
+                            .None => return .Err(invalid_request("mode", "mode must be one of backtest|paper|testnet")),
+                        }
+                    },
+                    "budget" => {
+                        if budget is .Some(_) {
+                            return .Err(invalid_request("budget", "duplicate argument 'budget'"))
+                        }
+                        let raw_budget = field.value.raw() catch {
+                            _ => return .Err(invalid_request("budget", "budget must be a JSON object")),
+                        }
+                        match decode_budget(raw_budget) {
+                            .Ok(parsed) => budget = .Some(parsed),
+                            .Err(e) => return .Err(e),
+                        }
+                    },
+                    "seed" => {
+                        if saw_seed {
+                            return .Err(invalid_request("seed", "duplicate argument 'seed'"))
+                        }
+                        saw_seed = true
+                        let kind = field.value.kind() catch {
+                            _ => return .Err(invalid_request("seed", "seed must be an unsigned integer")),
+                        }
+                        if kind != .Null {
+                            let value = field.value.as_u64() catch {
+                                _ => return .Err(invalid_request("seed", "seed must be an unsigned integer")),
+                            }
+                            seed = .Some(value)
+                        }
+                    },
+                    _ => return .Err(invalid_request("arguments", "unknown argument '$key'")),
+                }
+            },
+        }
+    }
+    let connection = match connection_id {
+        .Some(value) => value,
+        .None => return .Err(invalid_request("connection_id", "missing required argument 'connection_id'")),
+    }
+    let profile = match profile_id {
+        .Some(value) => value,
+        .None => return .Err(invalid_request("profile_id", "missing required argument 'profile_id'")),
+    }
+    let research_mode = match mode {
+        .Some(value) => value,
+        .None => return .Err(invalid_request("mode", "missing required argument 'mode'")),
+    }
+    let run_budget = match budget {
+        .Some(value) => value,
+        .None => return .Err(invalid_request("budget", "missing required argument 'budget'")),
+    }
+    .Ok(neuratrade.hill_climb_runner.HillClimbStartRequest {
+        connection_id: connection,
+        profile_id: profile,
+        mode: research_mode,
+        budget: run_budget,
+        seed: seed,
+    })
+}
+
+priv fn decode_run_request(raw: str) -> Result<(str, str, str), neuratrade.hill_climb_runner.HillClimbError> {
+    let bytes = std.bytes.of_str(raw)
+    let cursor = std.json.Cursor.new(bytes.view_of())
+    let kind = cursor.kind() catch { _ => return .Err(invalid_request("arguments", "arguments must be a JSON object")) }
+    if kind != .Object {
+        return .Err(invalid_request("arguments", "arguments must be a JSON object"))
+    }
+    let connection_id: Option<str> = .None
+    let profile_id: Option<str> = .None
+    let run_id: Option<str> = .None
+    loop {
+        let next = cursor.next_field() catch { _ => return .Err(invalid_request("arguments", "arguments are not valid JSON")) }
+        match next {
+            .None => break,
+            .Some(field) => {
+                let key = field.key_str() catch { _ => return .Err(invalid_request("arguments", "arguments are not valid JSON")) }
+                match key {
+                    "connection_id" => {
+                        if connection_id is .Some(_) {
+                            return .Err(invalid_request("connection_id", "duplicate argument 'connection_id'"))
+                        }
+                        let value = field.value.as_str() catch {
+                            _ => return .Err(invalid_request("connection_id", "connection_id must be a string")),
+                        }
+                        if value.is_empty() {
+                            return .Err(invalid_request("connection_id", "connection_id must be nonempty"))
+                        }
+                        connection_id = .Some(value)
+                    },
+                    "profile_id" => {
+                        if profile_id is .Some(_) {
+                            return .Err(invalid_request("profile_id", "duplicate argument 'profile_id'"))
+                        }
+                        let value = field.value.as_str() catch {
+                            _ => return .Err(invalid_request("profile_id", "profile_id must be a string")),
+                        }
+                        if value.is_empty() {
+                            return .Err(invalid_request("profile_id", "profile_id must be nonempty"))
+                        }
+                        profile_id = .Some(value)
+                    },
+                    "run_id" => {
+                        if run_id is .Some(_) {
+                            return .Err(invalid_request("run_id", "duplicate argument 'run_id'"))
+                        }
+                        let value = field.value.as_str() catch {
+                            _ => return .Err(invalid_request("run_id", "run_id must be a string")),
+                        }
+                        if value.is_empty() {
+                            return .Err(invalid_request("run_id", "run_id must be nonempty"))
+                        }
+                        run_id = .Some(value)
+                    },
+                    _ => return .Err(invalid_request("arguments", "unknown argument '$key'")),
+                }
+            },
+        }
+    }
+    let connection = match connection_id {
+        .Some(value) => value,
+        .None => return .Err(invalid_request("connection_id", "missing required argument 'connection_id'")),
+    }
+    let profile = match profile_id {
+        .Some(value) => value,
+        .None => return .Err(invalid_request("profile_id", "missing required argument 'profile_id'")),
+    }
+    let id = match run_id {
+        .Some(value) => value,
+        .None => return .Err(invalid_request("run_id", "missing required argument 'run_id'")),
+    }
+    .Ok((connection, profile, id))
+}
+
+pub fn decode_status_request(raw: str) -> Result<neuratrade.hill_climb_runner.HillClimbStatusRequest, neuratrade.hill_climb_runner.HillClimbError> {
+    let (connection, profile, id) = decode_run_request(raw)?
+    .Ok(neuratrade.hill_climb_runner.HillClimbStatusRequest { connection_id: connection, profile_id: profile, run_id: id })
+}
+
+pub fn decode_stop_request(raw: str) -> Result<neuratrade.hill_climb_runner.HillClimbStopRequest, neuratrade.hill_climb_runner.HillClimbError> {
+    let (connection, profile, id) = decode_run_request(raw)?
+    .Ok(neuratrade.hill_climb_runner.HillClimbStopRequest { connection_id: connection, profile_id: profile, run_id: id })
+}
+
+// ---------------------------------------------------------------------------
+// Envelope helpers
+// ---------------------------------------------------------------------------
+
+pub fn error_summary(error: neuratrade.hill_climb_runner.HillClimbError) -> str {
+    "error [${error_category_str(error.category)}/${error_code_str(error.code)}]: ${error.message}"
+}
+
+pub fn error_envelope_json(op: str, mode: str, error: neuratrade.hill_climb_runner.HillClimbError) -> str {
+    let envelope: HillClimbEnvelope<std.json.Value> = HillClimbEnvelope {
+        v: neuratrade.contract.CONTRACT_VERSION,
+        op: op.clone(),
+        mode: mode.clone(),
+        ok: false,
+        error: .Some(error.clone()),
+    }
+    std.json.encode(envelope)
+}
+
+priv fn exit_for(category: neuratrade.hill_climb_runner.ErrorCategory) -> neuratrade.contract.ExitKind {
+    match category {
+        .RiskGate => .GateFailure,
+        _ => .UsageError,
+    }
+}
+
+priv fn failure(op: str, mode: str, error: neuratrade.hill_climb_runner.HillClimbError) -> HillClimbOutcome {
+    let exit = exit_for(error.category)
+    let human = error_summary(error.clone())
+    let json = error_envelope_json(op, mode, error.clone())
+    HillClimbOutcome { envelope_json: json, ok: false, exit: exit, human: human }
+}
+
+priv fn success<T: std.Json>(op: str, mode: str, move result: T, move human: str) -> HillClimbOutcome {
+    let envelope: HillClimbEnvelope<T> = HillClimbEnvelope {
+        v: neuratrade.contract.CONTRACT_VERSION,
+        op: op.clone(),
+        mode: mode.clone(),
+        ok: true,
+        result: .Some(move result),
+    }
+    HillClimbOutcome { envelope_json: std.json.encode(envelope), ok: true, exit: .Success, human: human }
+}
+
+// ---------------------------------------------------------------------------
+// Operator-facing storage layout
+// ---------------------------------------------------------------------------
+
+pub fn store_root(home: str, connection_id: str, profile_id: str) -> str {
+    "${home}/hill-climb/${connection_id}/${profile_id}"
+}
+
+pub fn dataset_path(home: str, connection_id: str, profile_id: str) -> str {
+    "${home}/datasets/${connection_id}/${profile_id}.json"
+}
+
+priv fn validate_identifier(field: str, value: str) -> Result<(), neuratrade.hill_climb_runner.HillClimbError> {
+    if value.is_empty() {
+        return .Err(neuratrade.hill_climb_runner.invalid_request(field, "$field must be nonempty"))
+    }
+    if value.len() > 128u64 {
+        return .Err(neuratrade.hill_climb_runner.invalid_request(field, "$field is too long"))
+    }
+    if value.starts_with(".") || value.contains("/") || value.contains("\\") || value.contains("..") {
+        return .Err(neuratrade.hill_climb_runner.invalid_request(field, "$field must be a safe path segment"))
+    }
+    .Ok(())
+}
+
+priv fn validate_binding(connection_id: str, profile_id: str) -> Result<(), neuratrade.hill_climb_runner.HillClimbError> {
+    validate_identifier("connection_id", connection_id)?
+    validate_identifier("profile_id", profile_id)?
+    .Ok(())
+}
+
+priv fn profile_exists(home: str, profile_id: str) -> bool needs { neuratrade.hill_climb_runner.RunnerPorts } {
+    let extensions: [str; 3] = ["toml", "yaml", "yml"]
+    for extension in extensions {
+        let path = "${home}/profiles/${profile_id}.${extension}"
+        match neuratrade.hill_climb_runner.RunnerPorts.read_text(path) {
+            .Ok(.Some(_)) => return true,
+            _ => (),
+        }
+    }
+    false
+}
+
+priv fn resolve_authority(home: str, profile_id: str) -> Result<neuratrade.hill_climb_runner.Authority, neuratrade.hill_climb_runner.HillClimbError> needs { neuratrade.hill_climb_runner.RunnerPorts } {
+    if !profile_exists(home, profile_id) {
+        return .Err(neuratrade.hill_climb_runner.profile_not_found(profile_id))
+    }
+    .Ok(neuratrade.hill_climb_runner.Authority { authorized: true, profile_exists: true })
+}
+
+priv fn snapshot_unavailable(message: str) -> neuratrade.hill_climb_runner.HillClimbError {
+    neuratrade.hill_climb_runner.HillClimbError {
+        code: .SnapshotUnavailable,
+        category: .State,
+        message: message.clone(),
+        retryable: false,
+        details: neuratrade.hill_climb_runner.ErrorDetails {},
+    }
+}
+
+/// Pins the run's dataset from the local, read-only dataset manifest the
+/// operator placed under the home directory. A missing or malformed manifest
+/// fails closed as `snapshot_unavailable`.
+priv fn load_dataset(home: str, connection_id: str, profile_id: str) -> Result<neuratrade.hill_climb_runner.DatasetProvenance, neuratrade.hill_climb_runner.HillClimbError> needs { neuratrade.hill_climb_runner.RunnerPorts } {
+    let path = dataset_path(home, connection_id, profile_id)
+    let text = match neuratrade.hill_climb_runner.RunnerPorts.read_text(path.clone()) {
+        .Ok(.Some(text)) => text,
+        .Ok(.None) => return .Err(snapshot_unavailable("pinned dataset manifest $path is unavailable")),
+        .Err(e) => return .Err(neuratrade.hill_climb_runner.storage_io_failure(e.message)),
+    }
+    match try std.json.decode<neuratrade.hill_climb_runner.DatasetProvenance>(text) {
+        .Ok(dataset) => .Ok(dataset),
+        .Err(_) => .Err(snapshot_unavailable("pinned dataset manifest $path is malformed")),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Operations: start / status / stop
+// ---------------------------------------------------------------------------
+
+priv fn start_at(home: str, raw_args: str) -> HillClimbOutcome needs { neuratrade.hill_climb_runner.RunnerPorts } {
+    let request = match decode_start_request(raw_args) {
+        .Ok(value) => value,
+        .Err(e) => return failure(OP_HILL_CLIMB_START, "read", e),
+    }
+    let envelope_mode = research_mode_str(request.mode)
+    match validate_binding(request.connection_id, request.profile_id) {
+        .Err(e) => return failure(OP_HILL_CLIMB_START, envelope_mode, e),
+        .Ok(()) => (),
+    }
+    let authority = match resolve_authority(home, request.profile_id) {
+        .Ok(value) => value,
+        .Err(e) => return failure(OP_HILL_CLIMB_START, envelope_mode, e),
+    }
+    let dataset = match load_dataset(home, request.connection_id, request.profile_id) {
+        .Ok(value) => value,
+        .Err(e) => return failure(OP_HILL_CLIMB_START, envelope_mode, e),
+    }
+    let root = store_root(home, request.connection_id, request.profile_id)
+    let now = neuratrade.hill_climb_runner.RunnerPorts.now_ms()
+    let random = match neuratrade.hill_climb_runner.RunnerPorts.random_u64() {
+        .Ok(value) => value,
+        .Err(e) => return failure(OP_HILL_CLIMB_START, envelope_mode, neuratrade.hill_climb_runner.storage_io_failure(e.message)),
+    }
+    let run_id = "run-${now}-${random}"
+    match neuratrade.hill_climb_runner.start_run(root, request, dataset, neuratrade.hill_climb_runner.OperatorLimits.default(), authority, run_id) {
+        .Ok(result) => {
+            let human = "hill-climb started run=${result.run.run_id} state=${run_state_str(result.run.state)} seed=${result.seed}"
+            success(OP_HILL_CLIMB_START, envelope_mode, result, human)
+        },
+        .Err(e) => failure(OP_HILL_CLIMB_START, envelope_mode, e),
+    }
+}
+
+priv fn status_at(home: str, raw_args: str) -> HillClimbOutcome needs { neuratrade.hill_climb_runner.RunnerPorts } {
+    let request = match decode_status_request(raw_args) {
+        .Ok(value) => value,
+        .Err(e) => return failure(OP_HILL_CLIMB_STATUS, "read", e),
+    }
+    match validate_binding(request.connection_id, request.profile_id) {
+        .Err(e) => return failure(OP_HILL_CLIMB_STATUS, "read", e),
+        .Ok(()) => (),
+    }
+    let authority = match resolve_authority(home, request.profile_id) {
+        .Ok(value) => value,
+        .Err(e) => return failure(OP_HILL_CLIMB_STATUS, "read", e),
+    }
+    let root = store_root(home, request.connection_id, request.profile_id)
+    match neuratrade.hill_climb_runner.status_run(root, request, authority) {
+        .Ok(result) => {
+            let human = "hill-climb run=${result.run_id} state=${run_state_str(result.state)} phase=${phase_str(result.phase)} trials=${result.progress.trials_started}/${result.budget.max_trials} compute_ms=${result.progress.compute_ms}"
+            success(OP_HILL_CLIMB_STATUS, "read", result, human)
+        },
+        .Err(e) => failure(OP_HILL_CLIMB_STATUS, "read", e),
+    }
+}
+
+priv fn stop_at(home: str, raw_args: str) -> HillClimbOutcome needs { neuratrade.hill_climb_runner.RunnerPorts } {
+    let request = match decode_stop_request(raw_args) {
+        .Ok(value) => value,
+        .Err(e) => return failure(OP_HILL_CLIMB_STOP, "read", e),
+    }
+    match validate_binding(request.connection_id, request.profile_id) {
+        .Err(e) => return failure(OP_HILL_CLIMB_STOP, "read", e),
+        .Ok(()) => (),
+    }
+    let authority = match resolve_authority(home, request.profile_id) {
+        .Ok(value) => value,
+        .Err(e) => return failure(OP_HILL_CLIMB_STOP, "read", e),
+    }
+    let root = store_root(home, request.connection_id, request.profile_id)
+    match neuratrade.hill_climb_runner.stop_run(root, request, authority) {
+        .Ok(result) => {
+            let human = "hill-climb run=${result.run.run_id} state=${run_state_str(result.run.state)} stop_reason=${stop_reason_str(result.run.stop_reason)}"
+            success(OP_HILL_CLIMB_STOP, "read", result, human)
+        },
+        .Err(e) => failure(OP_HILL_CLIMB_STOP, "read", e),
+    }
+}
+
+/// Executes one hill-climb operation against `home` with the runner state
+/// machine and the live effect ports, returning the CLI/MCP shared outcome.
+pub fn execute(home: str, op: str, raw_args: str) -> HillClimbOutcome needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
+    provide { neuratrade.hill_climb_runner.RunnerPorts.Live } {
+        execute_ports(home, op, raw_args)
+    }
+}
+
+pub fn execute_ports(home: str, op: str, raw_args: str) -> HillClimbOutcome needs { neuratrade.hill_climb_runner.RunnerPorts } {
+    if op == OP_HILL_CLIMB_START { return start_at(home, raw_args) }
+    if op == OP_HILL_CLIMB_STATUS { return status_at(home, raw_args) }
+    if op == OP_HILL_CLIMB_STOP { return stop_at(home, raw_args) }
+    failure(op, "read", neuratrade.hill_climb_runner.invalid_request("op", "unknown hill-climb operation '$op'"))
+}

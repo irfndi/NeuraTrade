@@ -20,6 +20,7 @@ pub struct CliRequest {
     timeframe: str = "5m",
     limit: u64 = 100u64,
     input: Option<str> = .None,
+    hill_climb_args: Option<str> = .None,
 }
 
 pub fn usage_text() -> str {
@@ -31,6 +32,9 @@ usage:
   neuratrade risk status [--state FILE] [--json]
   neuratrade risk readiness [--state FILE] [--json]
   neuratrade trade portfolio [--state FILE] [--json]
+  neuratrade strategy hill-climb start --connection ID --profile ID --mode backtest|paper|testnet --max-trials N --max-compute-ms N [--seed N] [--json]
+  neuratrade strategy hill-climb status --connection ID --profile ID --run-id ID [--json]
+  neuratrade strategy hill-climb stop --connection ID --profile ID --run-id ID [--json]
   neuratrade mcp                    run the MCP stdio server
 global flags: --json --mode read|backtest|paper|testnet|live --state FILE --connection ID --profile ID"
 }
@@ -47,7 +51,20 @@ priv fn op_for(group: str, leaf: str) -> Option<str> {
     }
 }
 
-pub enum ParseOutcome { Help, Run { request: CliRequest }, Invalid { message: str } }
+pub enum ParseOutcome {
+    Help,
+    Run { request: CliRequest },
+    Invalid { message: str },
+    InvalidHillClimb { op: str, mode: str, error: neuratrade.hill_climb_runner.HillClimbError },
+}
+
+priv fn hc_error(field: str, message: str) -> neuratrade.hill_climb_runner.HillClimbError {
+    neuratrade.hill_climb_runner.invalid_request(field, message)
+}
+
+priv fn hc_invalid(op: str, mode: str, move error: neuratrade.hill_climb_runner.HillClimbError) -> ParseOutcome {
+    .InvalidHillClimb { op: op.clone(), mode: mode.clone(), error: move error }
+}
 
 priv fn take_value(args: Vec<str>, i: u64, inline: Option<str>) -> Result<(str, u64), str> {
     match inline {
@@ -66,6 +83,9 @@ pub fn parse(move args: Vec<str>) -> ParseOutcome {
     if args.len() < 2u64 { return .Invalid { message: "expected a command pair like 'system status'; run 'neuratrade help'" } }
     let group = args[0u64]
     let leaf = args[1u64]
+    if group == "strategy" && leaf == "hill-climb" {
+        return parse_hill_climb(move args)
+    }
     let op = match op_for(group, leaf) {
         .Some(op) => op,
         .None => return .Invalid { message: "unknown command '$group $leaf'; run 'neuratrade help'" },
@@ -123,6 +143,151 @@ pub fn parse(move args: Vec<str>) -> ParseOutcome {
     .Run { request: move request }
 }
 
+priv fn parse_hill_climb(move args: Vec<str>) -> ParseOutcome {
+    if args.len() < 3u64 {
+        return hc_invalid("cli.parse", "read", hc_error("command", "expected 'strategy hill-climb start|status|stop'"))
+    }
+    let verb = args[2u64]
+    let op = match verb {
+        "start" => neuratrade.hill_climb_ops.OP_HILL_CLIMB_START,
+        "status" => neuratrade.hill_climb_ops.OP_HILL_CLIMB_STATUS,
+        "stop" => neuratrade.hill_climb_ops.OP_HILL_CLIMB_STOP,
+        _ => return hc_invalid("cli.parse", "read", hc_error("command", "unknown hill-climb command '${verb}'; expected start, status or stop")),
+    }
+    let start_verb = verb == "start"
+    let connection: Option<str> = .None
+    let profile: Option<str> = .None
+    let run_id: Option<str> = .None
+    let mode: Option<neuratrade.hill_climb_runner.ResearchMode> = .None
+    let max_trials: Option<u64> = .None
+    let max_compute_ms: Option<u64> = .None
+    let seed: Option<u64> = .None
+    let json = false
+    let i = 3u64
+    while i < args.len() {
+        let flag = args[i]
+        let inline: Option<u64> = try {
+            .Some(flag.find("=")?)
+        } catch {
+            std.NotFound { .. } => .None,
+        }
+        let parts: (str, Option<str>) = if inline is .Some(at) && flag.starts_with("--") {
+            (flag[0u64..at].clone(), .Some(flag[at + 1u64..flag.len()].clone()))
+        } else {
+            (flag.clone(), .None)
+        }
+        let name = parts.0
+        let inline_value = parts.1
+        if name == "--json" {
+            if json { return hc_invalid(op, "read", hc_error("arguments", "duplicate flag '--json'")) }
+            json = true
+            i += 1u64
+            continue
+        }
+        let pair = match take_value(args, i, inline_value) {
+            .Ok(pair) => pair,
+            .Err(_) => return hc_invalid(op, "read", hc_error("arguments", "flag '${name}' needs a value")),
+        }
+        let value = pair.0
+        i = pair.1
+        match name {
+            "--connection" => {
+                if connection is .Some(_) { return hc_invalid(op, "read", hc_error("connection_id", "duplicate flag '--connection'")) }
+                connection = .Some(move value)
+            },
+            "--profile" => {
+                if profile is .Some(_) { return hc_invalid(op, "read", hc_error("profile_id", "duplicate flag '--profile'")) }
+                profile = .Some(move value)
+            },
+            "--run-id" => {
+                if start_verb { return hc_invalid(op, "read", hc_error("arguments", "unknown argument '--run-id' for start")) }
+                if run_id is .Some(_) { return hc_invalid(op, "read", hc_error("run_id", "duplicate flag '--run-id'")) }
+                run_id = .Some(move value)
+            },
+            "--mode" => {
+                if !start_verb { return hc_invalid(op, "read", hc_error("arguments", "unknown argument '--mode' for this command")) }
+                if mode is .Some(_) { return hc_invalid(op, "read", hc_error("mode", "duplicate flag '--mode'")) }
+                match neuratrade.hill_climb_ops.decode_research_mode(value) {
+                    .Some(parsed) => mode = .Some(parsed),
+                    .None => return hc_invalid(op, "read", hc_error("mode", "mode must be one of backtest|paper|testnet")),
+                }
+            },
+            "--max-trials" => {
+                if !start_verb { return hc_invalid(op, "read", hc_error("arguments", "unknown argument '--max-trials' for this command")) }
+                if max_trials is .Some(_) { return hc_invalid(op, "read", hc_error("budget.max_trials", "duplicate flag '--max-trials'")) }
+                let parsed = std.num.parse_u64(value) catch {
+                    _ => return hc_invalid(op, "read", hc_error("budget.max_trials", "--max-trials must be an integer between 1 and 4294967295")),
+                }
+                if parsed == 0u64 || parsed > 4_294_967_295u64 {
+                    return hc_invalid(op, "read", hc_error("budget.max_trials", "--max-trials must be between 1 and 4294967295"))
+                }
+                max_trials = .Some(parsed)
+            },
+            "--max-compute-ms" => {
+                if !start_verb { return hc_invalid(op, "read", hc_error("arguments", "unknown argument '--max-compute-ms' for this command")) }
+                if max_compute_ms is .Some(_) { return hc_invalid(op, "read", hc_error("budget.max_compute_ms", "duplicate flag '--max-compute-ms'")) }
+                let parsed = std.num.parse_u64(value) catch {
+                    _ => return hc_invalid(op, "read", hc_error("budget.max_compute_ms", "--max-compute-ms must be a positive integer")),
+                }
+                if parsed == 0u64 {
+                    return hc_invalid(op, "read", hc_error("budget.max_compute_ms", "--max-compute-ms must be positive"))
+                }
+                max_compute_ms = .Some(parsed)
+            },
+            "--seed" => {
+                if !start_verb { return hc_invalid(op, "read", hc_error("arguments", "unknown argument '--seed' for this command")) }
+                if seed is .Some(_) { return hc_invalid(op, "read", hc_error("seed", "duplicate flag '--seed'")) }
+                let parsed = std.num.parse_u64(value) catch {
+                    _ => return hc_invalid(op, "read", hc_error("seed", "--seed must be an unsigned integer")),
+                }
+                seed = .Some(parsed)
+            },
+            _ => return hc_invalid(op, "read", hc_error("arguments", "unknown argument '${flag}'")),
+        }
+        i += 1u64
+    }
+    let connection_id = match connection {
+        .Some(value) => value,
+        .None => return hc_invalid(op, "read", hc_error("connection_id", "missing required --connection")),
+    }
+    let profile_id = match profile {
+        .Some(value) => value,
+        .None => return hc_invalid(op, "read", hc_error("profile_id", "missing required --profile")),
+    }
+    if start_verb {
+        let research_mode = match mode {
+            .Some(value) => value,
+            .None => return hc_invalid(op, "read", hc_error("mode", "missing required --mode backtest|paper|testnet")),
+        }
+        let trials = match max_trials {
+            .Some(value) => value,
+            .None => return hc_invalid(op, "read", hc_error("budget.max_trials", "missing required --max-trials")),
+        }
+        let compute = match max_compute_ms {
+            .Some(value) => value,
+            .None => return hc_invalid(op, "read", hc_error("budget.max_compute_ms", "missing required --max-compute-ms")),
+        }
+        let request = neuratrade.hill_climb_runner.HillClimbStartRequest {
+            connection_id: connection_id,
+            profile_id: profile_id,
+            mode: research_mode,
+            budget: neuratrade.hill_climb_runner.RunBudget { max_trials: trials.to_u32(), max_compute_ms: compute },
+            seed: seed,
+        }
+        return .Run { request: CliRequest { op: op, json: json, hill_climb_args: .Some(std.json.encode(request)) } }
+    }
+    let id = match run_id {
+        .Some(value) => value,
+        .None => return hc_invalid(op, "read", hc_error("run_id", "missing required --run-id")),
+    }
+    let raw_args = if verb == "status" {
+        std.json.encode(neuratrade.hill_climb_runner.HillClimbStatusRequest { connection_id: connection_id, profile_id: profile_id, run_id: id })
+    } else {
+        std.json.encode(neuratrade.hill_climb_runner.HillClimbStopRequest { connection_id: connection_id, profile_id: profile_id, run_id: id })
+    }
+    .Run { request: CliRequest { op: op, json: json, hill_climb_args: .Some(raw_args) } }
+}
+
 pub fn exit_kind_for(op: str, ok: bool, gate_open_or_ready: bool) -> neuratrade.contract.ExitKind {
     if !ok { return .UsageError }
     match op {
@@ -141,7 +306,7 @@ priv fn write_err(text: str) needs { std.sys.Stdio } {
 }
 
 /// Runs one CLI invocation end to end and returns the process exit code.
-pub fn run(move args: Vec<str>) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Clock, http.Client } {
+pub fn run(move args: Vec<str>) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.sys.Random, http.Client } {
     match parse(move args) {
         .Help => {
             write_out(neuratrade.cli.usage_text())
@@ -155,7 +320,30 @@ pub fn run(move args: Vec<str>) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.S
             write_out("${std.json.encode(envelope)}\n")
             neuratrade.contract.ExitKind.UsageError.code()
         },
+        .InvalidHillClimb { op, mode, error } => {
+            write_err(neuratrade.hill_climb_ops.error_summary(error.clone()))
+            write_out(neuratrade.hill_climb_ops.error_envelope_json(op, mode, error))
+            write_out("\n")
+            neuratrade.contract.ExitKind.UsageError.code()
+        },
         .Run { request } => {
+            if neuratrade.hill_climb_ops.is_hill_climb_op(request.op) {
+                let home = neuratrade.state.home_dir()
+                let raw_args = request.hill_climb_args.clone() ?? "{}"
+                let outcome = neuratrade.hill_climb_ops.execute(home, request.op.clone(), raw_args)
+                if request.json {
+                    write_out(outcome.envelope_json)
+                    write_out("\n")
+                } else if outcome.ok {
+                    write_out(outcome.human)
+                    write_out("\n")
+                } else {
+                    write_err(outcome.human)
+                    write_out(outcome.envelope_json)
+                    write_out("\n")
+                }
+                return outcome.exit.code()
+            }
             let op_request = neuratrade.runtime.OpRequest {
                 op: request.op.clone(),
                 mode: request.mode.clone(),
