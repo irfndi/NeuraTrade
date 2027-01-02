@@ -196,7 +196,7 @@ native-ship: ## Print the box deploy recipe (set BOX_HOST; prints only)
 	@echo "scp crates/target/x86_64-unknown-linux-gnu/release/nt-cli $${BOX_HOST:?set BOX_HOST}:/opt/neuratrade/bin/nt-cli"
 	@echo "ssh $${BOX_HOST:?set BOX_HOST} 'pm2 restart nt-cli'"
 
-.PHONY: blood-check blood-test blood-build blood-bridge-build blood-bridge-subprocess-build blood-bridge-check-binary blood-bridge-import-boundary blood-bridge-parity blood-bridge-bench blood-bridge-package blood-grid-parity blood-parity blood-indicators-parity blood-ladder-parity migration-status parity-typecheck scalping-signal-fixtures zig-toolchain
+.PHONY: blood-check blood-test blood-build blood-bridge-build blood-bridge-subprocess-build blood-bridge-check-binary blood-bridge-import-boundary blood-bridge-parity blood-bridge-bench blood-bridge-package blood-grid-parity blood-parity blood-orderbook-parity blood-indicators-parity blood-ladder-parity migration-status parity-typecheck scalping-signal-fixtures zig-toolchain
 
 PARITY_FIXTURES_DIR ?= fixtures/money-risk-parity
 
@@ -247,6 +247,12 @@ blood-parity: zig-toolchain ## Compare the isolated Blood port to the frozen TS 
 		python3 scripts/check-blood-money-risk-parity.py -- "$$PARITY_FIXTURES_DIR" > "$$tmp/inputs"; \
 		"$$tmp/blood-parity" < "$$tmp/inputs" > "$$tmp/observed"; \
 		python3 scripts/check-blood-money-risk-parity.py --observed "$$tmp/observed" -- "$$PARITY_FIXTURES_DIR"
+
+blood-orderbook-parity: ## Compare Blood order-book parsing with frozen TS goldens and malformed-input fuzz
+	@$(pinned-blood) tmp=$$(mktemp -d); trap 'rm -rf "$$tmp"' EXIT; \
+		"$$tool" build neuratrade.orderbook_parity.main -o "$$tmp/orderbook-parity"; \
+		cd ..; \
+		python3 scripts/check-blood-orderbook-parity.py fixtures/orderbook-parity/orderbooks.json --blood-bin "$$tmp/orderbook-parity" --fuzz-cases 128
 
 blood-bridge-build: zig-toolchain ## Build the Blood shared library used by bun:ffi
 	@$(pinned-blood) ../scripts/build-blood-cdylib.sh "$$tool"; \

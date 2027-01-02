@@ -1,0 +1,64 @@
+namespace neuratrade.orderbook_parity
+
+priv fn write_level(mut out: std.text.Builder, level: neuratrade.orderbook.PriceLevel) {
+    out.push_u64(std.f64.to_bits(level.price))
+    out.push_byte(':')
+    out.push_u64(std.f64.to_bits(level.volume))
+}
+
+priv fn write_levels(mut out: std.text.Builder, levels: Vec<neuratrade.orderbook.PriceLevel>) {
+    let first = true
+    for level in levels {
+        if first { first = false } else { out.push_byte(',') }
+        write_level(mut out, level)
+    }
+}
+
+pub fn encode(book: neuratrade.orderbook.OrderBook) -> str {
+    let out = std.text.Builder.new()
+    out.push_str("ok|")
+    out.push_str(neuratrade.orderbook.venue_name(book.venue))
+    out.push_byte('|')
+    out.push_str(book.symbol)
+    out.push_byte('|')
+    match book.timestamp_ms {
+        .Some(ts) => out.push_i64(ts),
+        .None => out.push_str("generated"),
+    }
+    out.push_byte('|')
+    write_levels(mut out, book.bids)
+    out.push_byte('|')
+    write_levels(mut out, book.asks)
+    out.finish()
+}
+
+priv fn observe_or_fail(line: str) -> str fails { neuratrade.orderbook.OrderbookError, std.json.Bad } {
+    let bytes = std.bytes.of_str(line)
+    let root = std.json.Cursor.new(bytes.view_of())
+    let venue = neuratrade.orderbook.venue_from_name(root.field("venue")?.as_str()?)?
+    let symbol = root.field("symbol")?.as_str()?
+    let payload = root.field("payload_text")?.as_str()?
+    match neuratrade.orderbook.parse_result(payload, venue, symbol) {
+        .Ok(book) => encode(book),
+        .Err(_) => "err",
+    }
+}
+
+priv fn observe(line: str) -> str {
+    try { observe_or_fail(line)? } catch {
+        std.json.Bad { .. } => "err",
+        neuratrade.orderbook.OrderbookError { .. } => "err",
+    }
+}
+
+pub fn main() -> u8 needs { std.sys.Stdio } {
+    let bytes = std.sys.Stdio.read_all_bytes(16_777_216u64) ?? return 1u8
+    let input = bytes.to_str() ?? return 1u8
+    let output = ""
+    for line in input.lines() {
+        if line.is_empty() { continue }
+        output.push("${observe(line)}\n")
+    }
+    std.sys.Stdio.write_out(output) ?? return 1u8
+    0u8
+}
