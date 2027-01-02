@@ -188,6 +188,14 @@ jobs:
       - name: Install TypeScript CLI dependencies
         run: cd services/neuratrade-cli-ts && bun install --frozen-lockfile
 
+      - name: Install pinned Blood
+        run: |
+          scripts/install-blood-toolchain.sh
+          echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
+
+      - name: Build Blood bridge
+        run: make blood-bridge-build
+
       - name: Run TypeScript CLI tests
         run: cd services/neuratrade-cli-ts && bun test
 

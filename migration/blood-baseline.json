@@ -292,7 +292,7 @@
       ]
     },
     {"path": "services/neuratrade-cli-ts/src/scalping/composer.ts", "loc": 1457, "status": "shadow-only"},
-    {"path": "services/neuratrade-cli-ts/src/scalping/deflated-sharpe.ts", "loc": 301, "status": "shadow-only"},
+    {"path": "services/neuratrade-cli-ts/src/scalping/deflated-sharpe.ts", "loc": 301, "status": "retired"},
     {"path": "services/neuratrade-cli-ts/src/scalping/edge-validation.ts", "loc": 312, "status": "remaining"},
     {"path": "services/neuratrade-cli-ts/src/scalping/exit-engine.ts", "loc": 281, "status": "shadow-only"},
     {"path": "services/neuratrade-cli-ts/src/scalping/flow-backtest.ts", "loc": 1144, "status": "remaining"},
@@ -327,7 +327,7 @@
     {"path": "services/neuratrade-cli-ts/src/scalping/ladder-grid.ts", "loc": 1067, "status": "remaining"},
     {"path": "services/neuratrade-cli-ts/src/scalping/ladder-validation.ts", "loc": 235, "status": "remaining"},
     {"path": "services/neuratrade-cli-ts/src/scalping/market-filter.ts", "loc": 229, "status": "shadow-only"},
-    {"path": "services/neuratrade-cli-ts/src/scalping/performance-metrics.ts", "loc": 180, "status": "shadow-only"},
+    {"path": "services/neuratrade-cli-ts/src/scalping/performance-metrics.ts", "loc": 180, "status": "retired"},
     {"path": "services/neuratrade-cli-ts/src/scalping/presets.ts", "loc": 235, "status": "remaining"},
     {"path": "services/neuratrade-cli-ts/src/scalping/readiness.ts", "loc": 184, "status": "remaining"},
     {"path": "services/neuratrade-cli-ts/src/scalping/real-money-readiness.ts", "loc": 737, "status": "remaining"},

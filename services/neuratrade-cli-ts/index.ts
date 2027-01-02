@@ -34,6 +34,16 @@ if (isReadinessCommand) {
     process.exitCode = result.exitCode;
   }
 } else {
+  const { assertBloodBridgeReady } = await import("./src/blood/bridge.ts");
+  try {
+    assertBloodBridgeReady();
+  } catch (error) {
+    console.error(
+      `Blood bridge startup check failed: ${error instanceof Error ? error.message : String(error)}`,
+    );
+    process.exit(1);
+  }
+
   const { BunFileSystem, BunRuntime, BunServices } =
     await import("@effect/platform-bun");
   const { Config, Console, Effect, Layer } = await import("effect");

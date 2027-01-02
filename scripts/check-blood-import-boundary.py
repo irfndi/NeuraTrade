@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
-"""Enforce that production CLI runtime modules do not import the test-only
-Blood bridge or its FFI library before cutover.
+"""Enforce that production CLI runtime modules do not import the Blood bridge except through
+explicitly cut-over adapters and the CLI startup readiness check.
 
 Detected forms: static `import`/`export ... from` (including type-only imports
 and comments interspersed between tokens), bare side-effect imports, dynamic
@@ -13,8 +13,8 @@ resolver. Indirect resolution is out of scope and not detected, including
 tsconfig path aliases, package.json imports maps, and barrels outside the
 runtime tree that re-export `src/blood`. Runtime behavior is separately
 bounded by the compile-time plugin boundary, the `bun:ffi` library loading
-path, and the production Docker image that omits the Blood library and bridge
-environment variables.
+path, and the production Docker image that ships the pinned Blood library with the
+compiled CLI.
 """
 
 import os
@@ -26,6 +26,11 @@ ROOT = Path(__file__).resolve().parents[1]
 SERVICE = ROOT / "services" / "neuratrade-cli-ts"
 BLOOD_DIR = SERVICE / "src" / "blood"
 SOURCE_SUFFIXES = {".ts", ".tsx", ".mts", ".cts", ".js", ".jsx", ".mjs", ".cjs"}
+ALLOWED_RUNTIME_IMPORTS = {
+    SERVICE / "index.ts": {"./src/blood/bridge.ts"},
+    SERVICE / "src" / "scalping" / "deflated-sharpe.ts": {"../blood/research-math.js"},
+    SERVICE / "src" / "scalping" / "performance-metrics.ts": {"../blood/research-math.js"},
+}
 STATIC_FROM_RE = re.compile(
     r"\b(?:import|export)\b(?:\s+type\b)?[^;\"']*?\bfrom\s*[\"']([^\"']+)[\"']"
 )
@@ -130,6 +135,8 @@ def main() -> int:
                 specifier = match.group(1)
                 if not targets_blood(specifier, source_file):
                     continue
+                if specifier in ALLOWED_RUNTIME_IMPORTS.get(source_file, set()):
+                    continue
                 line = text.count("\n", 0, match.start(1)) + 1
                 key = (line, specifier)
                 if key in seen:
@@ -140,7 +147,7 @@ def main() -> int:
                 )
     if violations:
         print(
-            "blood import boundary violated; production runtime modules must not import src/blood before cutover:",
+            "blood import boundary violated; only explicitly cut-over adapters and the CLI startup check may import src/blood:",
             file=sys.stderr,
         )
         for violation in violations:

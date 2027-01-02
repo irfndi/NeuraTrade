@@ -101,3 +101,174 @@ pub fn calculate_sma(input: [f64], period: u64, mut output: [f64]) -> i64 {
     }
     result.len().to_i64()
 }
+
+priv const ERR_RESEARCH_OUTPUT_TOO_SMALL: i64 = -1
+priv const ERR_INVALID_PROBABILITY: i64 = -10
+priv const ERR_INVALID_EFFECTIVE_TRIALS: i64 = -11
+priv const ERR_EFFECTIVE_TRIALS_EXCEED_COUNT: i64 = -12
+priv const ERR_MALFORMED_TRADE_INPUT: i64 = -13
+
+priv fn copy_input(input: [f64]) -> Vec<f64> {
+    let values = Vec.with_capacity<f64>(input.len())
+    for i in 0..input.len() {
+        values.push(input[i])
+    }
+    values
+}
+
+priv fn write_single(mut output: [f64], value: f64) -> i64 {
+    if output.len() < 1u64 { return ERR_RESEARCH_OUTPUT_TOO_SMALL }
+    output[0] = value
+    1
+}
+
+@export("neuratrade_blood_inverse_normal_cdf")
+pub fn inverse_normal_cdf(p: f64, mut output: [f64]) -> i64 {
+    match neuratrade.deflated_sharpe.inverse_normal_cdf(p) {
+        .Ok(value) => write_single(mut output, value),
+        .Err(_) => ERR_INVALID_PROBABILITY,
+    }
+}
+
+@export("neuratrade_blood_normal_cdf")
+pub fn normal_cdf(z: f64, mut output: [f64]) -> i64 {
+    write_single(mut output, neuratrade.deflated_sharpe.normal_cdf(z))
+}
+
+@export("neuratrade_blood_sharpe_from_returns")
+pub fn sharpe_from_returns(input: [f64], mut output: [f64]) -> i64 {
+    if output.len() < 1u64 { return ERR_RESEARCH_OUTPUT_TOO_SMALL }
+    match neuratrade.deflated_sharpe.sharpe_from_returns(copy_input(input)) {
+        .Some(value) => {
+            output[0] = value
+            1
+        },
+        .None => 0,
+    }
+}
+
+@export("neuratrade_blood_return_moments")
+pub fn return_moments(input: [f64], mut output: [f64]) -> i64 {
+    if output.len() < 2u64 { return ERR_RESEARCH_OUTPUT_TOO_SMALL }
+    let moments = neuratrade.deflated_sharpe.return_moments(copy_input(input))
+    output[0] = moments.skewness
+    output[1] = moments.kurtosis
+    2
+}
+
+@export("neuratrade_blood_expected_max_sharpe")
+pub fn expected_max_sharpe(sr_std: f64, n_trials: f64, mut output: [f64]) -> i64 {
+    write_single(mut output, neuratrade.deflated_sharpe.expected_max_sharpe(sr_std, n_trials))
+}
+
+@export("neuratrade_blood_probabilistic_sharpe")
+pub fn probabilistic_sharpe(observed_sharpe: f64, n_obs: f64, skewness: f64, kurtosis: f64, benchmark_sharpe: f64, mut output: [f64]) -> i64 {
+    write_single(mut output, neuratrade.deflated_sharpe.probabilistic_sharpe(neuratrade.deflated_sharpe.SharpeObservation {
+        observed_sharpe: observed_sharpe,
+        n_obs: n_obs,
+        skewness: skewness,
+        kurtosis: kurtosis,
+        benchmark_sharpe: benchmark_sharpe,
+    }))
+}
+
+@export("neuratrade_blood_deflated_sharpe")
+pub fn deflated_sharpe(observed_sharpe: f64, n_obs: f64, skewness: f64, kurtosis: f64, benchmark_sharpe: f64, has_effective_trials: u64, effective_trials_value: f64, trial_input: [f64], mut output: [f64]) -> i64 {
+    let effective: Option<f64> = if has_effective_trials == 0u64 { .None } else { .Some(effective_trials_value) }
+    let result = neuratrade.deflated_sharpe.deflated_sharpe(
+        neuratrade.deflated_sharpe.SharpeObservation {
+            observed_sharpe: observed_sharpe,
+            n_obs: n_obs,
+            skewness: skewness,
+            kurtosis: kurtosis,
+            benchmark_sharpe: benchmark_sharpe,
+        },
+        copy_input(trial_input),
+        effective,
+    )
+    match result {
+        .Ok(value) => write_single(mut output, value),
+        .Err(error) => match error {
+            .InvalidProbability => ERR_INVALID_PROBABILITY,
+            .InvalidEffectiveTrials => ERR_INVALID_EFFECTIVE_TRIALS,
+            .EffectiveTrialsExceedCount => ERR_EFFECTIVE_TRIALS_EXCEED_COUNT,
+        },
+    }
+}
+
+priv const SHARPE_VERDICT_LIKELY_FALSE_POSITIVE: i64 = 0
+priv const SHARPE_VERDICT_MARGINAL: i64 = 1
+priv const SHARPE_VERDICT_ROBUST: i64 = 2
+
+@export("neuratrade_blood_sharpe_verdict_likely_false_positive")
+pub fn sharpe_verdict_likely_false_positive() -> i64 {
+    SHARPE_VERDICT_LIKELY_FALSE_POSITIVE
+}
+
+@export("neuratrade_blood_sharpe_verdict_marginal")
+pub fn sharpe_verdict_marginal() -> i64 {
+    SHARPE_VERDICT_MARGINAL
+}
+
+@export("neuratrade_blood_sharpe_verdict_robust")
+pub fn sharpe_verdict_robust() -> i64 {
+    SHARPE_VERDICT_ROBUST
+}
+
+@export("neuratrade_blood_classify_deflated_sharpe")
+pub fn classify_deflated_sharpe(dsr: f64) -> i64 {
+    match neuratrade.deflated_sharpe.classify_deflated_sharpe(dsr) {
+        .Robust => SHARPE_VERDICT_ROBUST,
+        .Marginal => SHARPE_VERDICT_MARGINAL,
+        .LikelyFalsePositive => SHARPE_VERDICT_LIKELY_FALSE_POSITIVE,
+    }
+}
+
+@export("neuratrade_blood_compute_performance_metrics")
+pub fn compute_performance_metrics(trade_input: [f64], initial_capital: f64, max_drawdown_pct: f64, total_return_pct: f64, candle_span_ms: f64, risk_free_rate: f64, mut output: [f64]) -> i64 {
+    if output.len() < 8u64 { return ERR_RESEARCH_OUTPUT_TOO_SMALL }
+    if trade_input.len() % 5u64 != 0u64 { return ERR_MALFORMED_TRADE_INPUT }
+    let trades = Vec.with_capacity<neuratrade.performance_metrics.TradeSample>(trade_input.len() / 5u64)
+    let i: u64 = 0
+    while i < trade_input.len() {
+        let risk = trade_input[i + 2u64]
+        trades.push(neuratrade.performance_metrics.TradeSample {
+            pnl: trade_input[i],
+            pnl_pct: trade_input[i + 1u64],
+            initial_risk_pct: if std.f64.is_nan(risk) { .None } else { .Some(risk) },
+            entry_ms: trade_input[i + 3u64],
+            exit_ms: trade_input[i + 4u64],
+        })
+        i += 5u64
+    }
+    let metrics = neuratrade.performance_metrics.compute_performance_metrics(trades, neuratrade.performance_metrics.PerformanceInput {
+        initial_capital: initial_capital,
+        max_drawdown_pct: max_drawdown_pct,
+        total_return_pct: total_return_pct,
+        candle_span_ms: candle_span_ms,
+        risk_free_rate: risk_free_rate,
+    })
+    output[0] = metrics.profit_factor
+    output[1] = metrics.expectancy
+    output[2] = metrics.average_r_multiple
+    output[3] = metrics.sortino_ratio
+    output[4] = metrics.calmar_ratio
+    output[5] = metrics.max_consecutive_losses.to_f64()
+    output[6] = metrics.average_trade_duration_hours
+    output[7] = metrics.time_in_market_pct
+    8
+}
+
+@export("neuratrade_blood_robustness_score")
+pub fn robustness_score(total_return_pct: f64, drawdown_pct: f64, sharpe_ratio: f64, trades: f64, profit_factor: f64, expectancy: f64, mut output: [f64]) -> i64 {
+    write_single(mut output, neuratrade.performance_metrics.robustness_score(
+        total_return_pct,
+        drawdown_pct,
+        sharpe_ratio,
+        trades,
+        neuratrade.performance_metrics.Metrics {
+            profit_factor: profit_factor,
+            expectancy: expectancy,
+        },
+    ))
+}
