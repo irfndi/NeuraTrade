@@ -243,3 +243,6 @@ __pycache__/
 
 # oh-my-plumb local session telemetry
 .oh-my-plumb/
+
+.blood/
+/blood/neuratrade-blood

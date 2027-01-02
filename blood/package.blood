@@ -1,0 +1,6 @@
+Package {
+    name: "neuratrade-blood"
+    version: "0.1.0"
+    entry: "neuratrade.main"
+    src: "src"
+}

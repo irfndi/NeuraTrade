@@ -194,3 +194,31 @@ native-box: ## Cross-build the box binary via zigbuild (release)
 native-ship: ## Print the box deploy recipe (set BOX_HOST; prints only)
 	@echo "scp crates/target/x86_64-unknown-linux-gnu/release/nt-cli $${BOX_HOST:?set BOX_HOST}:/opt/neuratrade/bin/nt-cli"
 	@echo "ssh $${BOX_HOST:?set BOX_HOST} 'pm2 restart nt-cli'"
+
+.PHONY: blood-check blood-test blood-build migration-status
+
+define pinned-blood
+set -eu; \
+version=$$(cat .blood-version); \
+tool="$$HOME/.blood/toolchains/v$$version/blood"; \
+if [ ! -x "$$tool" ]; then \
+	tool=$$(command -v blood) || { echo "Install Blood $$version (see .blood-version)" >&2; exit 1; }; \
+fi; \
+actual=$$("$$tool" --version); \
+case "$$actual" in "blood $$version"|"blood $$version "*) ;; \
+	*) echo "Expected Blood $$version; found $$actual" >&2; exit 1 ;; \
+esac; \
+cd blood;
+endef
+
+blood-check: ## Check the isolated Blood package with the pinned toolchain
+	@$(pinned-blood) "$$tool" check
+
+blood-test: ## Run the isolated Blood smoke test
+	@$(pinned-blood) "$$tool" test
+
+blood-build: ## Build and smoke-run the isolated Blood scaffold
+	@$(pinned-blood) "$$tool" build neuratrade.main -o ./neuratrade-blood && ./neuratrade-blood
+
+migration-status: ## Measure progress against the frozen Blood migration baseline
+	@python3 scripts/blood-migration-counter.py
