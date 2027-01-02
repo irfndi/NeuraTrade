@@ -1,5 +1,5 @@
 import { describe, expect, it } from "bun:test";
-import fc from "fast-check";
+import * as fc from "fast-check";
 import { money } from "../utils/money.js";
 import { bootstrapMeanConfidenceInterval } from "./expectancy-confidence.js";
 
@@ -39,8 +39,8 @@ describe("bootstrapMeanConfidenceInterval", () => {
     ).toBe(false);
   });
 
-  it("keeps generated intervals finite and ordered for bounded samples", () => {
-    fc.assert(
+  it("keeps generated intervals finite and ordered for bounded samples", async () => {
+    await fc.assert(
       fc.property(
         fc.array(fc.integer({ min: -500, max: 500 }), {
           minLength: 1,

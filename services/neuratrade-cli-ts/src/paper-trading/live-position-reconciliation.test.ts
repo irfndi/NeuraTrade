@@ -100,8 +100,8 @@ describe("reconcileLivePosition", () => {
     });
   });
 
-  it("rejects every generated quantity mismatch", () => {
-    fc.assert(
+  it("rejects every generated quantity mismatch", async () => {
+    await fc.assert(
       fc.property(fc.integer({ min: 1, max: 1_000_000 }), (rawQuantity) => {
         const localQuantity = money(rawQuantity).div(1000);
         const exchangeQuantity = localQuantity.plus("0.001");

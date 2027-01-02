@@ -4,6 +4,7 @@
 # services/telegram-service.
 
 APP_NAME=neuratrade
+OXFMT_VERSION := 0.84.0
 
 RED=\033[0;31m
 GREEN=\033[0;32m
@@ -70,11 +71,11 @@ build-ts: cli-ts-setup ## Type-check and compile the TypeScript CLI
 fmt: ## Format TS code
 	@if [ -d "services/telegram-service" ] && command -v bun >/dev/null 2>&1; then \
 		echo "$(GREEN)Formatting Telegram service...$(NC)"; \
-		cd services/telegram-service && bunx oxfmt; \
+		cd services/telegram-service && bunx oxfmt@$(OXFMT_VERSION); \
 	fi
 	@if [ -d "services/neuratrade-cli-ts" ] && command -v bun >/dev/null 2>&1; then \
 		echo "$(GREEN)Formatting TypeScript CLI...$(NC)"; \
-		cd services/neuratrade-cli-ts && bunx oxfmt; \
+		cd services/neuratrade-cli-ts && bunx oxfmt@$(OXFMT_VERSION); \
 	fi
 
 fmt-check: ## Check if code is formatted (for CI)
@@ -83,9 +84,9 @@ fmt-check: ## Check if code is formatted (for CI)
 	fi; \
 	if command -v bun >/dev/null 2>&1; then \
 		echo "$(GREEN)Checking Telegram formatting...$(NC)"; \
-		(cd services/telegram-service && bunx oxfmt --check .) || exit $$?; \
+		(cd services/telegram-service && bunx oxfmt@$(OXFMT_VERSION) --check .) || exit $$?; \
 		echo "$(GREEN)Checking TypeScript CLI formatting...$(NC)"; \
-		(cd services/neuratrade-cli-ts && bunx oxfmt --check .) || exit $$?; \
+		(cd services/neuratrade-cli-ts && bunx oxfmt@$(OXFMT_VERSION) --check .) || exit $$?; \
 		echo "$(GREEN)Format checks passed!$(NC)"; \
 	elif [ -n "$$CI" ] && [ "$$ALLOW_SKIP" != "1" ]; then \
 		echo "$(RED)bun not found: fmt-check cannot run, refusing a false green (ALLOW_SKIP=1 to skip)$(NC)" >&2; exit 1; \
@@ -99,9 +100,9 @@ lint: ## Run lints
 	fi; \
 	if command -v bun >/dev/null 2>&1; then \
 		echo "$(GREEN)Running Telegram lint...$(NC)"; \
-		(cd services/telegram-service && bunx oxlint .) || exit $$?; \
+		(cd services/telegram-service && bunx effect-tsgo oxlint .) || exit $$?; \
 		echo "$(GREEN)Running TypeScript CLI lint...$(NC)"; \
-		(cd services/neuratrade-cli-ts && bunx oxlint .) || exit $$?; \
+		(cd services/neuratrade-cli-ts && bunx effect-tsgo oxlint .) || exit $$?; \
 	elif [ -n "$$CI" ] && [ "$$ALLOW_SKIP" != "1" ]; then \
 		echo "$(RED)bun not found: lint cannot run, refusing a false green (ALLOW_SKIP=1 to skip)$(NC)" >&2; exit 1; \
 	else \

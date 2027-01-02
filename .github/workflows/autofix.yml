@@ -32,7 +32,7 @@ jobs:
       - name: Set up Bun
         uses: oven-sh/setup-bun@ecf28ddc73e819eb6fa29df6b34ef8921c743461 # v2
         with:
-          bun-version: "1.4.5"
+          bun-version: "1.5.0"
 
       - name: Install Bun dependencies
         # Both services, frozen lockfile: the format/lint steps below run
@@ -70,19 +70,21 @@ jobs:
             (
               cd services/telegram-service
               # oxfmt failing is a broken formatter, not a finding: fail the job.
-              bunx oxfmt@0.62.0
-              # Pinned to telegram-service package.json's oxlint version;
+              bunx oxfmt@0.84.0
+              # Pinned to telegram-service package.json's oxlint version through the effect-tsgo bridge;
               # `|| echo` stays because unfixable findings are noise for a
               # format job, not a reason to fail it.
-              ./node_modules/.bin/oxlint --fix . || echo "::warning::oxlint --fix reported findings (non-fatal)"
+              ./node_modules/.bin/effect-tsgo oxlint --fix . \
+                || echo "::warning::oxlint --fix reported findings (non-fatal)"
             )
           fi
           if [ -d "services/neuratrade-cli-ts" ]; then
             (
               cd services/neuratrade-cli-ts
-              bunx oxfmt@0.62.0
-              # Pinned to neuratrade-cli-ts package.json's oxlint (1.97.0).
-              ./node_modules/.bin/oxlint --fix . || echo "::warning::oxlint --fix reported findings (non-fatal)"
+              bunx oxfmt@0.84.0
+              # Pinned to neuratrade-cli-ts package.json's oxlint (1.99.0) through the effect-tsgo bridge.
+              ./node_modules/.bin/effect-tsgo oxlint --fix . \
+                || echo "::warning::oxlint --fix reported findings (non-fatal)"
             )
           fi
 

@@ -14,13 +14,13 @@ const minI64 = -(2n ** 63n);
 const maxI64 = 2n ** 63n - 1n;
 const micros = (usdt: number) => usdt * 1_000_000;
 
-function generated<T>(
+async function generated<T>(
   arbitrary: fc.Arbitrary<T>,
   numRuns: number,
   encode: (value: T) => string,
-): Case[] {
+): Promise<Case[]> {
   const cases: Case[] = [];
-  fc.assert(
+  await fc.assert(
     fc.property(arbitrary, (value) => {
       cases.push([
         `fc-${String(cases.length + 1).padStart(2, "0")}`,
@@ -50,18 +50,20 @@ const moneyCases: Case[] = [
   ["negative-last-whole", "whole:-9223372036854"],
   ["positive-first-overflow", "whole:9223372036855"],
   ["negative-first-overflow", "whole:-9223372036855"],
-  ...generated(
+  ...(await generated(
     fc.bigInt({ min: minI64, max: maxI64 }),
     15,
     (n) => `micros:${n}`,
-  ),
-  ...generated(
-    fc.oneof(
-      fc.bigInt({ min: 9223372036800n, max: 9223372036900n }),
-      fc.bigInt({ min: -9223372036900n, max: -9223372036800n }),
-    ),
-    15,
-    (n) => `whole:${n}`,
+  )),
+  ...(
+    await generated(
+      fc.oneof(
+        fc.bigInt({ min: 9223372036800n, max: 9223372036900n }),
+        fc.bigInt({ min: -9223372036900n, max: -9223372036800n }),
+      ),
+      15,
+      (n) => `whole:${n}`,
+    )
   ).map(([id, input]) => [`whole-${id}`, input] as const),
 ];
 
@@ -92,7 +94,7 @@ const candleCases: Case[] = [
   ],
   ["i64-min-price", candle(t, minI64)],
   ["i64-near-max-price", candle(t, maxI64 - 2_047n)],
-  ...generated(
+  ...(await generated(
     fc.array(
       fc.tuple(
         fc.integer({ min: 0, max: 6 }),
@@ -109,7 +111,7 @@ const candleCases: Case[] = [
           candle(t + step * 60_000, close, open, volume),
         )
         .join(";") || "-",
-  ),
+  )),
 ];
 
 const baseRisk = {
@@ -229,7 +231,7 @@ const riskEdges: [string, RiskOverrides][] = [
 ];
 const riskCases: Case[] = [
   ...riskEdges.map(([id, overrides]) => [id, riskInput(overrides)] as const),
-  ...generated(
+  ...(await generated(
     fc.record({
       capital: fc.integer({ min: 80_000_000, max: 120_000_000 }),
       peak: fc.integer({ min: 100_000_000, max: 120_000_000 }),
@@ -249,7 +251,7 @@ const riskCases: Case[] = [
     }),
     40,
     riskInput,
-  ),
+  )),
 ];
 
 function riskParity(id: string, ts: string, rust: string): string[] {
