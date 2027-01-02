@@ -201,6 +201,7 @@ pub struct IndicatorSnapshot {
     bollinger: Option<BollingerPosition>
     volume_ratio: Option<f64>
     higher_timeframe: Option<bool>
+    higher_timeframe_equal: Option<bool>
 }
 
 pub struct SignalComponent {
@@ -715,7 +716,10 @@ priv fn passes_higher_timeframe_trend_filter(direction: Direction, snapshot: Ind
     if thresholds.trend_filter_fast_period <= 0 || thresholds.trend_filter_slow_period <= 0 { return true }
     match higher_timeframe_trend(snapshot) {
         .Some(trend) => {
-            if direction == .Buy { trend } else if direction == .Sell { !trend } else { true }
+            if snapshot.higher_timeframe_equal == .Some(true) { false }
+            else if direction == .Buy { trend }
+            else if direction == .Sell { !trend }
+            else { true }
         }
         .None => true
     }

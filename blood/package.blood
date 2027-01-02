@@ -35,6 +35,9 @@ Package {
         "neuratrade_blood_classify_deflated_sharpe",
         "neuratrade_blood_compute_performance_metrics",
         "neuratrade_blood_evaluate_risk",
+        "neuratrade_blood_evaluate_scalping",
+        "neuratrade_blood_evaluate_scalping_market",
+        "neuratrade_blood_check_rsi_exit",
         "neuratrade_blood_robustness_score",
     ] }
 }

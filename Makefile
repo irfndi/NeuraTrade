@@ -305,5 +305,5 @@ blood-indicators-parity: zig-toolchain blood-bridge-build ## Check Blood indicat
 parity-typecheck: ## Strictly typecheck the root Blood parity harnesses
 	@cd services/neuratrade-cli-ts && ./node_modules/.bin/tsc --ignoreConfig --noEmit --strict --skipLibCheck --target ES2024 --module ESNext --moduleResolution bundler --allowImportingTsExtensions --types bun ../../scripts/check-scalping-signal-parity.ts ../../scripts/blood-indicators-parity.ts
 
-scalping-signal-fixtures: parity-typecheck zig-toolchain ## Verify frozen TypeScript scalping signal-flow golden fixtures
+scalping-signal-fixtures: parity-typecheck blood-bridge-build ## Verify frozen TypeScript scalping signal-flow golden fixtures
 	@bun scripts/check-scalping-signal-parity.ts

@@ -1,0 +1,395 @@
+/// Production wire evaluators for the scalping market-filter and exit-engine
+/// cutover. Indicator values remain inputs prepared by the current TypeScript
+/// adapter; this module is authoritative for the filter and exit decisions
+/// themselves. Hot-path market/RSI decisions use typed-array ABI inputs, while
+/// the lower-frequency exit-level evaluators use JSON byte frames. Malformed or
+/// unsupported input fails closed rather than manufacturing a default decision.
+namespace neuratrade.scalping_wire
+
+@derive(Copy)
+priv struct InvalidScalpingInput {}
+
+priv fn field(n: std.json.DocNode, key: str) -> std.json.DocNode fails { InvalidScalpingInput } {
+    let .Some(x) = n.get(key) else { fail InvalidScalpingInput {} }
+    x
+}
+
+priv fn elem(n: std.json.DocNode, index: u64) -> std.json.DocNode fails { InvalidScalpingInput } {
+    let .Some(x) = n.at(index) else { fail InvalidScalpingInput {} }
+    x
+}
+
+priv fn req_f64(n: std.json.DocNode, key: str) -> f64 fails { InvalidScalpingInput } {
+    let x = field(n, key)?
+    let .Some(v) = x.as_f64() else { fail InvalidScalpingInput {} }
+    v
+}
+
+priv fn req_u64(n: std.json.DocNode, key: str) -> u64 fails { InvalidScalpingInput } {
+    let x = field(n, key)?
+    let .Some(v) = x.as_u64() else { fail InvalidScalpingInput {} }
+    v
+}
+
+priv fn req_bool(n: std.json.DocNode, key: str) -> bool fails { InvalidScalpingInput } {
+    let x = field(n, key)?
+    let .Some(v) = x.as_bool() else { fail InvalidScalpingInput {} }
+    v
+}
+
+priv fn opt_f64(n: std.json.DocNode, key: str) -> Option<f64> {
+    match n.get(key) {
+        .Some(x) => x.as_f64()
+        .None => .None
+    }
+}
+
+priv fn arr_f64(n: std.json.DocNode, index: u64) -> f64 fails { InvalidScalpingInput } {
+    let x = elem(n, index)?
+    let .Some(v) = x.as_f64() else { fail InvalidScalpingInput {} }
+    v
+}
+
+priv fn arr_i64(n: std.json.DocNode, index: u64) -> i64 fails { InvalidScalpingInput } {
+    let x = elem(n, index)?
+    let .Some(v) = x.as_i64() else { fail InvalidScalpingInput {} }
+    v
+}
+
+priv fn parse_candles(root: std.json.DocNode) -> Vec<neuratrade.scalping.Candle> fails { InvalidScalpingInput } {
+    let rows = field(root, "candles")?
+    if !rows.is_array() { fail InvalidScalpingInput {} }
+    let candles = Vec.new<neuratrade.scalping.Candle>()
+    for i in 0..rows.len() {
+        let row = elem(rows, i)?
+        candles.push(neuratrade.scalping.Candle {
+            timestamp_ms: arr_i64(row, 0)?
+            open: arr_f64(row, 1)?
+            high: arr_f64(row, 2)?
+            low: arr_f64(row, 3)?
+            close: arr_f64(row, 4)?
+            volume: arr_f64(row, 5)?
+        })
+    }
+    candles
+}
+
+priv fn parse_stats(n: std.json.DocNode) -> neuratrade.scalping.SymbolStatistics fails { InvalidScalpingInput } {
+    neuratrade.scalping.SymbolStatistics {
+        atr_14_pct: opt_f64(n, "atr14Pct")
+        atr_pct_median: opt_f64(n, "atrPctMedian")
+        atr_pct_20: opt_f64(n, "atrPct20")
+        atr_pct_80: opt_f64(n, "atrPct80")
+        annualized_volatility: req_f64(n, "annualizedVolatility")?
+        adx_14: opt_f64(n, "adx14")
+        is_trending: req_bool(n, "isTrending")?
+        volume_ratio: opt_f64(n, "volumeRatio")
+        sample_size: req_u64(n, "sampleSize")?
+    }
+}
+
+priv fn opt_stats(n: std.json.DocNode, key: str) -> Option<neuratrade.scalping.SymbolStatistics> fails { InvalidScalpingInput } {
+    match n.get(key) {
+        .Some(x) => {
+            if x.is_object() { .Some(parse_stats(x)?) } else { .None }
+        }
+        .None => .None
+    }
+}
+
+priv fn parse_side(root: std.json.DocNode) -> neuratrade.scalping.PositionSide fails { InvalidScalpingInput } {
+    let x = field(root, "side")?
+    let .Some(text) = x.as_str() else { fail InvalidScalpingInput {} }
+    if text == "long" { return .Long }
+    if text == "short" { return .Short }
+    fail InvalidScalpingInput {}
+}
+
+priv fn parse_exit_options(root: std.json.DocNode) -> neuratrade.scalping.ExitOptions fails { InvalidScalpingInput } {
+    neuratrade.scalping.ExitOptions {
+        side: parse_side(root)?
+        entry_price: req_f64(root, "entryPrice")?
+        atr: opt_f64(root, "atr")
+        candles: parse_candles(root)?
+        use_atr: req_bool(root, "useAtr")?
+        atr_stop_multiplier: req_f64(root, "atrStopMultiplier")?
+        atr_risk_reward: req_f64(root, "atrRiskReward")?
+        stop_loss_pct: req_f64(root, "stopLossPct")?
+        take_profit_pct: req_f64(root, "takeProfitPct")?
+        scale_out_atr: req_f64(root, "scaleOutAtR")?
+        volatility_lookback: req_u64(root, "volatilityLookback")?
+        volatility_low_pct: req_f64(root, "volatilityLowPct")?
+        volatility_high_pct: req_f64(root, "volatilityHighPct")?
+        volatility_low_factor: req_f64(root, "volatilityLowFactor")?
+        volatility_high_factor: req_f64(root, "volatilityHighFactor")?
+        symbol_stats: opt_stats(root, "symbolStats")?
+        use_adaptive_stops: req_bool(root, "useAdaptiveStops")?
+        adaptive_stop_atr_multiplier: req_f64(root, "adaptiveStopAtrMultiplier")?
+        adaptive_risk_reward: req_f64(root, "adaptiveRiskReward")?
+    }
+}
+
+priv fn evaluate_exit_levels(root: std.json.DocNode) -> neuratrade.scalping_wire.ScalpingWireResponse fails { InvalidScalpingInput } {
+    let levels = neuratrade.scalping.compute_exit_levels(parse_exit_options(root)?)
+    .ExitLevels {
+        stop_loss: levels.stop_loss,
+        take_profit: levels.take_profit,
+        scale_out_price: levels.scale_out_price,
+    }
+}
+
+priv fn evaluate_atr_calibration(root: std.json.DocNode) -> neuratrade.scalping_wire.ScalpingWireResponse fails { InvalidScalpingInput } {
+    let multiplier = neuratrade.scalping.calibrate_atr_stop_multiplier(
+        req_f64(root, "entryPrice")?,
+        opt_f64(root, "atr"),
+        parse_candles(root)?,
+        req_f64(root, "atrStopMultiplier")?,
+        req_u64(root, "volatilityLookback")?,
+        req_f64(root, "volatilityLowPct")?,
+        req_f64(root, "volatilityHighPct")?,
+        req_f64(root, "volatilityLowFactor")?,
+        req_f64(root, "volatilityHighFactor")?,
+    )
+    .AtrCalibration { multiplier: multiplier }
+}
+
+priv fn evaluate_scale_out_price(root: std.json.DocNode) -> neuratrade.scalping_wire.ScalpingWireResponse fails { InvalidScalpingInput } {
+    let price = neuratrade.scalping.calculate_scale_out_price(
+        req_f64(root, "entryPrice")?,
+        req_f64(root, "stopLoss")?,
+        req_f64(root, "scaleOutAtR")?,
+        parse_side(root)?,
+    )
+    .ScaleOutPrice { price: price }
+}
+
+priv fn evaluate_request(input: str) -> neuratrade.scalping_wire.ScalpingWireResponse fails { InvalidScalpingInput } {
+    let doc = std.json.Doc.parse(input) ?? fail InvalidScalpingInput {}
+    let root = doc.root()
+    let type_node = field(root, "type")?
+    let .Some(case_type) = type_node.as_str() else { fail InvalidScalpingInput {} }
+    if case_type == "exit_levels" { return evaluate_exit_levels(root)? }
+    if case_type == "atr_calibration" { return evaluate_atr_calibration(root)? }
+    if case_type == "scale_out_price" { return evaluate_scale_out_price(root)? }
+    fail InvalidScalpingInput {}
+}
+
+
+/// Fixed scalar layout for the hot-path market-filter ABI. Keeping these
+/// inputs in typed arrays avoids serializing and reparsing a JSON document for
+/// every backtest bar; the trailing candle arithmetic itself still executes in
+/// the authoritative Blood implementation.
+pub const MARKET_FILTER_SCALAR_LEN: u64 = 34
+
+priv fn finite_scalar(values: Vec<f64>, index: u64) -> Option<f64> {
+    let value = values[index]
+    if std.f64.is_finite(value) { .Some(value) } else { .None }
+}
+
+priv fn uint_scalar(values: Vec<f64>, index: u64) -> Option<u64> {
+    let .Some(value) = finite_scalar(values, index) else { return .None }
+    if value < 0.0 || std.f64.floor(value) != value { return .None }
+    .Some(value.to_u64())
+}
+
+priv fn int_scalar(values: Vec<f64>, index: u64) -> Option<i64> {
+    let .Some(value) = finite_scalar(values, index) else { return .None }
+    if std.f64.floor(value) != value { return .None }
+    .Some(value.to_i64())
+}
+
+priv fn bool_scalar(values: Vec<f64>, index: u64) -> Option<bool> {
+    let .Some(value) = finite_scalar(values, index) else { return .None }
+    if value == 0.0 { return .Some(false) }
+    if value == 1.0 { return .Some(true) }
+    .None
+}
+
+priv fn present_f64(values: Vec<f64>, present_index: u64, value_index: u64) -> Option<Option<f64>> {
+    let .Some(present) = bool_scalar(values, present_index) else { return .None }
+    if !present { return .Some(.None) }
+    let .Some(value) = finite_scalar(values, value_index) else { return .None }
+    .Some(.Some(value))
+}
+
+priv fn direct_market_thresholds(values: Vec<f64>) -> Option<neuratrade.scalping.ComposerThresholds> {
+    let .Some(volume_min_ratio) = finite_scalar(values, 4) else { return .None }
+    let .Some(volume_lookback) = uint_scalar(values, 5) else { return .None }
+    let .Some(max_spread_pct) = finite_scalar(values, 6) else { return .None }
+    let .Some(min_liquidity) = finite_scalar(values, 7) else { return .None }
+    let .Some(session_start_minutes) = int_scalar(values, 8) else { return .None }
+    let .Some(session_end_minutes) = int_scalar(values, 9) else { return .None }
+    let .Some(atr_max_pct_of_price) = finite_scalar(values, 10) else { return .None }
+    let .Some(atr_min_pct_of_price) = finite_scalar(values, 11) else { return .None }
+    let .Some(use_adaptive_market_filters) = bool_scalar(values, 12) else { return .None }
+    let .Some(stats_present) = bool_scalar(values, 13) else { return .None }
+    let .Some(stats_atr_pct20) = present_f64(values, 13, 14) else { return .None }
+    let .Some(stats_atr_pct80) = present_f64(values, 13, 15) else { return .None }
+    let .Some(adx_min) = present_f64(values, 16, 17) else { return .None }
+    let .Some(min_efficiency_ratio) = finite_scalar(values, 18) else { return .None }
+    let .Some(bollinger_entry_min_pct) = finite_scalar(values, 19) else { return .None }
+    let .Some(bollinger_entry_max_pct) = finite_scalar(values, 20) else { return .None }
+    let .Some(trend_filter_fast_period) = uint_scalar(values, 29) else { return .None }
+    let .Some(trend_filter_slow_period) = uint_scalar(values, 30) else { return .None }
+    let symbol_stats: Option<neuratrade.scalping.SymbolStatistics> = if stats_present {
+        .Some(neuratrade.scalping.SymbolStatistics {
+            atr_14_pct: .None
+            atr_pct_median: .None
+            atr_pct_20: stats_atr_pct20
+            atr_pct_80: stats_atr_pct80
+            annualized_volatility: 0.0
+            adx_14: .None
+            is_trending: false
+            volume_ratio: .None
+            sample_size: 0
+        })
+    } else { .None }
+    .Some(neuratrade.scalping.ComposerThresholds {
+        spread_tight_pct: 0.0
+        spread_moderate_pct: 0.0
+        spread_wide_pct: 0.0
+        imbalance_weak: 0.0
+        imbalance_strong: 0.0
+        volatility_low_pct: 0.0
+        volatility_moderate_pct: 0.0
+        volatility_high_pct: 0.0
+        trend_weak_pct: 0.0
+        trend_strong_pct: 0.0
+        liquidity_medium: 0.0
+        liquidity_strong: 0.0
+        rsi_period: 0
+        rsi_oversold_strong: 0.0
+        rsi_oversold_medium: 0.0
+        rsi_overbought_medium: 0.0
+        rsi_overbought_strong: 0.0
+        adx_strong_trend: 0.0
+        adx_weak_trend: 0.0
+        adx_min: adx_min
+        atr_max_pct_of_price: atr_max_pct_of_price
+        atr_min_pct_of_price: atr_min_pct_of_price
+        bollinger_entry_max_pct: bollinger_entry_max_pct
+        bollinger_entry_min_pct: bollinger_entry_min_pct
+        min_confidence_spread: 0.0
+        regime_mode: .Trend
+        breakout_lookback: 0
+        breakout_volume_min_ratio: 0.0
+        breakout_adx_min: 0.0
+        trend_filter_fast_period: trend_filter_fast_period
+        trend_filter_slow_period: trend_filter_slow_period
+        trend_filter_period: 0
+        entry_rsi_long_threshold: 0.0
+        entry_rsi_short_threshold: 0.0
+        funding_bias_threshold: 0.0
+        use_funding: false
+        volume_min_ratio: volume_min_ratio
+        volume_lookback: volume_lookback
+        min_confluence: 0
+        min_category_confluence: 0
+        entry_candle_confirm: false
+        momentum_confirm_bars: 0
+        directional_only: false
+        rsi_follow_trend: false
+        strict_agreement: false
+        max_spread_pct: max_spread_pct
+        min_liquidity: min_liquidity
+        session_start_minutes: session_start_minutes
+        session_end_minutes: session_end_minutes
+        min_efficiency_ratio: min_efficiency_ratio
+        use_adaptive_market_filters: use_adaptive_market_filters
+        trend_signal_style: .Slope
+        trend_fast_period: 0
+        trend_slow_period: 0
+        symbol_stats: symbol_stats
+    })
+}
+
+/// Evaluate the non-directional market gate plus both directional gates in one
+/// native call. `closes` and `volumes` are the exact trailing rows needed by
+/// the market filters; only the final timestamp is scalar input because the
+/// filter logic reads no other timestamp. Bits 0, 1, and 2 are market, buy,
+/// and sell pass/fail respectively.
+pub fn evaluate_market_filter_arrays(closes: Vec<f64>, volumes: Vec<f64>, values: Vec<f64>) -> Option<u64> {
+    if values.len() != MARKET_FILTER_SCALAR_LEN || closes.len() != volumes.len() || closes.len() == 0 { return .None }
+    let .Some(last_timestamp) = int_scalar(values, 0) else { return .None }
+    let candles = Vec.with_capacity<neuratrade.scalping.Candle>(closes.len())
+    for i in 0..closes.len() {
+        if !std.f64.is_finite(closes[i]) || !std.f64.is_finite(volumes[i]) { return .None }
+        candles.push(neuratrade.scalping.Candle {
+            timestamp_ms: if i + 1 == closes.len() { last_timestamp } else { 0 }
+            open: closes[i]
+            high: closes[i]
+            low: closes[i]
+            close: closes[i]
+            volume: volumes[i]
+        })
+    }
+    let .Some(spread_percent) = finite_scalar(values, 1) else { return .None }
+    let .Some(bid_depth) = finite_scalar(values, 2) else { return .None }
+    let .Some(ask_depth) = finite_scalar(values, 3) else { return .None }
+    let .Some(atr) = present_f64(values, 21, 22) else { return .None }
+    let .Some(adx_present) = bool_scalar(values, 23) else { return .None }
+    let .Some(bollinger_present) = bool_scalar(values, 27) else { return .None }
+    let .Some(higher_present) = bool_scalar(values, 31) else { return .None }
+    let .Some(higher_up) = bool_scalar(values, 32) else { return .None }
+    let .Some(higher_equal) = bool_scalar(values, 33) else { return .None }
+    let .Some(thresholds) = direct_market_thresholds(values) else { return .None }
+    let adx: Option<neuratrade.scalping.AdxPoint> = if adx_present {
+        let .Some(adx_value) = finite_scalar(values, 24) else { return .None }
+        let .Some(plus_di) = finite_scalar(values, 25) else { return .None }
+        let .Some(minus_di) = finite_scalar(values, 26) else { return .None }
+        .Some(neuratrade.scalping.AdxPoint { adx: adx_value, plus_di: plus_di, minus_di: minus_di })
+    } else { .None }
+    let bollinger: Option<neuratrade.scalping.BollingerPosition> = if bollinger_present {
+        let .Some(percent_b) = finite_scalar(values, 28) else { return .None }
+        .Some(neuratrade.scalping.BollingerPosition { upper: 0.0, middle: 0.0, lower: 0.0, percent_b: percent_b })
+    } else { .None }
+    let snapshot = neuratrade.scalping.IndicatorSnapshot {
+        volatility: .None
+        trend_fast: .None
+        trend_slow: .None
+        trend_fast_prev: .None
+        trend_slow_prev: .None
+        rsi: .None
+        rsi_previous: Vec.new<f64>()
+        rsi2: .None
+        trend_filter_sma: .None
+        adx: adx
+        atr: atr
+        bollinger: bollinger
+        volume_ratio: .None
+        higher_timeframe: if higher_present { .Some(higher_up) } else { .None }
+        higher_timeframe_equal: if higher_present { .Some(higher_equal) } else { .None }
+    }
+    let ob = neuratrade.scalping.OrderBook {
+        spread: 0.0
+        spread_percent: spread_percent
+        bid_depth: bid_depth
+        ask_depth: ask_depth
+        imbalance: 0.0
+        mid_price: 0.0
+        timestamp_ms: 0
+    }
+    let market = neuratrade.scalping.passes_market_filters(candles, ob, snapshot, thresholds)
+    let buy = neuratrade.scalping.passes_directional_market_filter(candles, .Buy, snapshot, thresholds)
+    let sell = neuratrade.scalping.passes_directional_market_filter(candles, .Sell, snapshot, thresholds)
+    let bits = 0u64
+    if market { bits |= 1u64 }
+    if buy { bits |= 2u64 }
+    if sell { bits |= 4u64 }
+    .Some(bits)
+}
+
+@derive(std.Json)
+@std.Json(tag: "kind", rename_all: "snake_case")
+pub enum ScalpingWireResponse {
+    ExitLevels { stop_loss: f64, take_profit: f64, scale_out_price: Option<f64> },
+    AtrCalibration { multiplier: f64 },
+    ScaleOutPrice { price: Option<f64> },
+}
+
+pub fn evaluate_scalping_json(input: str) -> Option<ScalpingWireResponse> {
+    match try evaluate_request(input) {
+        .Ok(response) => .Some(response),
+        .Err(_) => .None,
+    }
+}
