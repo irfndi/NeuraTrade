@@ -363,6 +363,18 @@ pub fn holdout_step(state: HoldoutState) -> HoldoutStep {
     }
 }
 
+/// Effective strategy content hash for holdout attempt identity: the exact
+/// finalist knob vector plus the keep/claim bars it was judged against.
+pub fn finalist_strategy_hash(knobs: neuratrade.hill_climb_core.LadderKnobs, keep: neuratrade.config_schema.HillClimbBars, claim: neuratrade.config_schema.HillClimbBars) -> str {
+    let text = "finalist/v1|"
+    for i in 0..neuratrade.hill_climb_core.KNOB_COUNT {
+        text.push("${neuratrade.hill_climb_core.knob_name(i)}=${knobs.get(i)}|")
+    }
+    text.push("keep=${keep.min_median_log_return_bp},${keep.min_win_rate_bp},${keep.max_median_drawdown_bp},${keep.min_trades_per_sym_month},${keep.min_expectancy_bp}|")
+    text.push("claim=${claim.min_median_log_return_bp},${claim.min_win_rate_bp},${claim.max_median_drawdown_bp},${claim.min_trades_per_sym_month},${claim.min_expectancy_bp}")
+    "strategy-${hash_content(text)}"
+}
+
 /// Attempt identity: effective strategy content plus holdout snapshot identity,
 /// never a worker or run id, so a resumed run sees the same consumed attempt.
 pub fn holdout_attempt_key(strategy_content_hash: str, snapshot_hash: str) -> str {

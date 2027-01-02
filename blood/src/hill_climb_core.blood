@@ -21,6 +21,7 @@ pub struct KnobBounds {
 
 /// The whitelisted mutable knobs, each present only when the profile's
 /// `hill_climb.mutable_knobs` table lists it. Absent knobs stay pinned.
+@derive(Copy, Eq)
 pub struct MutableKnobs {
     pub rungs: Option<KnobBounds> = .None,
     pub grid_step_bp: Option<KnobBounds> = .None,
@@ -690,4 +691,5 @@ pub fn promotion_preserves_profile(before: neuratrade.config_schema.ProfileConfi
         && std.json.encode(a.keep_guards) == std.json.encode(b.keep_guards)
         && std.json.encode(a.claim_bars) == std.json.encode(b.claim_bars)
         && std.json.encode(a.readiness) == std.json.encode(b.readiness)
+        && std.json.encode(a.geometry) == std.json.encode(b.geometry)
 }
