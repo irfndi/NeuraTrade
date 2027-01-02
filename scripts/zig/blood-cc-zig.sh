@@ -38,7 +38,10 @@ while [[ "$#" -gt 0 ]]; do
       args+=("-march=${march//-/_}")
       shift
       ;;
-    -Wl,--push-state | -Wl,--pop-state | -Wl,-z,pack-relative-relocs)
+    # lld in the pinned Zig toolchain rejects both relative-relocation
+    # extension flags. Dropping nopack preserves the default off behavior;
+    # dropping pack only removes an optimization hint.
+    -Wl,--push-state | -Wl,--pop-state | -Wl,-z,pack-relative-relocs | -Wl,-z,nopack-relative-relocs)
       shift
       ;;
     -Wl,--exclude-libs,*)
