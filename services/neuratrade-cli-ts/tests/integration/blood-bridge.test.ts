@@ -155,19 +155,15 @@ describe.skipIf(process.env.NEURATRADE_BLOOD_BRIDGE_INTEGRATION !== "1")(
       const bridge = new BloodBridge();
       const spoofedInput = withSpoofedFloat64Tag(new Uint8Array(16));
       const spoofedOutput = withSpoofedFloat64Tag(new Uint8Array(16));
-      const cases = [
+      const cases: Array<[unknown, unknown]> = [
         [spoofedInput, new Float64Array(16)],
         [new Float64Array(4), spoofedOutput],
-      ] as const;
+      ];
 
       for (const [input, output] of cases) {
         let failure: unknown;
         try {
-          bridge.calculateSma(
-            input as unknown as Float64Array,
-            1,
-            output as unknown as Float64Array,
-          );
+          bridge.calculateSma(input as Float64Array, 1, output as Float64Array);
         } catch (error) {
           failure = error;
         }

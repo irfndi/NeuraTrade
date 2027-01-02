@@ -200,7 +200,7 @@ function expectWrongTypedArrayRejections(): void {
 
 function expectSpoofedTagRejectedWithoutPoisoning(): void {
   const bridge = new BloodBridge();
-  for (const [input, output] of [
+  const cases: Array<[unknown, unknown]> = [
     [
       Object.defineProperty(new Uint8Array(16), Symbol.toStringTag, {
         value: "Float64Array",
@@ -213,14 +213,11 @@ function expectSpoofedTagRejectedWithoutPoisoning(): void {
         value: "Float64Array",
       }),
     ],
-  ] as const) {
+  ];
+  for (const [input, output] of cases) {
     let failure: unknown;
     try {
-      bridge.calculateSma(
-        input as unknown as Float64Array,
-        1,
-        output as unknown as Float64Array,
-      );
+      bridge.calculateSma(input as Float64Array, 1, output as Float64Array);
     } catch (error) {
       failure = error;
     }
