@@ -178,6 +178,55 @@ def main():
         cat = ((env.get("error") or {}).get("category")) if isinstance(env, dict) else None
         record(name, proc.returncode == want_exit and env.get("ok") is False and cat == want_cat, f"exit={proc.returncode} cat={cat}")
 
+    # --- CLI: review regressions ------------------------------------------
+    proc = cli(["market", "candles", "--symbol", "BTCUSDT", "--input", candles_file, "--limit", "1", "--json"])
+    env = envelope_of(proc)
+    rows = ((env.get("result") or {}).get("candles")) or []
+    record(
+        "cli fixture candles honor --limit (latest rows)",
+        proc.returncode == 0 and len(rows) == 1 and rows[0].get("close") == "46803.100000",
+        json.dumps(rows),
+    )
+
+    allow_file = os.path.join(fixtures, "allow.json")
+    with open(allow_file, "w") as fh:
+        fh.write('{"connection_id":"paper-main","equity":{"current":"300","peak":"300","day_start":"300","daily_realized_pnl":"0"},"limits":{"min_capital":"50","allowed_symbols":["BTCUSDT"]}}')
+    proc = cli(["risk", "status", "--state", allow_file, "--json"])
+    env = envelope_of(proc)
+    risk = env.get("result") or {}
+    record(
+        "cli probe intent survives a configured allowlist",
+        proc.returncode == 0 and risk.get("gate_open") is True and risk.get("violations") == [],
+        f"exit={proc.returncode} violations={risk.get('violations')}",
+    )
+
+    dust_file = os.path.join(fixtures, "dust.json")
+    with open(dust_file, "w") as fh:
+        fh.write('{"positions":[{"symbol":"XUSDT","quantity":"0.000001","avg_entry":"0.000001","mark":"0.000001"}]}')
+    proc = cli(["trade", "portfolio", "--state", dust_file, "--json"])
+    env = envelope_of(proc)
+    positions = ((env.get("result") or {}).get("positions")) or [{}]
+    record(
+        "cli sub-micro position value nulls instead of aborting",
+        proc.returncode == 0 and env.get("ok") is True and positions[0].get("value") is None,
+        f"exit={proc.returncode}",
+    )
+
+    proc = cli(["risk", "status", "--state", state_file, "--connection", "other-conn", "--json"])
+    env = envelope_of(proc)
+    record(
+        "cli connection mismatch fails closed",
+        proc.returncode == 2 and env.get("ok") is False and (env.get("error") or {}).get("category") == "usage",
+        f"exit={proc.returncode}",
+    )
+    proc_match = cli(["risk", "status", "--state", state_file, "--connection", "paper-main", "--json"])
+    proc_plain = cli(["risk", "status", "--state", state_file, "--json"])
+    record(
+        "cli matching connection serves identical state",
+        proc_match.returncode == proc_plain.returncode and strip_generated(envelope_of(proc_match)) == strip_generated(envelope_of(proc_plain)),
+        f"exit={proc_match.returncode}",
+    )
+
     # --- CLI: fuzz-ish garbage never panics or hangs ----------------------
     fuzz_argv = [
         ["--json"],
