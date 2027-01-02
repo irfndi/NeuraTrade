@@ -204,6 +204,7 @@ tool="$$HOME/.blood/toolchains/v$$version/blood"; \
 if [ ! -x "$$tool" ]; then \
 	tool=$$(command -v blood) || { echo "Install Blood $$version (see .blood-version)" >&2; exit 1; }; \
 fi; \
+case "$$tool" in /*) ;; *) tool="$$(pwd)/$$tool" ;; esac; \
 actual=$$("$$tool" --version); \
 case "$$actual" in "blood $$version"|"blood $$version "*) ;; \
 	*) echo "Expected Blood $$version; found $$actual" >&2; exit 1 ;; \
