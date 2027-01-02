@@ -487,9 +487,26 @@ describe("paper ledger writer integration", () => {
             },
           ]),
       };
+      // The venue still holds the position, so an intent-first replay would
+      // adopt it as "adopted"/zero-fee and then wedge on the conflict guard.
+      const openPositionAdapter: FuturesExchangeAdapterService = {
+        ...adapter(),
+        getPosition: () =>
+          Effect.succeed({
+            symbol,
+            side: "long" as const,
+            productType: "USDT-FUTURES" as const,
+            marginMode: "isolated" as const,
+            leverage: 1,
+            quantity: money(1),
+            available: money(1),
+            entryPrice: money(100),
+            marginCoin: "USDT",
+          }),
+      };
       const layers = Layer.mergeAll(
         Layer.succeed(MarketDataGateway, quietGateway),
-        Layer.succeed(FuturesExchangeAdapter, adapter()),
+        Layer.succeed(FuturesExchangeAdapter, openPositionAdapter),
         Layer.succeed(RiskGuard, riskGuard),
         Layer.succeed(KillSwitch, killSwitch),
         Layer.succeed(CircuitBreaker, circuitBreaker),
