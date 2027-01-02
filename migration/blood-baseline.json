@@ -94,10 +94,46 @@
     {"path": "services/neuratrade-cli-ts/src/market-data/candle-parquet.ts", "loc": 101, "status": "remaining"},
     {"path": "services/neuratrade-cli-ts/src/market-data/collector.ts", "loc": 77, "status": "remaining"},
     {"path": "services/neuratrade-cli-ts/src/market-data/gateway-repository.ts", "loc": 204, "status": "remaining"},
-    {"path": "services/neuratrade-cli-ts/src/market-data/gateway.ts", "loc": 166, "status": "remaining"},
-    {"path": "services/neuratrade-cli-ts/src/market-data/gateways/binance.ts", "loc": 321, "status": "remaining"},
-    {"path": "services/neuratrade-cli-ts/src/market-data/gateways/bitget.ts", "loc": 444, "status": "remaining"},
-    {"path": "services/neuratrade-cli-ts/src/market-data/gateways/bybit.ts", "loc": 728, "status": "remaining"},
+    {
+      "path": "services/neuratrade-cli-ts/src/market-data/gateway.ts",
+      "loc": 166,
+      "slices": [
+        {"name": "candle validation and market-data errors", "start_line": 1, "end_line": 148, "loc": 136, "status": "remaining"},
+        {"name": "order-book depth level validation", "start_line": 149, "end_line": 176, "loc": 28, "status": "shadow-only"},
+        {"name": "market-data gateway service declaration", "start_line": 177, "end_line": 179, "loc": 2, "status": "remaining"}
+      ]
+    },
+    {
+      "path": "services/neuratrade-cli-ts/src/market-data/gateways/binance.ts",
+      "loc": 321,
+      "slices": [
+        {"name": "binance network and other market-data parsing", "start_line": 1, "end_line": 220, "loc": 204, "status": "remaining"},
+        {"name": "order-book normalization and depth validation", "start_line": 221, "end_line": 239, "loc": 19, "status": "shadow-only"},
+        {"name": "binance symbols volumes and funding parsing", "start_line": 240, "end_line": 348, "loc": 98, "status": "remaining"}
+      ]
+    },
+    {
+      "path": "services/neuratrade-cli-ts/src/market-data/gateways/bitget.ts",
+      "loc": 444,
+      "slices": [
+        {"name": "bitget network and other market-data parsing", "start_line": 1, "end_line": 283, "loc": 257, "status": "remaining"},
+        {"name": "order-book wire shape", "start_line": 284, "end_line": 288, "loc": 5, "status": "shadow-only"},
+        {"name": "bitget order-book request path and fetch", "start_line": 289, "end_line": 303, "loc": 12, "status": "remaining"},
+        {"name": "order-book normalization and depth validation", "start_line": 304, "end_line": 321, "loc": 18, "status": "shadow-only"},
+        {"name": "bitget symbols volumes and funding parsing", "start_line": 322, "end_line": 490, "loc": 152, "status": "remaining"}
+      ]
+    },
+    {
+      "path": "services/neuratrade-cli-ts/src/market-data/gateways/bybit.ts",
+      "loc": 728,
+      "slices": [
+        {"name": "bybit network and other market-data parsing", "start_line": 1, "end_line": 306, "loc": 280, "status": "remaining"},
+        {"name": "order-book wire shape", "start_line": 307, "end_line": 311, "loc": 5, "status": "shadow-only"},
+        {"name": "bybit order-book request path and fetch", "start_line": 312, "end_line": 324, "loc": 11, "status": "remaining"},
+        {"name": "order-book normalization and depth validation", "start_line": 325, "end_line": 343, "loc": 19, "status": "shadow-only"},
+        {"name": "bybit symbols volumes funding and flow parsing", "start_line": 344, "end_line": 787, "loc": 413, "status": "remaining"}
+      ]
+    },
     {"path": "services/neuratrade-cli-ts/src/market-data/gateways/index.ts", "loc": 369, "status": "remaining"},
     {"path": "services/neuratrade-cli-ts/src/market-data/repository.ts", "loc": 1081, "status": "remaining"},
     {"path": "services/neuratrade-cli-ts/src/market-data/types.ts", "loc": 106, "status": "remaining"},

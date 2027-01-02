@@ -10,6 +10,10 @@ The separate current-runtime report reads committed `HEAD`, not the working tree
 
 The isolated package in `blood/` is not part of the runtime or deploy. Run `make blood-check blood-test blood-build` using the root `.blood-version` pin. The root `.tla-blood-version` pin is for the separate model-checker workflow; this package does not fetch or build that checker.
 
+## Order-book depth parsing (shadow only)
+
+The order-book shadow port in `blood/src/orderbook.blood` covers only pure Binance, Bitget, and Bybit depth-payload parsing/normalization and shared depth-level validation. It performs no network access and is not called by the product. `make blood-orderbook-parity` checks the frozen TypeScript goldens in `fixtures/orderbook-parity/`, compares Blood output differentially against the offline TypeScript oracle, and runs a seeded malformed-payload sweep that must fail closed.
+
 ## Shadow grid replay
 
 Run `make blood-grid-parity` against `fixtures/parity/grid-parity.json`. Set
