@@ -195,9 +195,10 @@ native-ship: ## Print the box deploy recipe (set BOX_HOST; prints only)
 	@echo "scp crates/target/x86_64-unknown-linux-gnu/release/nt-cli $${BOX_HOST:?set BOX_HOST}:/opt/neuratrade/bin/nt-cli"
 	@echo "ssh $${BOX_HOST:?set BOX_HOST} 'pm2 restart nt-cli'"
 
-.PHONY: blood-check blood-test blood-build blood-parity blood-grid-parity migration-status
+.PHONY: blood-check blood-test blood-build blood-parity blood-grid-parity blood-paper-fill-parity migration-status
 
 PARITY_FIXTURES_DIR ?= fixtures/money-risk-parity
+PAPER_FILL_FUZZ_SEEDS ?= 0:100
 
 define pinned-blood
 set -eu; \
@@ -236,6 +237,12 @@ blood-parity: ## Compare the isolated Blood port to the frozen TS parity fixture
 		python3 scripts/check-blood-money-risk-parity.py -- "$$PARITY_FIXTURES_DIR" > "$$tmp/inputs"; \
 		"$$tmp/blood-parity" < "$$tmp/inputs" > "$$tmp/observed"; \
 		python3 scripts/check-blood-money-risk-parity.py --observed "$$tmp/observed" -- "$$PARITY_FIXTURES_DIR"
+
+blood-paper-fill-parity: ## Compare Blood paper fills to TS goldens and seeded differential fuzz
+	@$(pinned-blood) tmp=$$(mktemp -d); trap 'rm -rf "$$tmp"' EXIT; \
+		"$$tool" build neuratrade.paper_fill_parity.main -o "$$tmp/replay"; \
+		cd ..; \
+		python3 scripts/check-blood-paper-fill-parity.py --replay-dir "$$tmp" --fuzz-seeds "$(PAPER_FILL_FUZZ_SEEDS)"
 
 migration-status: ## Measure progress against the frozen Blood migration baseline
 	@python3 scripts/blood-migration-counter.py

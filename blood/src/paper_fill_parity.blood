@@ -1,0 +1,230 @@
+namespace neuratrade.paper_fill_parity
+
+priv fn numeric(object: std.json.Cursor, key: str) -> f64 fails { std.json.Bad } {
+    object.field(key)?.as_f64()?
+}
+
+priv fn decimal_field(object: std.json.Cursor, key: str) -> decimal.Decimal
+    fails { std.json.Bad, std.Malformed, std.Overflow, decimal.Inexact } {
+    neuratrade.paper_fills.number(numeric(object, key)?)?
+}
+
+priv fn exact_money(value: decimal.Decimal) -> neuratrade.money.Money
+    fails { std.Malformed, std.Overflow, decimal.InvalidScale, decimal.Inexact } {
+    let scaled = value.normalize().rescale_exact(6u8)?
+    let (lo, hi, negative, _) = scaled.to_parts()
+    if hi != 0u32 || lo > 9_223_372_036_854_775_807u64 { fail std.Malformed { at: 0u64 } }
+    let magnitude = lo.to_i64()
+    neuratrade.money.Money { micros: if negative { -magnitude } else { magnitude } }
+}
+
+priv fn money_field(object: std.json.Cursor, key: str) -> neuratrade.money.Money
+    fails { std.json.Bad, std.Malformed, std.Overflow, decimal.InvalidScale, decimal.Inexact } {
+    exact_money(decimal_field(object, key)?)?
+}
+
+priv fn parse_side(text: str) -> neuratrade.paper_fills.Side fails { std.Malformed } {
+    match text {
+        "long" => .Long,
+        "short" => .Short,
+        _ => fail std.Malformed { at: 0u64 },
+    }
+}
+
+priv fn parse_signal(text: Option<str>) -> neuratrade.paper_fills.Signal fails { std.Malformed } {
+    match text ?? "none" {
+        "none" => .None,
+        "hold" => .Hold,
+        "buy" => .Buy,
+        "sell" => .Sell,
+        _ => fail std.Malformed { at: 0u64 },
+    }
+}
+
+priv fn side_text(value: neuratrade.paper_fills.Side) -> str {
+    match value { .Long => "long", .Short => "short" }
+}
+
+priv fn reason_text(value: neuratrade.paper_fills.ExitReason) -> str {
+    match value {
+        .StopLoss => "stop_loss",
+        .TakeProfit => "take_profit",
+        .Signal => "signal",
+        .ScaleOut => "scale_out",
+    }
+}
+
+priv fn action_text(value: neuratrade.paper_fills.Action) -> str {
+    match value {
+        .Opened => "opened",
+        .Hold => "hold",
+        .ScaledOut => "scaled_out",
+        .Closed => "closed",
+        .Flat => "flat",
+    }
+}
+
+priv fn dec(value: decimal.Decimal) -> str { value.normalize().to_str() }
+
+priv fn encode_position(position: Option<neuratrade.paper_fills.Position>) -> str {
+    match position {
+        .Some(p) => "{\"side\":\"${side_text(p.side)}\",\"entry_price\":\"${dec(p.entry_price.decimal())}\",\"size\":\"${dec(p.size)}\",\"stop_loss\":\"${dec(p.stop_loss.decimal())}\",\"take_profit\":\"${dec(p.take_profit.decimal())}\",\"scale_out_price\":\"${dec(p.scale_out_price.decimal())}\",\"scaled_out\":${p.scaled_out}}",
+        .None => "null",
+    }
+}
+
+pub fn encode(result: neuratrade.paper_fills.Replay) -> str {
+    let events = Vec.new<str>()
+    for event in result.events {
+        let position = encode_position(event.position)
+        events.push("{\"step\":${event.step},\"action\":\"${action_text(event.action)}\",\"capital\":\"${dec(event.capital)}\",\"position\":$position}")
+    }
+    let trades = Vec.new<str>()
+    for trade in result.trades {
+        trades.push("{\"step\":${trade.step},\"side\":\"${side_text(trade.side)}\",\"entry_price\":\"${dec(trade.entry_price.decimal())}\",\"exit_price\":\"${dec(trade.exit_price.decimal())}\",\"size\":\"${dec(trade.size)}\",\"pnl\":\"${dec(trade.pnl)}\",\"pnl_pct\":\"${dec(trade.pnl_pct)}\",\"exit_reason\":\"${reason_text(trade.exit_reason)}\"}")
+    }
+    let event_rows = std.text.join(events, ",")
+    let trade_rows = std.text.join(trades, ",")
+    let final_position = encode_position(result.final_state.position)
+    "{\"events\":[$event_rows],\"trades\":[$trade_rows],\"final_state\":{\"capital\":\"${dec(result.final_state.capital)}\",\"position\":$final_position}}"
+}
+
+priv fn observe(line: str) -> str fails {
+    std.json.Bad, std.Malformed, std.Overflow, std.DivByZero,
+    decimal.Inexact, decimal.InvalidScale, neuratrade.paper_fills.InvalidInput
+} {
+    let bytes = std.bytes.of_str(line)
+    let root = std.json.Cursor.new(bytes.view_of())
+    let entry = root.field("entry")?
+    let config = neuratrade.paper_fills.Config {
+        initial_capital: decimal_field(root, "initial_capital")?,
+        fee_pct: numeric(root, "fee_pct")?,
+        scale_out_pct: numeric(root, "scale_out_pct")?,
+        hold_until_stop: root.bool_or("hold_until_stop", false)?,
+        entry: neuratrade.paper_fills.EntryFill {
+            side: parse_side(entry.field("side")?.as_str()?)?,
+            fill_price: money_field(entry, "fill_price")?,
+            fill_qty: decimal_field(entry, "fill_qty")?,
+            fee: decimal_field(entry, "fee")?,
+            stop_loss: money_field(entry, "stop_loss")?,
+            take_profit: money_field(entry, "take_profit")?,
+            scale_out_price: money_field(entry, "scale_out_price")?,
+        },
+    }
+    let raw_bars = root.field("candles")?
+    let bars = Vec.new<neuratrade.paper_fills.Bar>()
+    while raw_bars.next_elem()? is .Some(raw) {
+        let ts_ms = raw.field("ts_ms")?.as_i64()?
+        let close_fill: Option<neuratrade.paper_fills.CloseFill> = match raw.opt_field("close_fill")? {
+            .Some(fill) => .Some(neuratrade.paper_fills.CloseFill {
+                price: money_field(fill, "price")?,
+                qty: decimal_field(fill, "qty")?,
+                fee: decimal_field(fill, "fee")?,
+            }),
+            .None => .None,
+        }
+        bars.push(neuratrade.paper_fills.Bar {
+            candle: neuratrade.candles.Candle {
+                open_ts_ms: ts_ms,
+                open: money_field(raw, "open")?,
+                high: money_field(raw, "high")?,
+                low: money_field(raw, "low")?,
+                close: money_field(raw, "close")?,
+                volume_base_micros: 0,
+            },
+            signal: parse_signal(raw.opt_str("signal")?)?,
+            close_fill,
+        })
+    }
+    encode(neuratrade.paper_fills.replay(config, bars.items.slice(0u64, bars.len()))?)
+}
+
+pub fn main() -> u8 needs { std.sys.Stdio } {
+    let bytes = std.sys.Stdio.read_all_bytes(16_777_216u64) ?? return 1u8
+    let input = bytes.to_str() ?? return 1u8
+    let line_no = 0u64
+    for line in input.lines() {
+        line_no += 1u64
+        if line.is_empty() { continue }
+        let result = observe(line) ?? {
+            std.sys.Stdio.write_err_bytes("invalid paper-fill input at line $line_no\n") ?? ()
+            return 1u8
+        }
+        std.sys.Stdio.write_out("$result\n") ?? return 1u8
+    }
+    0u8
+}
+
+test "paper fill replay conserves capital across seeded scale-out and close paths" (seed: u64, mut tape: std.Tape) {
+    let entry_whole = 80u64 + tape.pick(120u64)
+    let entry_micros = entry_whole.to_i64() * 1_000_000
+    let qty = decimal.Decimal.from_u64(1u64 + tape.pick(8u64))
+    let entry_fee = decimal.Decimal.from_u64(tape.pick(20u64))
+    let stop_offset = 1u64 + tape.pick(8u64)
+    let target_offset = 1u64 + tape.pick(12u64)
+    let long = tape.pick(2u64) == 0u64
+    let entry_price = neuratrade.money.Money { micros: entry_micros }
+    let stop = neuratrade.money.Money { micros: if long { entry_micros - stop_offset.to_i64() * 1_000_000 } else { entry_micros + stop_offset.to_i64() * 1_000_000 } }
+    let target = neuratrade.money.Money { micros: if long { entry_micros + target_offset.to_i64() * 1_000_000 } else { entry_micros - target_offset.to_i64() * 1_000_000 } }
+    let scale = neuratrade.money.Money { micros: if long { entry_micros + 1_000_000 } else { entry_micros - 1_000_000 } }
+    let config = neuratrade.paper_fills.Config {
+        initial_capital: decimal.Decimal.from_u64(1_000u64 + tape.pick(10_000u64)),
+        fee_pct: tape.pick(100u64).to_f64() / 100.0,
+        scale_out_pct: 50.0,
+        hold_until_stop: false,
+        entry: neuratrade.paper_fills.EntryFill {
+            side: if long { .Long } else { .Short },
+            fill_price: entry_price,
+            fill_qty: qty,
+            fee: entry_fee,
+            stop_loss: stop,
+            take_profit: target,
+            scale_out_price: scale,
+        },
+    }
+    let bars = Vec.new<neuratrade.paper_fills.Bar>()
+    bars.push(neuratrade.paper_fills.Bar {
+        candle: neuratrade.candles.Candle { open_ts_ms: 0, open: entry_price, high: entry_price, low: entry_price, close: entry_price, volume_base_micros: 0 },
+        signal: .None,
+        close_fill: .None,
+    })
+    for i in 1u64..(2u64 + tape.pick(8u64)) {
+        let drift = tape.pick(12u64).to_i64() - 6
+        let center = neuratrade.money.Money { micros: entry_micros + drift * 1_000_000 }
+        let high = neuratrade.money.Money { micros: center.micros + 2_000_000 }
+        let low = neuratrade.money.Money { micros: center.micros - 2_000_000 }
+        bars.push(neuratrade.paper_fills.Bar {
+            candle: neuratrade.candles.Candle { open_ts_ms: i.to_i64(), open: center, high, low, close: center, volume_base_micros: 0 },
+            signal: if tape.pick(5u64) == 0u64 { if long { .Sell } else { .Buy } } else { .None },
+            close_fill: .None,
+        })
+    }
+    let result = neuratrade.paper_fills.replay(config, bars.items.slice(0u64, bars.len()))?
+    let repeated = neuratrade.paper_fills.replay(config, bars.items.slice(0u64, bars.len()))?
+    assert encode(result) == encode(repeated)
+    assert result.events.len() == bars.len()
+    assert result.events[0u64].action == .Opened
+    assert result.events[0u64].capital.cmp(config.initial_capital.checked_sub(entry_fee)?) == .Equal
+    assert result.events[result.events.len() - 1u64].capital.cmp(result.final_state.capital) == .Equal
+    let saw_close = false
+    let saw_scale_out = false
+    for event in result.events {
+        if saw_close {
+            assert event.action == .Flat && event.position is .None
+        }
+        saw_close = saw_close || event.action == .Closed
+        saw_scale_out = saw_scale_out || event.action == .ScaledOut
+    }
+    if result.final_state.position is .None {
+        assert saw_close
+    }
+    if saw_scale_out {
+        assert result.trades.len() > 0u64
+        assert result.trades[0u64].exit_reason == .ScaleOut
+        assert result.trades[0u64].size.lt(config.entry.fill_qty)
+    }
+    for trade in result.trades {
+        assert trade.size.is_positive()
+        assert !trade.exit_price.decimal().is_negative()
+    }
+}
