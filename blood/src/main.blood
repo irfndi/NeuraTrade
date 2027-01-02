@@ -13,3 +13,60 @@ pub fn main() -> u8 needs { std.sys.Stdio } {
 test "scaffold exposes the smoke message" {
     assert smoke_message() == "NeuraTrade Blood scaffold OK"
 }
+
+test "decimal cents follow integer half-away rounding" (seed: u64, mut tape: std.Tape) {
+    let amount = tape.pick(1_000_000u64)
+    let value = neuratrade.money.Money { micros: -amount.to_i64() }.decimal()
+    let rounded = (amount + 5_000u64) / 10_000u64
+    let cents = rounded % 100u64
+    let pad = if cents < 10u64 { "0" } else { "" }
+    let sign = if amount > 0u64 { "-" } else { "" }
+    assert neuratrade.money.to_fixed(value, 2u8)? == "${sign}${rounded / 100u64}.${pad}${cents}"
+    assert neuratrade.money.Money.usdt(std.i64.MAX).micros == std.i64.MAX
+    assert neuratrade.money.Money.usdt(std.i64.MIN).micros == std.i64.MIN
+    assert (neuratrade.money.Money { micros: std.i64.MIN }).render() == "-9223372036854.77"
+    assert (neuratrade.money.Money { micros: -5_000 }).render() == "-0.00"
+    let overflow = neuratrade.money.money("79228162514264337593543950336") ?? decimal.Decimal.ZERO
+    assert overflow.is_zero()
+}
+
+test "daily loss is inclusive and nonpositive day start fails closed" (seed: u64, mut tape: std.Tape) {
+    let units = tape.pick(100_000u64).to_i64() + 1
+    let start = neuratrade.money.Money { micros: units * 100 + 100_000_000 }
+    let pnl = -(start.micros / 50)
+    let w = neuratrade.risk.EquityWindow {
+        current: start,
+        peak: start,
+        day_start: start,
+        daily_realized_pnl: neuratrade.money.Money { micros: pnl },
+    }
+    let limits = neuratrade.risk.RiskLimits.live()
+    let intent = neuratrade.risk.TradeIntent { position_value: neuratrade.money.Money.ZERO }
+    assert neuratrade.risk.approve(w, intent, limits) is .Err(_)
+    assert neuratrade.risk.approve(
+        neuratrade.risk.EquityWindow { daily_realized_pnl: neuratrade.money.Money { micros: pnl + 1 }, ..w },
+        intent, limits,
+    ) is .Ok(_)
+    assert neuratrade.risk.approve(
+        neuratrade.risk.EquityWindow { day_start: neuratrade.money.Money.ZERO, ..w },
+        intent, limits,
+    ) is .Err(_)
+}
+
+test "rolling throughput retains fresh keyed fills and saturates sums" (seed: u64, mut tape: std.Tape) {
+    let duration = tape.pick(100_000u64).to_i64() + 2
+    let now = std.i64.MAX
+    let tracker = neuratrade.risk.ThroughputTracker.new()
+    tracker.record("a", now - duration, 100, 100)
+    tracker.record("a", now - duration + 1, std.i64.MAX, 1)
+    tracker.record("a", now, 1, 1)
+    tracker.record("b", now, -100, 0)
+    let window = tracker.window("a", now, duration)
+    assert window.trades == 2u64
+    assert window.gross_micros == std.i64.MAX
+    assert window.fees_micros == 2
+    assert tracker.window("a", now, 1).trades == 1u64
+    assert tracker.window("a", now, duration).trades == 1u64
+    assert tracker.window("b", now, duration).gross_micros == -100
+    assert tracker.window("missing", now, duration).trades == 0u64
+}

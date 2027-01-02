@@ -195,7 +195,9 @@ native-ship: ## Print the box deploy recipe (set BOX_HOST; prints only)
 	@echo "scp crates/target/x86_64-unknown-linux-gnu/release/nt-cli $${BOX_HOST:?set BOX_HOST}:/opt/neuratrade/bin/nt-cli"
 	@echo "ssh $${BOX_HOST:?set BOX_HOST} 'pm2 restart nt-cli'"
 
-.PHONY: blood-check blood-test blood-build migration-status
+.PHONY: blood-check blood-test blood-build blood-parity migration-status
+
+PARITY_FIXTURES_DIR ?= fixtures/money-risk-parity
 
 define pinned-blood
 set -eu; \
@@ -215,11 +217,20 @@ endef
 blood-check: ## Check the isolated Blood package with the pinned toolchain
 	@$(pinned-blood) "$$tool" check
 
-blood-test: ## Run the isolated Blood smoke test
+blood-test: ## Run the isolated Blood smoke test and seeded properties
 	@$(pinned-blood) "$$tool" test
 
 blood-build: ## Build and smoke-run the isolated Blood scaffold
 	@$(pinned-blood) "$$tool" build neuratrade.main -o ./neuratrade-blood && ./neuratrade-blood
+
+blood-parity: override export PARITY_FIXTURES_DIR := $(value PARITY_FIXTURES_DIR)
+blood-parity: ## Compare the isolated Blood port to the frozen TS parity fixtures
+	@$(pinned-blood) tmp=$$(mktemp -d); trap 'rm -rf "$$tmp"' EXIT; \
+		"$$tool" build neuratrade.parity.main -o "$$tmp/blood-parity"; \
+		cd ..; \
+		python3 scripts/check-blood-money-risk-parity.py -- "$$PARITY_FIXTURES_DIR" > "$$tmp/inputs"; \
+		"$$tmp/blood-parity" < "$$tmp/inputs" > "$$tmp/observed"; \
+		python3 scripts/check-blood-money-risk-parity.py --observed "$$tmp/observed" -- "$$PARITY_FIXTURES_DIR"
 
 migration-status: ## Measure progress against the frozen Blood migration baseline
 	@python3 scripts/blood-migration-counter.py

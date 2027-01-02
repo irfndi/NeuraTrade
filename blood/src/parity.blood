@@ -1,0 +1,137 @@
+namespace neuratrade.parity
+
+priv fn i64_field(text: str) -> i64 fails { std.Malformed, std.Overflow } {
+    std.num.parse_i64(text)?
+}
+
+priv fn micros(text: str) -> neuratrade.money.Money fails { std.Malformed, std.Overflow } {
+    neuratrade.money.Money { micros: i64_field(text)? }
+}
+
+priv fn optional_i64(text: str) -> Option<i64> fails { std.Malformed, std.Overflow } {
+    if text == "-" { .None } else { .Some(i64_field(text)?) }
+}
+
+priv fn list(text: str) -> Vec<str> {
+    if text == "-" { [] } else { text.split("+") }
+}
+
+priv fn exact_micros(value: decimal.Decimal) -> str fails { std.Overflow, std.Malformed, decimal.InvalidScale, decimal.Inexact } {
+    let digits = neuratrade.money.to_fixed(value, 6u8)?.replace(".", "")
+    neuratrade.money.money(digits)?.normalize().to_str()
+}
+
+priv fn observe_money(input: str) -> str fails { std.Overflow, std.Malformed, decimal.InvalidScale, decimal.Inexact } {
+    let parts = input.split(":")
+    let value = if input == "null" || input == "undefined" {
+        neuratrade.money.money_or_zero(.None)?
+    } else {
+        if parts.len() != 2u64 { fail std.Malformed { at: 0u64 } }
+        match parts[0u64] {
+            "whole" => neuratrade.money.money(parts[1u64])?,
+            "micros" => micros(parts[1u64])?.decimal(),
+            _ => fail std.Malformed { at: 0u64 },
+        }
+    }
+    let exact = exact_micros(value)?
+    let rendered = neuratrade.money.to_fixed(value, 2u8)?
+    let number = neuratrade.money.to_number(value)?
+    let roundtrip = exact_micros(decimal.Decimal.from_f64(number)?)?
+    "${exact}|${rendered}|${roundtrip}"
+}
+
+priv fn observe_candles(input: str) -> str fails { std.Malformed, std.Overflow } {
+    let candles = Vec.new<neuratrade.candles.Candle>()
+    if input != "-" {
+        for row in input.split(";") {
+            let fields = row.split(":")
+            if fields.len() != 6u64 { fail std.Malformed { at: 0u64 } }
+            candles.push(neuratrade.candles.Candle {
+                open_ts_ms: i64_field(fields[0u64])?,
+                open: micros(fields[1u64])?,
+                high: micros(fields[2u64])?,
+                low: micros(fields[3u64])?,
+                close: micros(fields[4u64])?,
+                volume_base_micros: i64_field(fields[5u64])?,
+            })
+        }
+    }
+    let panel = neuratrade.candles.Panel.new(move candles)
+    let closes = Vec.new<str>()
+    for close in panel.closes() { closes.push(neuratrade.candles.ts_roundtrip_micros(close).to_str()) }
+    let latest = match panel.latest_close() {
+        .Some(close) => neuratrade.candles.ts_roundtrip_micros(close).to_str(),
+        .None => "-",
+    }
+    "${panel.len()}|${panel.is_empty()}|${latest}|${std.text.join(closes, ",")}"
+}
+
+priv fn observe_risk(input: str) -> str fails { std.Malformed, std.Overflow } {
+    let f = input.split(",")
+    if f.len() != 27u64 { fail std.Malformed { at: 0u64 } }
+    let equity = neuratrade.risk.EquityWindow {
+        current: micros(f[0u64])?,
+        peak: micros(f[1u64])?,
+        day_start: micros(f[2u64])?,
+        daily_realized_pnl: micros(f[3u64])?,
+    }
+    let intent = neuratrade.risk.TradeIntent {
+        position_value: micros(f[4u64])?,
+        notional_value: .Some(micros(f[5u64])?),
+        min_orderable: .Some(micros(f[6u64])?),
+        leverage: optional_i64(f[7u64])?,
+        is_live: f[8u64] == "1",
+        trades_today: std.num.parse_u64(f[9u64])?,
+        symbol: f[10u64].clone(),
+        product_type: if f[11u64] == "-" { .None } else { .Some(f[11u64].clone()) },
+    }
+    let window = neuratrade.risk.ThroughputWindow {
+        trades: std.num.parse_u64(f[12u64])?,
+        gross_micros: i64_field(f[13u64])?,
+        fees_micros: i64_field(f[14u64])?,
+    }
+    let caps = neuratrade.risk.RiskLimits {
+        min_capital: micros(f[15u64])?,
+        max_position_size_pct: i64_field(f[16u64])?,
+        max_notional_pct: .Some(i64_field(f[17u64])?),
+        max_drawdown_pct: i64_field(f[18u64])?,
+        max_daily_loss_pct: i64_field(f[19u64])?,
+        live_trading_enabled: f[20u64] == "1",
+        max_trades_per_day: std.num.parse_u64(f[21u64])?,
+        allowed_symbols: list(f[22u64]),
+        allowed_product_types: list(f[23u64]),
+        max_leverage: optional_i64(f[24u64])?,
+    }
+    let throughput = neuratrade.risk.ThroughputLimits {
+        max_trades_per_window: .Some(std.num.parse_u64(f[25u64])?),
+        max_fee_share_bp: .Some(i64_field(f[26u64])?),
+    }
+    match neuratrade.risk.approve_full(equity, intent, caps, window, throughput) {
+        .Ok(_) => "allow||",
+        .Err(details) => "deny|${std.text.join(details, ";")}|",
+    }
+}
+
+priv fn observe(line: str) -> str fails { std.Malformed, std.Overflow, decimal.InvalidScale, decimal.Inexact } {
+    let parts = line.split("\t")
+    if parts.len() != 2u64 { fail std.Malformed { at: 0u64 } }
+    match parts[0u64] {
+        "money" => observe_money(parts[1u64])?,
+        "candles" => observe_candles(parts[1u64])?,
+        "risk" => observe_risk(parts[1u64])?,
+        _ => fail std.Malformed { at: 0u64 },
+    }
+}
+
+pub fn main() -> u8 needs { std.sys.Stdio } {
+    let text = std.sys.Stdio.read_all_bytes(16_777_216u64) ?? return 1u8
+    let input = text.to_str() ?? return 1u8
+    let output = ""
+    for line in input.lines() {
+        if line.is_empty() { continue }
+        let value = observe(line) ?? return 1u8
+        output.push("$value\n")
+    }
+    std.sys.Stdio.write_out(output) ?? return 1u8
+    0u8
+}

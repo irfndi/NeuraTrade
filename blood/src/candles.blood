@@ -1,0 +1,38 @@
+namespace neuratrade.candles
+
+@derive(Copy)
+pub struct Candle {
+    open_ts_ms: i64,
+    open: neuratrade.money.Money,
+    high: neuratrade.money.Money,
+    low: neuratrade.money.Money,
+    close: neuratrade.money.Money,
+    volume_base_micros: i64,
+}
+
+pub struct Panel { priv candles: Vec<Candle> }
+
+pub fn Panel.new(move candles: Vec<Candle>) -> Panel {
+    std.sort.sort_by_key(mut candles.items.slice_mut(0u64, candles.len()), { c => c.open_ts_ms })
+    Panel { candles: move candles }
+}
+
+pub fn Panel.len(panel: Panel) -> u64 { panel.candles.len() }
+pub fn Panel.is_empty(panel: Panel) -> bool { panel.candles.is_empty() }
+
+pub fn Panel.latest_close(panel: Panel) -> Option<neuratrade.money.Money> {
+    if panel.is_empty() { .None } else { .Some(panel.candles[panel.len() - 1u64].close) }
+}
+
+pub fn Panel.closes(panel: Panel) -> Vec<neuratrade.money.Money> {
+    let closes = Vec.new<neuratrade.money.Money>()
+    for candle in panel.candles { closes.push(candle.close) }
+    closes
+}
+
+pub fn ts_roundtrip_micros(value: neuratrade.money.Money) -> decimal.Decimal {
+    let price = value.micros.to_f64() / 1_000_000.0
+    let rounded = (price * 1_000_000.0).round()
+    let magnitude = decimal.Decimal.from_u64(rounded.abs().to_u64())
+    if rounded < 0.0 { magnitude.neg() } else { magnitude }
+}

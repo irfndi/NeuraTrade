@@ -3,4 +3,5 @@ Package {
     version: "0.1.0"
     entry: "neuratrade.main"
     src: "src"
+    deps: [Dep { name: "decimal", source: .Blood }]
 }
