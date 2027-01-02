@@ -10,6 +10,10 @@ The separate current-runtime report reads committed `HEAD`, not the working tree
 
 The isolated package in `blood/` is not yet authoritative for any runtime slice. The bridge shared library is cutover infrastructure exercised only by test-only parity and smoke checks. Production command paths do not call it, the production runtime image neither copies the library nor sets bridge environment variables, bridge construction requires `NEURATRADE_BLOOD_BRIDGE_ENABLE=1`, and `scripts/check-blood-import-boundary.py` is enforced in CI. Only the separate bridge-smoke image receives the library and explicit test-only opt-in. The production boundary is the function-specific Blood C ABI loaded through `bun:ffi`; this covers Bun/native Linux packaging only. Cloudflare Workers cannot load `bun:ffi` or the Linux ELF library, so worker paths that import the TypeScript indicators and symbol statistics remain on the pure TypeScript implementations until a separate wasm32 bridge is designed and built. The packaged Linux artifact is built through the `.zig-version`-pinned hermetic `zig cc` driver (`scripts/zig/blood-cc-zig.sh`), while `scripts/install-blood-toolchain.sh` and `scripts/blood-toolchain-pins.txt` pin the Blood release archive hashes. Run `make blood-check blood-test blood-build` using the root `.blood-version` pin. The root `.tla-blood-version` pin is for the separate model-checker workflow; this package does not fetch or build that checker.
 
+## Order-book depth parsing (shadow only)
+
+The order-book shadow port in `blood/src/orderbook.blood` covers only pure Binance, Bitget, and Bybit depth-payload parsing/normalization and shared depth-level validation. It performs no network access and is not called by the product. `make blood-orderbook-parity` checks the frozen TypeScript goldens in `fixtures/orderbook-parity/`, compares Blood output differentially against the offline TypeScript oracle, and runs a seeded malformed-payload sweep that must fail closed.
+
 ## Shadow grid replay
 
 Run `make blood-grid-parity` against `fixtures/parity/grid-parity.json`. Set
