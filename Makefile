@@ -196,7 +196,7 @@ native-ship: ## Print the box deploy recipe (set BOX_HOST; prints only)
 	@echo "scp crates/target/x86_64-unknown-linux-gnu/release/nt-cli $${BOX_HOST:?set BOX_HOST}:/opt/neuratrade/bin/nt-cli"
 	@echo "ssh $${BOX_HOST:?set BOX_HOST} 'pm2 restart nt-cli'"
 
-.PHONY: blood-check blood-test blood-build blood-bridge-build blood-bridge-subprocess-build blood-bridge-check-binary blood-bridge-import-boundary blood-bridge-parity blood-bridge-bench blood-bridge-package blood-grid-parity blood-parity blood-indicators-parity migration-status parity-typecheck scalping-signal-fixtures
+.PHONY: blood-check blood-test blood-build blood-bridge-build blood-bridge-subprocess-build blood-bridge-check-binary blood-bridge-import-boundary blood-bridge-parity blood-bridge-bench blood-bridge-package blood-grid-parity blood-parity blood-indicators-parity blood-ladder-parity migration-status parity-typecheck scalping-signal-fixtures
 
 PARITY_FIXTURES_DIR ?= fixtures/money-risk-parity
 
@@ -230,6 +230,11 @@ blood-grid-parity: ## Check isolated Blood grid replay against TypeScript grid f
 	@$(pinned-blood) tmp=$$(mktemp -d); trap 'rm -rf "$$tmp"' EXIT; \
 		"$$tool" build neuratrade.grid_parity.main -o "$$tmp/replay"; \
 		cd ..; python3 scripts/check-blood-grid-parity.py --replay-dir "$$tmp" $(GRID_PARITY_ARGS)
+
+blood-ladder-parity: ## Check isolated Blood ladder replay against TypeScript ladder fixtures
+	@$(pinned-blood) tmp=$$(mktemp -d); trap 'rm -rf "$$tmp"' EXIT; \
+		"$$tool" build neuratrade.ladder_parity.main -o "$$tmp/replay"; \
+		cd ..; python3 scripts/check-blood-ladder-parity.py --replay-dir "$$tmp" $(LADDER_PARITY_ARGS)
 
 blood-parity: override export PARITY_FIXTURES_DIR := $(value PARITY_FIXTURES_DIR)
 blood-parity: ## Compare the isolated Blood port to the frozen TS parity fixtures

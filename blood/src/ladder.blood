@@ -1,0 +1,688 @@
+namespace neuratrade.ladder
+
+pub struct InvalidInput {}
+
+@derive(Copy)
+pub struct Candle {
+    ts_ms: i64,
+    open: f64,
+    high: f64,
+    low: f64,
+    close: f64,
+    volume: f64,
+}
+
+@derive(Copy)
+pub struct Config {
+    step_bp: f64,
+    grid_max_grids: u64,
+    grid_pause_after_loss_bars: u64,
+    rungs: u64,
+    target_ratio_x100: f64,
+    only_with_trend: bool,
+    chop_gate_adx: f64,
+    max_hold_bars: u64,
+    stop_ratio_x100: f64,
+    conservative_intrabar: bool,
+    max_drawdown_pct: f64,
+    slippage_bps: f64,
+}
+
+@derive(Copy)
+pub struct Sizing {
+    max_position_pct: f64,
+    leverage: f64,
+    max_leverage: f64,
+    fully_dynamic: bool,
+    maker_fee_bp: f64,
+    taker_fee_bp: f64,
+    entry_cross_bps: f64,
+}
+
+@derive(Copy, Eq)
+pub enum Side { Long, Short }
+
+@derive(Copy, Eq)
+pub enum Reason { Target, Stop, Liquidation, MaxHold }
+
+@derive(Copy)
+pub struct Rung {
+    rung: u64,
+    side: Side,
+    level: f64,
+    step: f64,
+    filled: bool,
+    entry_price: f64,
+    entry_bar: u64,
+    entry_ts_ms: i64,
+    qty: decimal.Decimal,
+    position_fraction: f64,
+}
+
+@derive(Copy)
+pub struct Fill {
+    ts_ms: i64,
+    side: Side,
+    rung: u64,
+    level: f64,
+    price: f64,
+    qty: decimal.Decimal,
+}
+
+@derive(Copy)
+pub struct Close {
+    entry_ts_ms: i64,
+    ts_ms: i64,
+    side: Side,
+    rung: u64,
+    reason: Reason,
+    entry_price: f64,
+    exit_price: f64,
+    qty: decimal.Decimal,
+    capital_before: decimal.Decimal,
+    capital_after: decimal.Decimal,
+    realized_pnl: decimal.Decimal,
+    fee: decimal.Decimal,
+}
+
+@derive(Copy)
+pub struct BarState {
+    ts_ms: i64,
+    capital: decimal.Decimal,
+    peak_capital: decimal.Decimal,
+    paused: u64,
+}
+
+@derive(Copy)
+pub struct Book {
+    capital: decimal.Decimal,
+    peak: decimal.Decimal,
+    wins: u64,
+    losses: u64,
+    paused: u64,
+    pause_elapsed: u64,
+    provisional_paused: u64,
+}
+
+pub struct WorkingState {
+    book: Book,
+    long_rungs: Vec<Rung>,
+    short_rungs: Vec<Rung>,
+    long_base: f64,
+    short_base: f64,
+}
+
+pub struct BarEvents { fills: Vec<Fill>, closes: Vec<Close> }
+
+pub struct Replay {
+    fills: Vec<Fill>,
+    ledger: Vec<Close>,
+    bar_state: Vec<BarState>,
+    state: WorkingState,
+}
+
+// Decimal.js rounds every operation to 20 significant digits using half-away-from-zero.
+// These helpers mirror that arithmetic envelope over Blood's exact Decimal.
+priv fn scale_for(value: decimal.Decimal) -> u8 {
+    let (lo, hi, _, dp) = value.to_parts()
+    let top = hi.to_u64()
+    let middle = lo >> 32u64
+    let bottom = lo & 0xffff_ffffu64
+    let digits = 1i64
+    while top > 0u64 || middle > 0u64 || bottom >= 10u64 {
+        let upper = ((top % 10u64) << 32u64) + middle
+        let lower = ((upper % 10u64) << 32u64) + bottom
+        top = top / 10u64
+        middle = upper / 10u64
+        bottom = lower / 10u64
+        digits += 1
+    }
+    let places = 20 + dp.to_i64() - digits
+    if places < 0 { 0u8 } else if places > 28 { 28u8 } else { places.to_u8() }
+}
+
+priv fn add(a: decimal.Decimal, b: decimal.Decimal) -> decimal.Decimal fails { std.Overflow } {
+    let rough = a.checked_add(b, .TowardZero)?
+    rough.round_dp(scale_for(rough), .HalfAwayFromZero)?
+}
+
+priv fn sub(a: decimal.Decimal, b: decimal.Decimal) -> decimal.Decimal fails { std.Overflow } {
+    add(a, b.neg())?
+}
+
+priv fn mul(a: decimal.Decimal, b: decimal.Decimal) -> decimal.Decimal fails { std.Overflow, decimal.InvalidScale } {
+    let rough = a.checked_mul(b, .TowardZero)?
+    a.mul_rounded(b, scale_for(rough), .HalfAwayFromZero)?
+}
+
+priv fn div(a: decimal.Decimal, b: decimal.Decimal) -> decimal.Decimal fails { std.DivByZero, std.Overflow, decimal.InvalidScale } {
+    let rough = a.checked_div(b, .TowardZero)?
+    a.div_rounded(b, scale_for(rough), .HalfAwayFromZero)?
+}
+
+// JavaScript hands Decimal.js numbers, not decimal text. Formatting the binary64
+// first preserves the exact numeric value the TS engine constructs.
+pub fn number(value: f64) -> decimal.Decimal fails { std.Malformed, std.Overflow, decimal.Inexact } {
+    let text = ""
+    std.text.push_f64_shortest(mut text, value)
+    decimal.Decimal.parse_exact(text)?
+}
+
+priv fn decimal_u64(value: u64) -> decimal.Decimal {
+    decimal.Decimal.from_u64(value)
+}
+
+priv fn rung_count(config: Config) -> u64 {
+    if config.rungs == 0u64 { 1u64 } else { config.rungs }
+}
+
+priv fn position_fraction(sizing: Sizing) -> f64 {
+    let raw = sizing.max_position_pct / 100.0
+    if raw < 0.0 { 0.0 } else if raw > 1.0 { 1.0 } else { raw }
+}
+
+priv fn decimal_number8(value: decimal.Decimal) -> f64 fails { std.Overflow } {
+    value.round_dp(8u8, .HalfAwayFromZero)?.to_f64()
+}
+
+priv fn account_scaled_leverage_cap(capital: decimal.Decimal, per_position_budget: f64, configured_max: f64) -> f64 fails { std.Overflow } {
+    let floored = std.f64.floor(configured_max)
+    let cap = if std.f64.is_nan(floored) || floored < 1.0 { 1.0 } else { floored }
+    let budget_frac = if per_position_budget < 0.0 { 0.0 } else if per_position_budget > 1.0 { 1.0 } else { per_position_budget }
+    if !capital.is_positive() { return 1.0 }
+    let dollar = decimal_number8(capital)?
+    let size_cap = if dollar < 500.0 { 10.0 } else if dollar < 5000.0 { 25.0 } else if dollar < 25000.0 { 50.0 } else { 150.0 }
+    let budget_factor = if budget_frac <= 0.1 { 1.0 } else if budget_frac <= 0.25 { 0.75 } else { 0.5 }
+    let effective = std.f64.floor(size_cap * budget_factor)
+    let bounded = if cap < effective { cap } else { effective }
+    if bounded < 1.0 || std.f64.is_nan(bounded) { 1.0 } else { bounded }
+}
+
+priv fn dynamic_leverage(raw_notional: decimal.Decimal, per_rung_allocation: decimal.Decimal, requested_leverage: f64, max_leverage: f64, fully_dynamic: bool) -> f64
+    fails { std.Overflow, std.DivByZero, decimal.InvalidScale } {
+    let cap = if max_leverage < 1.0 { 1.0 } else { max_leverage }
+    if fully_dynamic { return if cap < 1.0 { 1.0 } else { cap } }
+    let requested = if requested_leverage < 1.0 { 1.0 } else { requested_leverage }
+    if !per_rung_allocation.is_positive() || !raw_notional.is_positive() { return requested }
+    let needed = div(raw_notional, per_rung_allocation)?.to_f64()
+    let lifted = std.f64.max(requested, std.f64.ceil(needed))
+    let leverage = std.f64.min(cap, lifted)
+    if leverage >= 1.0 { leverage } else { 1.0 }
+}
+
+priv fn ladder_rung_size(capital: decimal.Decimal, config: Config, sizing: Sizing) -> decimal.Decimal
+    fails { std.Overflow, std.DivByZero, decimal.InvalidScale, std.Malformed, decimal.Inexact } {
+    let fraction = number(position_fraction(sizing))?
+    let allocated = mul(capital, fraction)?
+    div(allocated, decimal_u64(rung_count(config)))?
+}
+
+@derive(Copy)
+priv struct RungQty { qty: decimal.Decimal, leverage: f64 }
+
+// The fixture replay has no venue contract specs, so this is the specs-absent
+// TS branch exactly: no orderable-step raise and no margin floor skip.
+priv fn ladder_rung_qty(capital: decimal.Decimal, config: Config, sizing: Sizing, fill_price: decimal.Decimal) -> RungQty
+    fails { std.Overflow, std.DivByZero, decimal.InvalidScale, std.Malformed, decimal.Inexact } {
+    let fallback_leverage = if sizing.leverage < 1.0 { 1.0 } else { sizing.leverage }
+    let per_rung = ladder_rung_size(capital, config, sizing)?
+    if !per_rung.is_positive() {
+        return RungQty { qty: decimal.Decimal.ZERO, leverage: fallback_leverage }
+    }
+    if !fill_price.is_positive() {
+        return RungQty { qty: decimal.Decimal.ZERO, leverage: fallback_leverage }
+    }
+    let configured_max = if sizing.max_leverage < 1.0 { 1.0 } else { sizing.max_leverage }
+    let max_leverage = account_scaled_leverage_cap(capital, sizing.max_position_pct / 100.0, configured_max)?
+    let raw = div(per_rung, fill_price)?
+    let raw_notional = mul(raw, fill_price)?
+    let leverage = dynamic_leverage(raw_notional, per_rung, sizing.leverage, max_leverage, sizing.fully_dynamic)?
+    RungQty { qty: decimal.Decimal.max(decimal.Decimal.ZERO, raw), leverage }
+}
+
+priv fn display_qty(qty: decimal.Decimal) -> decimal.Decimal fails { std.Overflow } {
+    qty.round_dp(8u8, .HalfAwayFromZero)?
+}
+
+priv fn build_side_rungs(side: Side, base: f64, step: f64, count: u64) -> Vec<Rung> {
+    let out = Vec.with_capacity<Rung>(count)
+    for index in 1u64..(count + 1u64) {
+        let offset = index.to_f64() * step
+        out.push(Rung {
+            rung: index,
+            side,
+            level: if side == .Long { base - offset } else { base + offset },
+            step,
+            filled: false,
+            entry_price: 0.0,
+            entry_bar: 0u64,
+            entry_ts_ms: 0,
+            qty: decimal.Decimal.ZERO,
+            position_fraction: 0.0,
+        })
+    }
+    move out
+}
+
+priv fn replace_rungs(mut rungs: Vec<Rung>, replacement: [Rung]) {
+    rungs.clear()
+    for rung in replacement { rungs.push(rung) }
+}
+
+priv fn has_filled(rungs: [Rung]) -> bool {
+    for rung in rungs {
+        if rung.filled { return true }
+    }
+    false
+}
+
+priv fn account_drawdown_breached(book: Book, config: Config) -> bool
+    fails { std.Overflow, std.DivByZero, decimal.InvalidScale, std.Malformed, decimal.Inexact } {
+    let cap = config.max_drawdown_pct
+    if cap <= 0.0 || cap >= 100.0 { return false }
+    if !book.peak.is_positive() { return false }
+    let drop = div(sub(book.peak, book.capital)? , book.peak)?
+    let pct = mul(drop, decimal.Decimal.from_i64(100))?
+    pct.ge(number(cap)?)
+}
+
+@derive(Copy)
+priv struct BarContext {
+    candle: Candle,
+    bar_index: u64,
+    step: f64,
+    slippage: f64,
+    rung_count: u64,
+    target_ratio: f64,
+    leverage: f64,
+    max_hold_bars: u64,
+    milliseconds_per_bar: u64,
+    trend: f64,
+    chop_gate_active: bool,
+    entries_blocked: bool,
+}
+
+priv fn make_context(candle: Candle, bar_index: u64, config: Config, sizing: Sizing, adx: f64, milliseconds_per_bar: u64, entries_blocked: bool) -> BarContext {
+    let grid_step_pct = config.step_bp / 100.0
+    let raw_target = config.target_ratio_x100 / 100.0
+    BarContext {
+        candle,
+        bar_index,
+        step: candle.open * (grid_step_pct / 100.0),
+        slippage: 1.0 + config.slippage_bps / 10_000.0,
+        rung_count: rung_count(config),
+        target_ratio: if raw_target < 0.001 { 0.001 } else { raw_target },
+        leverage: if sizing.leverage < 1.0 { 1.0 } else { sizing.leverage },
+        max_hold_bars: config.max_hold_bars,
+        milliseconds_per_bar,
+        trend: std.f64.NAN,
+        chop_gate_active: config.chop_gate_adx > 0.0 && adx >= config.chop_gate_adx,
+        entries_blocked,
+    }
+}
+
+priv fn seed_side(book: Book, mut rungs: Vec<Rung>, base: f64, side: Side, ctx: BarContext, config: Config) -> f64
+    fails { std.Overflow, std.DivByZero, decimal.InvalidScale, std.Malformed, decimal.Inexact } {
+    if ctx.entries_blocked { return base }
+    if has_filled(rungs.items.slice(0u64, rungs.len())) { return base }
+    if rungs.len() > 0u64 { return base }
+    let close = ctx.candle.close
+    let trend_allows = !config.only_with_trend ||
+        (!std.f64.is_nan(ctx.trend) && if side == .Long { close > ctx.trend } else { close < ctx.trend })
+    let allowed = !(account_drawdown_breached(book, config)?) && !ctx.chop_gate_active && trend_allows
+    if !allowed {
+        rungs.clear()
+        return 0.0
+    }
+    let built = build_side_rungs(side, ctx.candle.open, ctx.step, ctx.rung_count)
+    replace_rungs(mut rungs, built.items.slice(0u64, built.len()))
+    ctx.candle.open
+}
+
+priv fn side_level_touched(side: Side, candle: Candle, level: f64) -> bool {
+    if side == .Long { candle.low <= level } else { candle.high >= level }
+}
+
+priv fn fill_side(book: Book, mut rungs: Vec<Rung>, side: Side, ctx: BarContext, config: Config, sizing: Sizing, mut fills: Vec<Fill>)
+    fails { std.Overflow, std.DivByZero, decimal.InvalidScale, std.Malformed, decimal.Inexact } {
+    for index in 0u64..rungs.len() {
+        let rung = rungs[index]
+        if rung.filled { continue }
+        let previous_filled = index == 0u64 || rungs[index - 1u64].filled
+        if !previous_filled || !side_level_touched(side, ctx.candle, rung.level) { continue }
+        let fill_price = if side == .Long { rung.level * ctx.slippage } else { rung.level / ctx.slippage }
+        let sized = ladder_rung_qty(book.capital, config, sizing, number(fill_price)?)?
+        if !sized.qty.is_positive() { continue }
+        let fraction = position_fraction(sizing)
+        rungs[index] = Rung {
+            filled: true,
+            entry_price: fill_price,
+            entry_bar: ctx.bar_index,
+            entry_ts_ms: ctx.candle.ts_ms,
+            qty: sized.qty,
+            position_fraction: fraction,
+            ..rung
+        }
+        fills.push(Fill {
+            ts_ms: ctx.candle.ts_ms,
+            side,
+            rung: rung.rung,
+            level: rung.level,
+            price: fill_price,
+            qty: display_qty(sized.qty)?,
+        })
+    }
+}
+
+priv fn close_rung(mut book: Book, rung: Rung, exit_price: f64, reason: Reason, config: Config, sizing: Sizing, closed_ts_ms: i64) -> Close
+    fails { std.Overflow, std.DivByZero, decimal.InvalidScale, std.Malformed, decimal.Inexact } {
+    let leverage = if sizing.leverage < 1.0 { 1.0 } else { sizing.leverage }
+    let n = rung_count(config).to_f64()
+    let size_per_rung = rung.position_fraction / n
+    let maker_fee = (sizing.maker_fee_bp / 100.0) / 100.0
+    let taker_fee = (sizing.taker_fee_bp / 100.0) / 100.0
+    let cross_fee = (if sizing.entry_cross_bps > 0.0 { sizing.entry_cross_bps } else { 0.0 }) / 10_000.0
+    let target_fee = maker_fee * 2.0 + cross_fee
+    let stop_fee = maker_fee + taker_fee + cross_fee
+    let fee_rate = if reason == .Target { target_fee } else { stop_fee }
+    let price_pnl = if rung.side == .Long {
+        (exit_price - rung.entry_price) / rung.entry_price
+    } else {
+        (rung.entry_price - exit_price) / rung.entry_price
+    }
+    let net = price_pnl - fee_rate
+    let leveraged_return = if reason == .Liquidation { -1.0 } else { net * leverage }
+    let equity_return = if reason == .Liquidation { -size_per_rung } else { size_per_rung * leveraged_return }
+    let before = book.capital
+    let factor = number(1.0 + equity_return)?
+    let multiplied = mul(before, factor)?
+    let after = if multiplied.is_negative() { decimal.Decimal.ZERO } else { multiplied }
+    book.capital = after
+    if book.peak.lt(after) { book.peak = after }
+    if reason == .Liquidation || net < 0.0 { book.losses += 1u64 } else { book.wins += 1u64 }
+    let pnl = sub(after, before)?
+    let fee_bps = if reason == .Liquidation {
+        0.0
+    } else {
+        sizing.maker_fee_bp + (if reason == .Target { sizing.maker_fee_bp } else { sizing.taker_fee_bp }) + sizing.entry_cross_bps
+    }
+    let fee = div(
+        mul(mul(mul(before, number(sizing.max_position_pct)?)?, number(sizing.leverage)?)?, number(fee_bps)?)?,
+        decimal_u64(config.rungs * 1_000_000u64),
+    )?
+    Close {
+        entry_ts_ms: rung.entry_ts_ms,
+        ts_ms: closed_ts_ms,
+        side: rung.side,
+        rung: rung.rung,
+        reason,
+        entry_price: rung.entry_price,
+        exit_price,
+        qty: rung.qty,
+        capital_before: before,
+        capital_after: after,
+        realized_pnl: pnl,
+        fee,
+    }
+}
+
+priv fn side_exit_price(side: Side, price: f64, slippage_bps: f64) -> f64 {
+    if side == .Long { price * (1.0 - slippage_bps / 10_000.0) } else { price * (1.0 + slippage_bps / 10_000.0) }
+}
+
+priv fn liquidation_price(side: Side, entry_price: f64, leverage: f64) -> f64 {
+    let lev = if leverage < 1.0 { 1.0 } else { leverage }
+    if lev <= 1.0 { return 0.0 }
+    let raw_move = 1.0 / lev
+    let adverse = if raw_move < 0.01 { 0.01 } else { raw_move }
+    if side == .Long { entry_price * (1.0 - adverse) } else { entry_price * (1.0 + adverse) }
+}
+
+priv fn side_liquidation_level(side: Side, filled: [Rung], leverage: f64) -> f64 {
+    let found = false
+    let level = 0.0
+    for rung in filled {
+        let candidate = liquidation_price(side, rung.entry_price, leverage)
+        if candidate > 0.0 {
+            if !found {
+                level = candidate
+                found = true
+            } else if side == .Long {
+                if candidate > level { level = candidate }
+            } else if candidate < level {
+                level = candidate
+            }
+        }
+    }
+    if found { level } else { 0.0 }
+}
+
+priv fn side_stop_boundary(side: Side, filled: [Rung], base: f64, ctx: BarContext, config: Config) -> f64 {
+    let stop_ratio = config.stop_ratio_x100 / 100.0
+    let entry_step = if filled[0u64].step > 0.0 { filled[0u64].step } else { ctx.step }
+    if stop_ratio > 0.0 {
+        let nearest = filled[0u64].entry_price
+        for rung in filled {
+            if side == .Long {
+                if rung.entry_price > nearest { nearest = rung.entry_price }
+            } else if rung.entry_price < nearest {
+                nearest = rung.entry_price
+            }
+        }
+        if side == .Long { nearest - entry_step * stop_ratio } else { nearest + entry_step * stop_ratio }
+    } else {
+        let distance = entry_step * (ctx.rung_count + config.grid_max_grids).to_f64()
+        if side == .Long { base - distance } else { base + distance }
+    }
+}
+
+@derive(Copy)
+priv struct RiskExit { price: f64, reason: Reason, pause_after_loss: bool }
+
+priv fn resolve_risk_exit(book: Book, side: Side, filled: [Rung], base: f64, ctx: BarContext, config: Config) -> Option<RiskExit>
+    fails { std.Overflow, std.DivByZero, decimal.InvalidScale, std.Malformed, decimal.Inexact } {
+    let liquidation = side_liquidation_level(side, filled, ctx.leverage)
+    if liquidation > 0.0 && side_level_touched(side, ctx.candle, liquidation) {
+        return .Some(RiskExit {
+            price: side_exit_price(side, liquidation, config.slippage_bps),
+            reason: .Liquidation,
+            pause_after_loss: true,
+        })
+    }
+    let boundary = side_stop_boundary(side, filled, base, ctx, config)
+    if side_level_touched(side, ctx.candle, boundary) {
+        return .Some(RiskExit {
+            price: side_exit_price(side, boundary, config.slippage_bps),
+            reason: .Stop,
+            pause_after_loss: true,
+        })
+    }
+    if account_drawdown_breached(book, config)? {
+        return .Some(RiskExit {
+            price: side_exit_price(side, ctx.candle.close, config.slippage_bps),
+            reason: .Stop,
+            pause_after_loss: false,
+        })
+    }
+    .None
+}
+
+priv fn apply_risk_exit(mut book: Book, mut rungs: Vec<Rung>, filled: [Rung], exit: RiskExit, ctx: BarContext, config: Config, sizing: Sizing, mut closes: Vec<Close>)
+    fails { std.Overflow, std.DivByZero, decimal.InvalidScale, std.Malformed, decimal.Inexact } {
+    let any_loss = false
+    for rung in filled {
+        let close = close_rung(mut book, rung, exit.price, exit.reason, config, sizing, ctx.candle.ts_ms)?
+        if close.realized_pnl.is_negative() { any_loss = true }
+        closes.push(close)
+    }
+    if exit.pause_after_loss && config.grid_pause_after_loss_bars > 0u64 && any_loss {
+        book.paused = config.grid_pause_after_loss_bars
+    }
+    rungs.clear()
+}
+
+priv fn entered_on_current_bar(rung: Rung, current_ts_ms: i64, current_bar: u64) -> bool {
+    if rung.entry_ts_ms > 0 { rung.entry_ts_ms >= current_ts_ms } else { rung.entry_bar >= current_bar }
+}
+
+priv fn close_targets(mut book: Book, mut rungs: Vec<Rung>, side: Side, base: f64, ctx: BarContext, config: Config, sizing: Sizing, mut closes: Vec<Close>) -> f64
+    fails { std.Overflow, std.DivByZero, decimal.InvalidScale, std.Malformed, decimal.Inexact } {
+    let still_open = Vec.with_capacity<Rung>(rungs.len())
+    let any_closed = false
+    for rung in rungs {
+        if !rung.filled || rung.entry_ts_ms > ctx.candle.ts_ms {
+            still_open.push(rung)
+            continue
+        }
+        let distance = rung.step * ctx.target_ratio
+        let target = if side == .Long { rung.entry_price + distance } else { rung.entry_price - distance }
+        let target_touched = if side == .Long { ctx.candle.high >= target } else { ctx.candle.low <= target }
+        let can_close_same_bar = !config.conservative_intrabar || !entered_on_current_bar(rung, ctx.candle.ts_ms, ctx.bar_index)
+        if target_touched && can_close_same_bar {
+            let exit_price = if side == .Long { target / ctx.slippage } else { target * ctx.slippage }
+            let close = close_rung(mut book, rung, exit_price, .Target, config, sizing, ctx.candle.ts_ms)?
+            closes.push(close)
+            any_closed = true
+            continue
+        }
+        let held_ms = (ctx.candle.ts_ms - rung.entry_ts_ms)
+        let max_hold_ms = (ctx.max_hold_bars * ctx.milliseconds_per_bar).to_i64()
+        if ctx.max_hold_bars > 0u64 && rung.entry_ts_ms > 0 && held_ms >= max_hold_ms {
+            let close = close_rung(mut book, rung, side_exit_price(side, ctx.candle.close, config.slippage_bps), .MaxHold, config, sizing, ctx.candle.ts_ms)?
+            closes.push(close)
+            any_closed = true
+            continue
+        }
+        still_open.push(rung)
+    }
+    replace_rungs(mut rungs, still_open.items.slice(0u64, still_open.len()))
+    if any_closed && !has_filled(rungs.items.slice(0u64, rungs.len())) {
+        rungs.clear()
+        return 0.0
+    }
+    base
+}
+
+priv fn manage_side(mut book: Book, mut rungs: Vec<Rung>, base: f64, side: Side, ctx: BarContext, config: Config, sizing: Sizing, mut fills: Vec<Fill>, mut closes: Vec<Close>) -> f64
+    fails { std.Overflow, std.DivByZero, decimal.InvalidScale, std.Malformed, decimal.Inexact } {
+    if rungs.len() == 0u64 { return base }
+    if !ctx.entries_blocked {
+        fill_side(book, mut rungs, side, ctx, config, sizing, mut fills)?
+    }
+    let filled = Vec.with_capacity<Rung>(rungs.len())
+    for rung in rungs {
+        if rung.filled && rung.entry_ts_ms <= ctx.candle.ts_ms { filled.push(rung) }
+    }
+    if filled.len() == 0u64 { return base }
+    if resolve_risk_exit(book, side, filled.items.slice(0u64, filled.len()), base, ctx, config)? is .Some(exit) {
+        apply_risk_exit(mut book, mut rungs, filled.items.slice(0u64, filled.len()), exit, ctx, config, sizing, mut closes)?
+        return 0.0
+    }
+    close_targets(mut book, mut rungs, side, base, ctx, config, sizing, mut closes)?
+}
+
+pub fn fresh_state(initial_capital: decimal.Decimal, starting_capital: decimal.Decimal) -> WorkingState {
+    WorkingState {
+        book: Book {
+            capital: starting_capital,
+            peak: initial_capital,
+            wins: 0u64,
+            losses: 0u64,
+            paused: 0u64,
+            pause_elapsed: 0u64,
+            provisional_paused: 0u64,
+        },
+        long_rungs: [],
+        short_rungs: [],
+        long_base: 0.0,
+        short_base: 0.0,
+    }
+}
+
+pub fn advance_bar(mut state: WorkingState, candles: [Candle], bar_index: u64, config: Config, sizing: Sizing, adx: f64, milliseconds_per_bar: u64) -> BarEvents
+    fails { std.Overflow, std.DivByZero, decimal.InvalidScale, std.Malformed, decimal.Inexact } {
+    let fills = Vec.new<Fill>()
+    let closes = Vec.new<Close>()
+    let candle = candles[bar_index]
+    let book = state.book
+    if book.paused > 0u64 {
+        book.paused = if book.paused == 0u64 { 0u64 } else { book.paused - 1u64 }
+        book.pause_elapsed = if book.pause_elapsed == 0u64 { 0u64 } else { book.pause_elapsed - 1u64 }
+        book.provisional_paused = if book.provisional_paused == 0u64 { 0u64 } else { book.provisional_paused - 1u64 }
+        let ctx = make_context(candle, bar_index, config, sizing, adx, milliseconds_per_bar, true)
+        let next_long_base = manage_side(mut book, mut state.long_rungs, state.long_base, .Long, ctx, config, sizing, mut fills, mut closes)?
+        state.long_base = next_long_base
+        let next_short_base = manage_side(mut book, mut state.short_rungs, state.short_base, .Short, ctx, config, sizing, mut fills, mut closes)?
+        state.short_base = next_short_base
+        state.book = book
+        return BarEvents { fills: move fills, closes: move closes }
+    }
+    let ctx = make_context(candle, bar_index, config, sizing, adx, milliseconds_per_bar, false)
+    let flat = !has_filled(state.long_rungs.items.slice(0u64, state.long_rungs.len())) &&
+        !has_filled(state.short_rungs.items.slice(0u64, state.short_rungs.len()))
+    if flat && account_drawdown_breached(book, config)? {
+        book.peak = book.capital
+        book.paused = std.num.max(book.paused, config.grid_pause_after_loss_bars)
+        book.pause_elapsed = std.num.max(book.pause_elapsed, book.paused)
+    }
+    state.long_base = seed_side(book, mut state.long_rungs, state.long_base, .Long, ctx, config)?
+    state.short_base = seed_side(book, mut state.short_rungs, state.short_base, .Short, ctx, config)?
+    let next_long_base = manage_side(mut book, mut state.long_rungs, state.long_base, .Long, ctx, config, sizing, mut fills, mut closes)?
+    state.long_base = next_long_base
+    let next_short_base = manage_side(mut book, mut state.short_rungs, state.short_base, .Short, ctx, config, sizing, mut fills, mut closes)?
+    state.short_base = next_short_base
+    state.book = book
+    BarEvents { fills: move fills, closes: move closes }
+}
+
+priv fn price_series(candles: [Candle]) -> neuratrade.indicators.PriceSeries {
+    let closes = Vec.with_capacity<f64>(candles.len())
+    let highs = Vec.with_capacity<f64>(candles.len())
+    let lows = Vec.with_capacity<f64>(candles.len())
+    let volumes = Vec.with_capacity<f64>(candles.len())
+    for candle in candles {
+        closes.push(candle.close)
+        highs.push(candle.high)
+        lows.push(candle.low)
+        volumes.push(candle.volume)
+    }
+    neuratrade.indicators.PriceSeries { closes, highs, lows, volumes }
+}
+
+pub fn replay(initial_capital: decimal.Decimal, starting_capital: decimal.Decimal, first_bar_index: u64, bar_ms: i64, milliseconds_per_bar: u64, config: Config, sizing: Sizing, input_candles: [Candle]) -> Replay
+    fails { InvalidInput, std.Overflow, std.DivByZero, decimal.InvalidScale, std.Malformed, decimal.Inexact } {
+    if first_bar_index > 0u64 && input_candles.len() == 0u64 { fail InvalidInput {} }
+    let candles = Vec.with_capacity<Candle>(input_candles.len() + first_bar_index)
+    if first_bar_index > 0u64 {
+        let first = input_candles[0u64]
+        for j in 0u64..first_bar_index {
+            candles.push(Candle {
+                ts_ms: first.ts_ms - (first_bar_index - j).to_i64() * bar_ms,
+                open: first.open,
+                high: first.high,
+                low: first.low,
+                close: first.close,
+                volume: first.volume,
+            })
+        }
+    }
+    for candle in input_candles { candles.push(candle) }
+    let stats = neuratrade.symbol_stats.make_causal_symbol_stats(price_series(candles.items.slice(0u64, candles.len())), 100u64)
+    let state = fresh_state(initial_capital, starting_capital)
+    let fills = Vec.new<Fill>()
+    let ledger = Vec.new<Close>()
+    let bar_state = Vec.new<BarState>()
+    for index in first_bar_index..candles.len() {
+        let adx = neuratrade.symbol_stats.symbol_stats_at(stats, index.to_i64()).adx_14 ?? 0.0
+        let events = advance_bar(mut state, candles.items.slice(0u64, candles.len()), index, config, sizing, adx, milliseconds_per_bar)?
+        for fill in events.fills { fills.push(fill) }
+        for close in events.closes { ledger.push(close) }
+        bar_state.push(BarState {
+            ts_ms: candles[index].ts_ms,
+            capital: state.book.capital,
+            peak_capital: state.book.peak,
+            paused: state.book.paused,
+        })
+    }
+    Replay { fills: move fills, ledger: move ledger, bar_state: move bar_state, state }
+}

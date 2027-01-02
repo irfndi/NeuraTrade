@@ -13,10 +13,10 @@
       "path": "crates/nt-ladder/src/lib.rs",
       "loc": 1511,
       "slices": [
-        {"name": "state and sizing types", "start_line": 1, "end_line": 552, "loc": 518, "status": "remaining"},
-        {"name": "seed, rung geometry and sizing", "start_line": 553, "end_line": 1091, "loc": 508, "status": "remaining"},
-        {"name": "bar transition and entry/exit rules", "start_line": 1092, "end_line": 1317, "loc": 214, "status": "remaining"},
-        {"name": "risk exits and accounting", "start_line": 1318, "end_line": 1595, "loc": 271, "status": "remaining"}
+        {"name": "state and sizing types", "start_line": 1, "end_line": 552, "loc": 518, "status": "shadow-only"},
+        {"name": "seed, rung geometry and sizing", "start_line": 553, "end_line": 1091, "loc": 508, "status": "shadow-only"},
+        {"name": "bar transition and entry/exit rules", "start_line": 1092, "end_line": 1317, "loc": 214, "status": "shadow-only"},
+        {"name": "risk exits and accounting", "start_line": 1318, "end_line": 1595, "loc": 271, "status": "shadow-only"}
       ]
     },
     {"path": "crates/nt-ladder/src/stats.rs", "loc": 81, "status": "remaining"},
@@ -121,10 +121,10 @@
       "path": "services/neuratrade-cli-ts/src/paper-trading/ladder-engine.ts",
       "loc": 11753,
       "slices": [
-        {"name": "domain types and baseline accounting", "start_line": 1, "end_line": 706, "loc": 675, "status": "remaining"},
+        {"name": "domain types and baseline accounting", "start_line": 1, "end_line": 706, "loc": 675, "status": "shadow-only"},
         {"name": "retained fill and verified-close evidence", "start_line": 707, "end_line": 1394, "loc": 659, "status": "remaining"},
-        {"name": "rung fills and bar decisions", "start_line": 1395, "end_line": 2208, "loc": 788, "status": "remaining"},
-        {"name": "state initialization, geometry and sizing", "start_line": 2209, "end_line": 2723, "loc": 492, "status": "remaining"},
+        {"name": "rung fills and bar decisions", "start_line": 1395, "end_line": 2208, "loc": 788, "status": "shadow-only"},
+        {"name": "state initialization, geometry and sizing", "start_line": 2209, "end_line": 2723, "loc": 492, "status": "shadow-only"},
         {"name": "live order submission and failures", "start_line": 2724, "end_line": 3370, "loc": 635, "status": "remaining"},
         {"name": "close matching and fill reconciliation", "start_line": 3371, "end_line": 4249, "loc": 859, "status": "remaining"},
         {"name": "outstanding partials and completion gates", "start_line": 4250, "end_line": 4992, "loc": 730, "status": "remaining"},
