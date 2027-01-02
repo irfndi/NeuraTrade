@@ -116,6 +116,8 @@ def main():
         fh.write("{ not json")
 
     def cli(cli_args):
+        # nosemgrep: python.lang.security.audit.dangerous-subprocess-use-audit
+        # list-form argv, no shell: arguments are never re-parsed or interpolated.
         return subprocess.run([binary] + cli_args, capture_output=True, text=True, timeout=30)
 
     cli_envelopes = {}
@@ -262,6 +264,7 @@ def main():
     all_clean = True
     for junk in fuzz_argv:
         try:
+            # nosemgrep: python.lang.security.audit.dangerous-subprocess-use-audit
             proc = subprocess.run([binary] + junk, capture_output=True, text=True, timeout=15)
             if proc.returncode not in (0, 1, 2):
                 all_clean = False
@@ -274,6 +277,7 @@ def main():
     # --- MCP stdio session -------------------------------------------------
     import time
 
+    # nosemgrep: python.lang.security.audit.dangerous-subprocess-use-audit
     proc = subprocess.Popen([binary, "mcp"], stdin=subprocess.PIPE, stdout=subprocess.PIPE)
     os.set_blocking(proc.stdout.fileno(), False)
     responses = {}
