@@ -144,9 +144,46 @@
     {"path": "services/neuratrade-cli-ts/src/market-data/repository.ts", "loc": 1081, "status": "remaining"},
     {"path": "services/neuratrade-cli-ts/src/market-data/types.ts", "loc": 106, "status": "remaining"},
     {"path": "services/neuratrade-cli-ts/src/paper-trading/demo-readiness.ts", "loc": 176, "status": "remaining"},
-    {"path": "services/neuratrade-cli-ts/src/paper-trading/engine.ts", "loc": 753, "status": "remaining"},
+    {
+      "path": "services/neuratrade-cli-ts/src/paper-trading/engine.ts",
+      "loc": 753,
+      "slices": [
+        {"name": "imports sizing and entry preparation", "start_line": 1, "end_line": 228, "loc": 214, "status": "remaining"},
+        {"name": "fill-derived paper position construction", "start_line": 229, "end_line": 258, "loc": 30, "status": "shadow-only"},
+        {"name": "scale-out persistence and reporting glue", "start_line": 259, "end_line": 275, "loc": 16, "status": "remaining"},
+        {"name": "scale-out fee and capital accounting", "start_line": 276, "end_line": 279, "loc": 4, "status": "shadow-only"},
+        {"name": "close setup validation and ledger glue", "start_line": 280, "end_line": 323, "loc": 43, "status": "remaining"},
+        {"name": "close fill selection and fee accounting", "start_line": 324, "end_line": 331, "loc": 8, "status": "shadow-only"},
+        {"name": "close ledger write glue", "start_line": 332, "end_line": 338, "loc": 7, "status": "remaining"},
+        {"name": "close capital accounting", "start_line": 339, "end_line": 339, "loc": 1, "status": "shadow-only"},
+        {"name": "entry orchestration sizing and risk glue", "start_line": 340, "end_line": 446, "loc": 105, "status": "remaining"},
+        {"name": "entry fee capital accounting", "start_line": 447, "end_line": 447, "loc": 1, "status": "shadow-only"},
+        {"name": "entry exit-level and market orchestration", "start_line": 448, "end_line": 664, "loc": 211, "status": "remaining"},
+        {"name": "exit trigger and gap fill price decisions", "start_line": 665, "end_line": 735, "loc": 66, "status": "shadow-only"},
+        {"name": "entry signal and orderbook helpers", "start_line": 736, "end_line": 788, "loc": 47, "status": "remaining"}
+      ]
+    },
     {"path": "services/neuratrade-cli-ts/src/paper-trading/expectancy-confidence.ts", "loc": 79, "status": "remaining"},
-    {"path": "services/neuratrade-cli-ts/src/paper-trading/futures-engine.ts", "loc": 1021, "status": "remaining"},
+    {
+      "path": "services/neuratrade-cli-ts/src/paper-trading/futures-engine.ts",
+      "loc": 1021,
+      "slices": [
+        {"name": "imports sizing preparation and shared types", "start_line": 1, "end_line": 242, "loc": 229, "status": "remaining"},
+        {"name": "fill-derived futures position construction", "start_line": 243, "end_line": 270, "loc": 28, "status": "shadow-only"},
+        {"name": "futures notional sizing and leverage policy", "start_line": 271, "end_line": 412, "loc": 130, "status": "remaining"},
+        {"name": "futures scale-out persistence prelude", "start_line": 413, "end_line": 436, "loc": 24, "status": "remaining"},
+        {"name": "futures scale-out fee and capital accounting", "start_line": 437, "end_line": 440, "loc": 4, "status": "shadow-only"},
+        {"name": "futures close validation and ledger glue", "start_line": 441, "end_line": 514, "loc": 72, "status": "remaining"},
+        {"name": "futures close fill selection and fee accounting", "start_line": 515, "end_line": 520, "loc": 6, "status": "shadow-only"},
+        {"name": "futures close ledger write glue", "start_line": 521, "end_line": 528, "loc": 8, "status": "remaining"},
+        {"name": "futures close capital accounting", "start_line": 529, "end_line": 529, "loc": 1, "status": "shadow-only"},
+        {"name": "futures entry orchestration and leverage setup", "start_line": 530, "end_line": 703, "loc": 170, "status": "remaining"},
+        {"name": "futures entry fee capital accounting", "start_line": 704, "end_line": 704, "loc": 1, "status": "shadow-only"},
+        {"name": "futures entry exit-level and market orchestration", "start_line": 705, "end_line": 955, "loc": 243, "status": "remaining"},
+        {"name": "futures exit trigger and gap fill price decisions", "start_line": 956, "end_line": 1027, "loc": 67, "status": "shadow-only"},
+        {"name": "futures entry signal and orderbook helpers", "start_line": 1028, "end_line": 1071, "loc": 38, "status": "remaining"}
+      ]
+    },
     {
       "path": "services/neuratrade-cli-ts/src/paper-trading/grid-engine.ts",
       "loc": 2636,
@@ -217,7 +254,13 @@
       "slices": [
         {"name": "wire types and row conversion", "start_line": 1, "end_line": 1125, "loc": 1057, "status": "remaining"},
         {"name": "service interface and SQLite setup", "start_line": 1126, "end_line": 1998, "loc": 830, "status": "remaining"},
-        {"name": "position, trade and portfolio queries", "start_line": 1999, "end_line": 2754, "loc": 732, "status": "remaining"},
+        {"name": "position and portfolio queries before fill accounting", "start_line": 1999, "end_line": 2153, "loc": 150, "status": "remaining"},
+        {"name": "close position PnL arithmetic", "start_line": 2154, "end_line": 2162, "loc": 9, "status": "shadow-only"},
+        {"name": "close ledger transaction and scale-out setup", "start_line": 2163, "end_line": 2246, "loc": 80, "status": "remaining"},
+        {"name": "scale-out partial-fill PnL arithmetic", "start_line": 2247, "end_line": 2261, "loc": 14, "status": "shadow-only"},
+        {"name": "scale-out ledger transaction and trade row shape", "start_line": 2262, "end_line": 2335, "loc": 71, "status": "remaining"},
+        {"name": "scale-out remaining position arithmetic", "start_line": 2336, "end_line": 2341, "loc": 6, "status": "shadow-only"},
+        {"name": "trade and portfolio queries after fill accounting", "start_line": 2342, "end_line": 2754, "loc": 402, "status": "remaining"},
         {"name": "grid and ladder state persistence", "start_line": 2755, "end_line": 3241, "loc": 479, "status": "remaining"},
         {"name": "ladder portfolio and trade row helpers", "start_line": 3242, "end_line": 4095, "loc": 832, "status": "remaining"},
         {"name": "ladder ledger and atomic close booking", "start_line": 4096, "end_line": 4606, "loc": 502, "status": "remaining"},

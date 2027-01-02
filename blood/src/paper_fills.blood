@@ -1,0 +1,380 @@
+namespace neuratrade.paper_fills
+
+@derive(Copy, Eq)
+pub enum Side { Long, Short }
+
+@derive(Copy, Eq)
+pub enum Signal { None, Buy, Sell, Hold }
+
+@derive(Copy, Eq)
+pub enum ExitReason { StopLoss, TakeProfit, Signal, ScaleOut }
+
+@derive(Copy, Eq)
+pub enum Action { Opened, Hold, ScaledOut, Closed, Flat }
+
+@derive(Copy)
+pub struct InvalidInput {}
+
+@derive(Copy)
+pub struct Position {
+    side: Side,
+    entry_price: neuratrade.money.Money,
+    size: decimal.Decimal,
+    stop_loss: neuratrade.money.Money,
+    take_profit: neuratrade.money.Money,
+    scale_out_price: neuratrade.money.Money,
+    scaled_out: bool,
+}
+
+@derive(Copy)
+pub struct EntryFill {
+    side: Side,
+    fill_price: neuratrade.money.Money,
+    fill_qty: decimal.Decimal,
+    fee: decimal.Decimal,
+    stop_loss: neuratrade.money.Money,
+    take_profit: neuratrade.money.Money,
+    scale_out_price: neuratrade.money.Money,
+}
+
+@derive(Copy)
+pub struct Config {
+    initial_capital: decimal.Decimal,
+    fee_pct: f64,
+    scale_out_pct: f64,
+    hold_until_stop: bool,
+    entry: EntryFill,
+}
+
+@derive(Copy)
+pub struct CloseFill {
+    price: neuratrade.money.Money,
+    // The paper engine deliberately tolerates a partial/mismatched close size;
+    // only the price and fee alter its accounting.
+    qty: decimal.Decimal,
+    fee: decimal.Decimal,
+}
+
+@derive(Copy)
+pub struct Bar {
+    candle: neuratrade.candles.Candle,
+    signal: Signal,
+    close_fill: Option<CloseFill>,
+}
+
+@derive(Copy)
+pub struct Trade {
+    step: u64,
+    side: Side,
+    entry_price: neuratrade.money.Money,
+    exit_price: neuratrade.money.Money,
+    size: decimal.Decimal,
+    pnl: decimal.Decimal,
+    pnl_pct: decimal.Decimal,
+    exit_reason: ExitReason,
+}
+
+@derive(Copy)
+pub struct StepOutcome {
+    step: u64,
+    action: Action,
+    capital: decimal.Decimal,
+    position: Option<Position>,
+}
+
+@derive(Copy)
+pub struct State {
+    capital: decimal.Decimal,
+    position: Option<Position>,
+}
+
+pub struct Replay {
+    events: Vec<StepOutcome>,
+    trades: Vec<Trade>,
+    final_state: State,
+}
+
+@derive(Copy)
+pub struct CloseResult {
+    trade: Trade,
+    capital_after: decimal.Decimal,
+}
+
+@derive(Copy)
+pub struct ScaleOutResult {
+    trade: Trade,
+    updated_position: Position,
+    capital_after: decimal.Decimal,
+}
+
+priv fn scale_for(value: decimal.Decimal) -> u8 {
+    let (lo, hi, _, dp) = value.to_parts()
+    let top = hi.to_u64()
+    let middle = lo >> 32u64
+    let bottom = lo & 0xffff_ffffu64
+    let digits = 1i64
+    while top > 0u64 || middle > 0u64 || bottom >= 10u64 {
+        let upper = ((top % 10u64) << 32u64) + middle
+        let lower = ((upper % 10u64) << 32u64) + bottom
+        top = top / 10u64
+        middle = upper / 10u64
+        bottom = lower / 10u64
+        digits += 1
+    }
+    let places = 20 + dp.to_i64() - digits
+    if places < 0 { 0u8 } else if places > 28 { 28u8 } else { places.to_u8() }
+}
+
+priv fn add(a: decimal.Decimal, b: decimal.Decimal) -> decimal.Decimal fails { std.Overflow } {
+    let rough = a.checked_add(b, .TowardZero)?
+    rough.round_dp(scale_for(rough), .HalfAwayFromZero)?
+}
+
+priv fn sub(a: decimal.Decimal, b: decimal.Decimal) -> decimal.Decimal fails { std.Overflow } {
+    add(a, b.neg())?
+}
+
+priv fn mul(a: decimal.Decimal, b: decimal.Decimal) -> decimal.Decimal fails { std.Overflow, decimal.InvalidScale } {
+    let rough = a.checked_mul(b, .TowardZero)?
+    a.mul_rounded(b, scale_for(rough), .HalfAwayFromZero)?
+}
+
+priv fn div(a: decimal.Decimal, b: decimal.Decimal) -> decimal.Decimal fails { std.DivByZero, std.Overflow, decimal.InvalidScale } {
+    let rough = a.checked_div(b, .TowardZero)?
+    a.div_rounded(b, scale_for(rough), .HalfAwayFromZero)?
+}
+
+// Decimal.js receives several engine ratios after TypeScript has already
+// evaluated them in binary64. Keep that boundary explicit here.
+pub fn number(value: f64) -> decimal.Decimal fails { std.Malformed, std.Overflow, decimal.Inexact } {
+    let text = ""
+    std.text.push_f64_shortest(mut text, value)
+    decimal.Decimal.parse_exact(text)?
+}
+
+priv fn money_min(a: neuratrade.money.Money, b: neuratrade.money.Money) -> neuratrade.money.Money {
+    if a.micros <= b.micros { a } else { b }
+}
+
+priv fn money_max(a: neuratrade.money.Money, b: neuratrade.money.Money) -> neuratrade.money.Money {
+    if a.micros >= b.micros { a } else { b }
+}
+
+priv fn is_opposite(side: Side, signal: Signal) -> bool {
+    match (side, signal) {
+        (.Long, .Sell) => true,
+        (.Short, .Buy) => true,
+        _ => false,
+    }
+}
+
+pub fn check_exit_reason(
+    position: Position,
+    candle: neuratrade.candles.Candle,
+    signal: Signal,
+    hold_until_stop: bool,
+) -> Option<ExitReason> {
+    if !position.scaled_out && position.scale_out_price.micros > 0 {
+        if position.side == .Long {
+            if candle.high.micros >= position.scale_out_price.micros { return .Some(.ScaleOut) }
+        } else if candle.low.micros <= position.scale_out_price.micros {
+            return .Some(.ScaleOut)
+        }
+    }
+
+    if position.side == .Long {
+        if candle.low.micros <= position.stop_loss.micros { return .Some(.StopLoss) }
+        if candle.high.micros >= position.take_profit.micros { return .Some(.TakeProfit) }
+    } else {
+        if candle.high.micros >= position.stop_loss.micros { return .Some(.StopLoss) }
+        if candle.low.micros <= position.take_profit.micros { return .Some(.TakeProfit) }
+    }
+
+    if !hold_until_stop && is_opposite(position.side, signal) { return .Some(.Signal) }
+    .None
+}
+
+pub fn fallback_exit_price(
+    position: Position,
+    candle: neuratrade.candles.Candle,
+    reason: ExitReason,
+) -> neuratrade.money.Money {
+    let open = candle.open
+    match reason {
+        .StopLoss => if position.side == .Long {
+            money_min(open, position.stop_loss)
+        } else {
+            money_max(open, position.stop_loss)
+        },
+        .TakeProfit => if position.side == .Long {
+            money_max(open, position.take_profit)
+        } else {
+            money_min(open, position.take_profit)
+        },
+        .ScaleOut => if position.side == .Long {
+            money_max(open, position.scale_out_price)
+        } else {
+            money_min(open, position.scale_out_price)
+        },
+        .Signal => candle.close,
+    }
+}
+
+priv fn price_diff(side: Side, entry_price: neuratrade.money.Money, exit_price: neuratrade.money.Money) -> decimal.Decimal fails { std.Overflow } {
+    if side == .Long {
+        sub(exit_price.decimal(), entry_price.decimal())?
+    } else {
+        sub(entry_price.decimal(), exit_price.decimal())?
+    }
+}
+
+priv fn pnl_and_pct(
+    side: Side,
+    entry_price: neuratrade.money.Money,
+    exit_price: neuratrade.money.Money,
+    size: decimal.Decimal,
+) -> (decimal.Decimal, decimal.Decimal) fails { std.Overflow, std.DivByZero, decimal.InvalidScale } {
+    let pnl = mul(price_diff(side, entry_price, exit_price)?, size)?
+    let notional = mul(entry_price.decimal(), size)?
+    let pnl_pct = mul(div(pnl, notional)?, decimal.Decimal.from_i64(100))?
+    (pnl, pnl_pct)
+}
+
+priv fn exit_fee(
+    exit_price: neuratrade.money.Money,
+    size: decimal.Decimal,
+    fee_pct: f64,
+) -> decimal.Decimal fails { std.Overflow, decimal.InvalidScale, std.Malformed, decimal.Inexact } {
+    let notional = mul(exit_price.decimal(), size)?
+    mul(notional, number(fee_pct / 100.0)?)?
+}
+
+pub fn close_position_with_fee(
+    position: Position,
+    exit_price: neuratrade.money.Money,
+    exit_fee: decimal.Decimal,
+    capital_before: decimal.Decimal,
+    step: u64,
+    reason: ExitReason,
+) -> CloseResult fails { std.Overflow, std.DivByZero, decimal.InvalidScale } {
+    let (pnl, pnl_pct) = pnl_and_pct(position.side, position.entry_price, exit_price, position.size)?
+    let capital_after = sub(add(capital_before, pnl)?, exit_fee)?
+    CloseResult {
+        trade: Trade {
+            step,
+            side: position.side,
+            entry_price: position.entry_price,
+            exit_price,
+            size: position.size,
+            pnl,
+            pnl_pct,
+            exit_reason: reason,
+        },
+        capital_after,
+    }
+}
+
+pub fn close_position(
+    position: Position,
+    exit_price: neuratrade.money.Money,
+    capital_before: decimal.Decimal,
+    fee_pct: f64,
+    step: u64,
+    reason: ExitReason,
+) -> CloseResult fails { std.Overflow, std.DivByZero, decimal.InvalidScale, std.Malformed, decimal.Inexact } {
+    let fee = exit_fee(exit_price, position.size, fee_pct)?
+    close_position_with_fee(position, exit_price, fee, capital_before, step, reason)?
+}
+
+pub fn scale_out_position(
+    position: Position,
+    exit_price: neuratrade.money.Money,
+    scale_out_pct: f64,
+    capital_before: decimal.Decimal,
+    fee_pct: f64,
+    step: u64,
+) -> ScaleOutResult fails { std.Overflow, std.DivByZero, decimal.InvalidScale, std.Malformed, decimal.Inexact, InvalidInput } {
+    let clamped = scale_out_pct.max(0.0).min(100.0)
+    let fraction = number(clamped / 100.0)?
+    let partial_size = mul(position.size, fraction)?
+    if !partial_size.is_positive() { fail InvalidInput {} }
+    let (pnl, pnl_pct) = pnl_and_pct(position.side, position.entry_price, exit_price, partial_size)?
+    let remaining_size = sub(position.size, partial_size)?
+    let fee = exit_fee(exit_price, partial_size, fee_pct)?
+    let capital_after = sub(add(capital_before, pnl)?, fee)?
+    ScaleOutResult {
+        trade: Trade {
+            step,
+            side: position.side,
+            entry_price: position.entry_price,
+            exit_price,
+            size: partial_size,
+            pnl,
+            pnl_pct,
+            exit_reason: .ScaleOut,
+        },
+        updated_position: Position {
+            side: position.side,
+            entry_price: position.entry_price,
+            size: remaining_size,
+            stop_loss: position.entry_price,
+            take_profit: position.take_profit,
+            scale_out_price: position.scale_out_price,
+            scaled_out: true,
+        },
+        capital_after,
+    }
+}
+
+pub fn replay(config: Config, bars: [Bar]) -> Replay fails { std.Overflow, std.DivByZero, decimal.InvalidScale, std.Malformed, decimal.Inexact, InvalidInput } {
+    if bars.len() == 0u64 { fail InvalidInput {} }
+    let capital = sub(config.initial_capital, config.entry.fee)?
+    let opened_position = Position {
+        side: config.entry.side,
+        entry_price: config.entry.fill_price,
+        size: config.entry.fill_qty,
+        stop_loss: config.entry.stop_loss,
+        take_profit: config.entry.take_profit,
+        scale_out_price: config.entry.scale_out_price,
+        scaled_out: false,
+    }
+    let position: Option<Position> = .Some(opened_position)
+    let events = Vec.new<StepOutcome>()
+    let trades = Vec.new<Trade>()
+    events.push(StepOutcome { step: 0u64, action: .Opened, capital, position })
+
+    for step in 1u64..bars.len() {
+        match position {
+            .None => events.push(StepOutcome { step, action: .Flat, capital, position: .None }),
+            .Some(open) => {
+                let reason = check_exit_reason(open, bars[step].candle, bars[step].signal, config.hold_until_stop)
+                match reason {
+                    .None => events.push(StepOutcome { step, action: .Hold, capital, position: .Some(open) }),
+                    .Some(.ScaleOut) => {
+                        let exit_price = fallback_exit_price(open, bars[step].candle, .ScaleOut)
+                        let result = scale_out_position(open, exit_price, config.scale_out_pct, capital, config.fee_pct, step)?
+                        capital = result.capital_after
+                        position = .Some(result.updated_position)
+                        trades.push(result.trade)
+                        events.push(StepOutcome { step, action: .ScaledOut, capital, position })
+                    },
+                    .Some(close_reason) => {
+                        let result = match bars[step].close_fill {
+                            .Some(fill) => close_position_with_fee(open, fill.price, fill.fee, capital, step, close_reason)?,
+                            .None => {
+                                let fallback = fallback_exit_price(open, bars[step].candle, close_reason)
+                                close_position(open, fallback, capital, config.fee_pct, step, close_reason)?
+                            },
+                        }
+                        capital = result.capital_after
+                        position = .None
+                        trades.push(result.trade)
+                        events.push(StepOutcome { step, action: .Closed, capital, position: .None })
+                    },
+                }
+            },
+        }
+    }
+
+    Replay { events: move events, trades: move trades, final_state: State { capital, position } }
+}
