@@ -1,0 +1,956 @@
+{
+  "schema_version": 1,
+  "generated_at": "2027-01-02T00:29:51.600Z",
+  "baseline_commit": "380ea172afdf96dfe177e55949f2961fbeb9fa0c",
+  "peers": [
+    {
+      "id": "hummingbot",
+      "name": "Hummingbot",
+      "repo": "hummingbot/hummingbot",
+      "related_repos": [
+        "hummingbot/gateway"
+      ],
+      "primary_languages": [
+        "Python",
+        "Cython",
+        "TypeScript"
+      ],
+      "archetype": "Market-making client and DEX gateway",
+      "strengths": [
+        "CEX/DEX connectors",
+        "YAML configuration",
+        "paper trading"
+      ],
+      "gaps": [
+        "Gateway adds deployment complexity"
+      ]
+    },
+    {
+      "id": "freqtrade",
+      "name": "Freqtrade",
+      "repo": "freqtrade/freqtrade",
+      "primary_languages": [
+        "Python"
+      ],
+      "archetype": "Config-driven strategy and research bot",
+      "strengths": [
+        "Strategy templates",
+        "Optuna Hyperopt",
+        "protections"
+      ],
+      "gaps": [
+        "Python hooks are not a portable strategy DSL"
+      ]
+    },
+    {
+      "id": "nautilustrader",
+      "name": "NautilusTrader",
+      "repo": "nautechsystems/nautilus_trader",
+      "primary_languages": [
+        "Rust",
+        "Python"
+      ],
+      "archetype": "Event-driven multi-asset engine",
+      "strengths": [
+        "Fixed-point types",
+        "multi-venue event and risk model"
+      ],
+      "gaps": [
+        "Live reconciliation is not equivalent to simulation"
+      ]
+    },
+    {
+      "id": "passivbot",
+      "name": "Passivbot",
+      "repo": "enarjord/passivbot",
+      "primary_languages": [
+        "Python",
+        "Rust"
+      ],
+      "archetype": "Perpetual futures grid and averaging bot",
+      "strengths": [
+        "Shared Rust planner",
+        "exposure controls",
+        "evolutionary search"
+      ],
+      "gaps": [
+        "Specialized to one family of strategies"
+      ]
+    },
+    {
+      "id": "octobot",
+      "name": "OctoBot",
+      "repo": "Drakkar-Software/OctoBot",
+      "primary_languages": [
+        "Python"
+      ],
+      "archetype": "Profile-oriented automation and distribution",
+      "strengths": [
+        "Reusable profiles",
+        "demo/backtest/live",
+        "strategy distribution ecosystem"
+      ],
+      "gaps": [
+        "Hosted features do not imply open-source runtime support"
+      ]
+    },
+    {
+      "id": "jesse",
+      "name": "Jesse",
+      "repo": "jesse-ai/jesse",
+      "primary_languages": [
+        "Python",
+        "Rust"
+      ],
+      "archetype": "Strategy authoring and quantitative research",
+      "strengths": [
+        "Python strategy API",
+        "futures accounting",
+        "Optuna and Monte Carlo"
+      ],
+      "gaps": [
+        "Live features depend on installation or edition"
+      ]
+    },
+    {
+      "id": "agentkit",
+      "name": "Coinbase AgentKit",
+      "repo": "coinbase/agentkit",
+      "primary_languages": [
+        "TypeScript",
+        "Python"
+      ],
+      "archetype": "Agent-facing wallet toolkit",
+      "strengths": [
+        "Wallet and action providers",
+        "multi-network",
+        "MCP example"
+      ],
+      "gaps": [
+        "Not a CEX trading engine or historical simulator"
+      ]
+    }
+  ],
+  "capabilities": [
+    {
+      "id": "named-connection-profiles",
+      "domain": "connection_profiles",
+      "name": "Named connection profiles",
+      "description": "Load multiple named, account-scoped connector configurations without shared defaults.",
+      "neuratrade_status": "missing",
+      "neuratrade_evidence": [
+        "services/neuratrade-cli-ts/src/services/config.ts",
+        "services/neuratrade-cli-ts/src/schemas/runtime-config.ts"
+      ],
+      "peer_support": {
+        "hummingbot": "full",
+        "freqtrade": "partial",
+        "nautilustrader": "partial",
+        "passivbot": "partial",
+        "octobot": "full",
+        "jesse": "partial",
+        "agentkit": "partial"
+      },
+      "blood_port_priority": "P1",
+      "verification_methods": [
+        "integration",
+        "e2e"
+      ]
+    },
+    {
+      "id": "credential-references",
+      "domain": "connection_profiles",
+      "name": "Secret references and isolation",
+      "description": "Resolve opaque credentials per connector and omit secrets from portable artifacts.",
+      "neuratrade_status": "partial",
+      "neuratrade_evidence": [
+        "services/neuratrade-cli-ts/src/services/bybit-config.ts",
+        "services/neuratrade-cli-ts/src/services/bitget-config.ts"
+      ],
+      "peer_support": {
+        "hummingbot": "partial",
+        "freqtrade": "partial",
+        "nautilustrader": "partial",
+        "passivbot": "partial",
+        "octobot": "partial",
+        "jesse": "partial",
+        "agentkit": "partial"
+      },
+      "blood_port_priority": "P0",
+      "verification_methods": [
+        "integration",
+        "e2e",
+        "fuzz"
+      ]
+    },
+    {
+      "id": "portable-strategy-profiles",
+      "domain": "connection_profiles",
+      "name": "Portable strategy profiles",
+      "description": "Round-trip strategy parameters and symbol overrides without deployment state.",
+      "neuratrade_status": "partial",
+      "neuratrade_evidence": [
+        "services/neuratrade-cli-ts/src/scalping/strategy-profile.ts",
+        "services/neuratrade-cli-ts/src/cli/scalp.ts"
+      ],
+      "peer_support": {
+        "hummingbot": "partial",
+        "freqtrade": "partial",
+        "nautilustrader": "partial",
+        "passivbot": "partial",
+        "octobot": "full",
+        "jesse": "partial",
+        "agentkit": "none"
+      },
+      "blood_port_priority": "P1",
+      "verification_methods": [
+        "integration",
+        "e2e",
+        "fuzz"
+      ]
+    },
+    {
+      "id": "wallet-and-network-routing",
+      "domain": "connection_profiles",
+      "name": "Wallet and network routing",
+      "description": "Choose wallet provider, account and chain explicitly and reject invalid combinations.",
+      "neuratrade_status": "missing",
+      "neuratrade_evidence": [],
+      "peer_support": {
+        "hummingbot": "full",
+        "freqtrade": "none",
+        "nautilustrader": "none",
+        "passivbot": "none",
+        "octobot": "full",
+        "jesse": "none",
+        "agentkit": "full"
+      },
+      "blood_port_priority": "P2",
+      "verification_methods": [
+        "integration",
+        "e2e"
+      ]
+    },
+    {
+      "id": "cex-adapter-routing",
+      "domain": "execution_and_venues",
+      "name": "CEX adapter routing",
+      "description": "Route normalized symbols and account-scoped requests across venues and environments.",
+      "neuratrade_status": "partial",
+      "neuratrade_evidence": [
+        "services/neuratrade-cli-ts/src/market-data/gateways/index.ts",
+        "services/neuratrade-cli-ts/src/exchange/futures-adapter.ts",
+        "services/neuratrade-cli-ts/src/exchange/adapters/bybit-futures.ts",
+        "services/neuratrade-cli-ts/src/exchange/adapters/bitget-futures.ts"
+      ],
+      "peer_support": {
+        "hummingbot": "full",
+        "freqtrade": "full",
+        "nautilustrader": "full",
+        "passivbot": "full",
+        "octobot": "full",
+        "jesse": "partial",
+        "agentkit": "none"
+      },
+      "blood_port_priority": "P1",
+      "verification_methods": [
+        "integration",
+        "e2e",
+        "fuzz"
+      ]
+    },
+    {
+      "id": "paper-demo-live-modes",
+      "domain": "execution_and_venues",
+      "name": "Paper, demo and live modes",
+      "description": "Separate simulated fills, venue demo execution and real-money order submission.",
+      "neuratrade_status": "partial",
+      "neuratrade_evidence": [
+        "services/neuratrade-cli-ts/src/cli/scalp/paper.ts",
+        "services/neuratrade-cli-ts/src/paper-trading/demo-readiness.ts",
+        "services/neuratrade-cli-ts/src/scalping/real-money-readiness.ts"
+      ],
+      "peer_support": {
+        "hummingbot": "full",
+        "freqtrade": "full",
+        "nautilustrader": "full",
+        "passivbot": "partial",
+        "octobot": "full",
+        "jesse": "partial",
+        "agentkit": "none"
+      },
+      "blood_port_priority": "P0",
+      "verification_methods": [
+        "integration",
+        "e2e",
+        "fuzz"
+      ]
+    },
+    {
+      "id": "order-fill-reconciliation",
+      "domain": "execution_and_venues",
+      "name": "Order and fill reconciliation",
+      "description": "Reconcile duplicate and out-of-order venue updates with persisted position and fill state.",
+      "neuratrade_status": "partial",
+      "neuratrade_evidence": [
+        "services/neuratrade-cli-ts/src/paper-trading/live-position-reconciliation.ts",
+        "services/neuratrade-cli-ts/src/exchange/adapters/bybit-futures.ts"
+      ],
+      "peer_support": {
+        "hummingbot": "full",
+        "freqtrade": "partial",
+        "nautilustrader": "full",
+        "passivbot": "partial",
+        "octobot": "partial",
+        "jesse": "partial",
+        "agentkit": "none"
+      },
+      "blood_port_priority": "P0",
+      "verification_methods": [
+        "integration",
+        "e2e",
+        "fuzz",
+        "tla_plus"
+      ]
+    },
+    {
+      "id": "fee-margin-accounting",
+      "domain": "execution_and_venues",
+      "name": "Fees, margin and liquidation",
+      "description": "Account for maker/taker fees, fixed-precision balances and leverage-dependent margin and liquidation.",
+      "neuratrade_status": "partial",
+      "neuratrade_evidence": [
+        "crates/nt-execution/src/lib.rs",
+        "crates/nt-ladder/src/lib.rs",
+        "LAWS.bend"
+      ],
+      "peer_support": {
+        "hummingbot": "partial",
+        "freqtrade": "partial",
+        "nautilustrader": "full",
+        "passivbot": "partial",
+        "octobot": "partial",
+        "jesse": "full",
+        "agentkit": "none"
+      },
+      "blood_port_priority": "P0",
+      "verification_methods": [
+        "integration",
+        "fuzz",
+        "lean"
+      ]
+    },
+    {
+      "id": "grid-ladder",
+      "domain": "strategies_and_hill_climbing",
+      "name": "Grid and ladder state transitions",
+      "description": "Advance rung state deterministically across seeds, fills, take-profits, stops and pauses.",
+      "neuratrade_status": "implemented",
+      "neuratrade_evidence": [
+        "services/neuratrade-cli-ts/src/paper-trading/grid-engine.ts",
+        "services/neuratrade-cli-ts/src/paper-trading/ladder-engine.ts",
+        "crates/nt-ladder/src/lib.rs"
+      ],
+      "peer_support": {
+        "hummingbot": "full",
+        "freqtrade": "partial",
+        "nautilustrader": "partial",
+        "passivbot": "full",
+        "octobot": "full",
+        "jesse": "partial",
+        "agentkit": "none"
+      },
+      "blood_port_priority": "P0",
+      "verification_methods": [
+        "integration",
+        "e2e",
+        "fuzz",
+        "tla_plus",
+        "lean"
+      ]
+    },
+    {
+      "id": "declarative-strategy-rules",
+      "domain": "strategies_and_hill_climbing",
+      "name": "Declarative strategy rules",
+      "description": "Compose typed rules with weights, causal condition gates and attribution.",
+      "neuratrade_status": "implemented",
+      "neuratrade_evidence": [
+        "services/neuratrade-cli-ts/src/rules/spec.ts",
+        "services/neuratrade-cli-ts/src/rules/runtime.ts",
+        "services/neuratrade-cli-ts/src/rules/attribution.ts"
+      ],
+      "peer_support": {
+        "hummingbot": "full",
+        "freqtrade": "partial",
+        "nautilustrader": "full",
+        "passivbot": "partial",
+        "octobot": "partial",
+        "jesse": "partial",
+        "agentkit": "none"
+      },
+      "blood_port_priority": "P1",
+      "verification_methods": [
+        "integration",
+        "fuzz"
+      ]
+    },
+    {
+      "id": "research-search-promotion",
+      "domain": "strategies_and_hill_climbing",
+      "name": "Research search and promotion",
+      "description": "Generate parameter mutations, screen and confirm candidates, and reject guard failures.",
+      "neuratrade_status": "implemented",
+      "neuratrade_evidence": [
+        "services/neuratrade-cli-ts/autoresearch/loop.ts",
+        "services/neuratrade-cli-ts/autoresearch/mutate.ts",
+        "services/neuratrade-cli-ts/autoresearch/goals.ts",
+        "bend/search.bend"
+      ],
+      "peer_support": {
+        "hummingbot": "partial",
+        "freqtrade": "full",
+        "nautilustrader": "partial",
+        "passivbot": "full",
+        "octobot": "none",
+        "jesse": "full",
+        "agentkit": "partial"
+      },
+      "blood_port_priority": "P1",
+      "verification_methods": [
+        "integration",
+        "fuzz",
+        "tla_plus",
+        "lean"
+      ]
+    },
+    {
+      "id": "out-of-sample-validation",
+      "domain": "strategies_and_hill_climbing",
+      "name": "Out-of-sample validation",
+      "description": "Evaluate on chronological holdout data and walk-forward windows without leaking confirmation data into search.",
+      "neuratrade_status": "implemented",
+      "neuratrade_evidence": [
+        "services/neuratrade-cli-ts/src/cli/scalp.ts",
+        "services/neuratrade-cli-ts/src/scalping/readiness.ts"
+      ],
+      "peer_support": {
+        "hummingbot": "partial",
+        "freqtrade": "full",
+        "nautilustrader": "partial",
+        "passivbot": "partial",
+        "octobot": "partial",
+        "jesse": "partial",
+        "agentkit": "partial"
+      },
+      "blood_port_priority": "P1",
+      "verification_methods": [
+        "integration",
+        "fuzz"
+      ]
+    },
+    {
+      "id": "pretrade-risk-limits",
+      "domain": "risk_and_safety",
+      "name": "Pre-trade risk limits",
+      "description": "Deny intents outside position, notional, daily loss, drawdown and throughput limits.",
+      "neuratrade_status": "implemented",
+      "neuratrade_evidence": [
+        "services/neuratrade-cli-ts/src/risk/guards.ts",
+        "crates/nt-risk/src/lib.rs",
+        "LAWS.bend"
+      ],
+      "peer_support": {
+        "hummingbot": "partial",
+        "freqtrade": "partial",
+        "nautilustrader": "full",
+        "passivbot": "partial",
+        "octobot": "partial",
+        "jesse": "partial",
+        "agentkit": "partial"
+      },
+      "blood_port_priority": "P0",
+      "verification_methods": [
+        "integration",
+        "fuzz",
+        "tla_plus",
+        "lean"
+      ]
+    },
+    {
+      "id": "kill-and-circuit-breaker",
+      "domain": "risk_and_safety",
+      "name": "Kill switch and circuit breaker",
+      "description": "Halt new exposure when a manual stop or daily-loss latch is active while allowing eligible exits.",
+      "neuratrade_status": "implemented",
+      "neuratrade_evidence": [
+        "services/neuratrade-cli-ts/src/risk/kill-switch.ts",
+        "services/neuratrade-cli-ts/src/risk/circuit-breaker.ts"
+      ],
+      "peer_support": {
+        "hummingbot": "partial",
+        "freqtrade": "full",
+        "nautilustrader": "partial",
+        "passivbot": "partial",
+        "octobot": "partial",
+        "jesse": "partial",
+        "agentkit": "none"
+      },
+      "blood_port_priority": "P0",
+      "verification_methods": [
+        "integration",
+        "e2e",
+        "fuzz",
+        "tla_plus"
+      ]
+    },
+    {
+      "id": "venue-orderability",
+      "domain": "risk_and_safety",
+      "name": "Venue orderability and rounding",
+      "description": "Reject off-step quantities and insufficient notional; never round above the risk cap.",
+      "neuratrade_status": "implemented",
+      "neuratrade_evidence": [
+        "crates/nt-ladder/src/lib.rs",
+        "crates/nt-ladder/tests/sizing.rs",
+        "services/neuratrade-cli-ts/src/services/bybit-guards.ts"
+      ],
+      "peer_support": {
+        "hummingbot": "full",
+        "freqtrade": "full",
+        "nautilustrader": "full",
+        "passivbot": "full",
+        "octobot": "full",
+        "jesse": "partial",
+        "agentkit": "partial"
+      },
+      "blood_port_priority": "P0",
+      "verification_methods": [
+        "integration",
+        "fuzz",
+        "lean"
+      ]
+    },
+    {
+      "id": "live-promotion-gate",
+      "domain": "risk_and_safety",
+      "name": "Live promotion evidence gate",
+      "description": "Require explicit live intent and current evidence before increasing real-money exposure.",
+      "neuratrade_status": "partial",
+      "neuratrade_evidence": [
+        "services/neuratrade-cli-ts/src/scalping/real-money-readiness.ts",
+        "services/neuratrade-cli-ts/src/cli/scalp/paper.ts"
+      ],
+      "peer_support": {
+        "hummingbot": "partial",
+        "freqtrade": "partial",
+        "nautilustrader": "partial",
+        "passivbot": "partial",
+        "octobot": "partial",
+        "jesse": "partial",
+        "agentkit": "none"
+      },
+      "blood_port_priority": "P0",
+      "verification_methods": [
+        "integration",
+        "e2e",
+        "fuzz",
+        "tla_plus"
+      ]
+    },
+    {
+      "id": "operator-cli",
+      "domain": "interfaces",
+      "name": "Operator CLI",
+      "description": "Expose explicit research and operations commands with stable results and errors.",
+      "neuratrade_status": "implemented",
+      "neuratrade_evidence": [
+        "services/neuratrade-cli-ts/src/cli/index.ts",
+        "services/neuratrade-cli-ts/src/cli/scalp.ts",
+        "services/neuratrade-cli-ts/src/cli/kit/kit.ts"
+      ],
+      "peer_support": {
+        "hummingbot": "full",
+        "freqtrade": "full",
+        "nautilustrader": "partial",
+        "passivbot": "full",
+        "octobot": "full",
+        "jesse": "full",
+        "agentkit": "partial"
+      },
+      "blood_port_priority": "P1",
+      "verification_methods": [
+        "e2e"
+      ]
+    },
+    {
+      "id": "rest-and-telegram",
+      "domain": "interfaces",
+      "name": "REST and Telegram controls",
+      "description": "Offer scoped operator queries and controls with predictable error and permission behavior.",
+      "neuratrade_status": "partial",
+      "neuratrade_evidence": [
+        "services/telegram-service/index.ts",
+        "services/neuratrade-cli-ts/src/cli/status.ts"
+      ],
+      "peer_support": {
+        "hummingbot": "partial",
+        "freqtrade": "full",
+        "nautilustrader": "partial",
+        "passivbot": "full",
+        "octobot": "full",
+        "jesse": "partial",
+        "agentkit": "none"
+      },
+      "blood_port_priority": "P2",
+      "verification_methods": [
+        "integration",
+        "e2e"
+      ]
+    },
+    {
+      "id": "mcp-tools",
+      "domain": "interfaces",
+      "name": "MCP tool surface",
+      "description": "Expose typed, capability-scoped tools and default to read-only operation.",
+      "neuratrade_status": "missing",
+      "neuratrade_evidence": [],
+      "peer_support": {
+        "hummingbot": "partial",
+        "freqtrade": "none",
+        "nautilustrader": "none",
+        "passivbot": "none",
+        "octobot": "none",
+        "jesse": "full",
+        "agentkit": "full"
+      },
+      "blood_port_priority": "P2",
+      "verification_methods": [
+        "integration",
+        "e2e"
+      ]
+    },
+    {
+      "id": "acp-agent-interface",
+      "domain": "interfaces",
+      "name": "ACP agent interface",
+      "description": "Delegate research or operator tasks over an explicit protocol without implicit execution authority.",
+      "neuratrade_status": "missing",
+      "neuratrade_evidence": [],
+      "peer_support": {
+        "hummingbot": "none",
+        "freqtrade": "none",
+        "nautilustrader": "none",
+        "passivbot": "none",
+        "octobot": "none",
+        "jesse": "none",
+        "agentkit": "none"
+      },
+      "blood_port_priority": "P2",
+      "verification_methods": [
+        "integration",
+        "e2e"
+      ]
+    },
+    {
+      "id": "deterministic-replay",
+      "domain": "parity_and_replay",
+      "name": "Deterministic event replay",
+      "description": "Produce repeatable, ordered normalized events from pinned input and configuration.",
+      "neuratrade_status": "partial",
+      "neuratrade_evidence": [
+        "services/neuratrade-cli-ts/src/cli/parity-replay.ts",
+        "crates/nt-grid/examples/grid_parity.rs",
+        "crates/nt-ladder/examples/ladder_parity.rs"
+      ],
+      "peer_support": {
+        "hummingbot": "partial",
+        "freqtrade": "partial",
+        "nautilustrader": "full",
+        "passivbot": "full",
+        "octobot": "partial",
+        "jesse": "partial",
+        "agentkit": "none"
+      },
+      "blood_port_priority": "P0",
+      "verification_methods": [
+        "integration",
+        "e2e",
+        "fuzz"
+      ]
+    },
+    {
+      "id": "backtest-paper-live-parity",
+      "domain": "parity_and_replay",
+      "name": "Backtest, paper and live parity",
+      "description": "Separate shared decisions from venue-only fill, latency and reconciliation differences.",
+      "neuratrade_status": "partial",
+      "neuratrade_evidence": [
+        "services/neuratrade-cli-ts/src/paper-trading/ladder-execution-parity.test.ts",
+        "services/neuratrade-cli-ts/scripts/engine-parity-test.ts"
+      ],
+      "peer_support": {
+        "hummingbot": "partial",
+        "freqtrade": "partial",
+        "nautilustrader": "full",
+        "passivbot": "full",
+        "octobot": "partial",
+        "jesse": "partial",
+        "agentkit": "none"
+      },
+      "blood_port_priority": "P0",
+      "verification_methods": [
+        "integration",
+        "e2e",
+        "fuzz"
+      ]
+    },
+    {
+      "id": "restart-and-resume",
+      "domain": "parity_and_replay",
+      "name": "Restart and resume",
+      "description": "Resume from saved cursor and open state without duplicate fills or lost positions.",
+      "neuratrade_status": "partial",
+      "neuratrade_evidence": [
+        "crates/nt-cli/src/main.rs",
+        "crates/nt-grid/src/engine.rs",
+        "crates/nt-ladder/src/lib.rs"
+      ],
+      "peer_support": {
+        "hummingbot": "partial",
+        "freqtrade": "partial",
+        "nautilustrader": "full",
+        "passivbot": "partial",
+        "octobot": "partial",
+        "jesse": "partial",
+        "agentkit": "none"
+      },
+      "blood_port_priority": "P0",
+      "verification_methods": [
+        "integration",
+        "e2e",
+        "fuzz",
+        "tla_plus"
+      ]
+    },
+    {
+      "id": "precision-and-fee-parity",
+      "domain": "parity_and_replay",
+      "name": "Precision and fee parity",
+      "description": "Compare normalized fixed-point quantities, prices and fees at agreed representation boundaries.",
+      "neuratrade_status": "partial",
+      "neuratrade_evidence": [
+        "services/neuratrade-cli-ts/src/utils/money.ts",
+        "crates/nt-risk/src/lib.rs",
+        "crates/nt-grid/examples/grid_parity.rs",
+        "LAWS.bend"
+      ],
+      "peer_support": {
+        "hummingbot": "partial",
+        "freqtrade": "partial",
+        "nautilustrader": "full",
+        "passivbot": "partial",
+        "octobot": "partial",
+        "jesse": "partial",
+        "agentkit": "none"
+      },
+      "blood_port_priority": "P0",
+      "verification_methods": [
+        "integration",
+        "fuzz",
+        "lean"
+      ]
+    },
+    {
+      "id": "integration-e2e-oracles",
+      "domain": "formal_and_fuzz_verification",
+      "name": "Integration and E2E oracles",
+      "description": "Assert adapter and CLI outcomes on pinned input and simulated venue failures.",
+      "neuratrade_status": "implemented",
+      "neuratrade_evidence": [
+        "services/neuratrade-cli-ts/tests/integration/real-money-readiness.integration.test.ts",
+        "services/neuratrade-cli-ts/tests/e2e/real-money-readiness.e2e.test.ts"
+      ],
+      "peer_support": {
+        "hummingbot": "full",
+        "freqtrade": "full",
+        "nautilustrader": "full",
+        "passivbot": "full",
+        "octobot": "full",
+        "jesse": "full",
+        "agentkit": "partial"
+      },
+      "blood_port_priority": "P0",
+      "verification_methods": [
+        "integration",
+        "e2e"
+      ]
+    },
+    {
+      "id": "property-and-fuzz-testing",
+      "domain": "formal_and_fuzz_verification",
+      "name": "Property and fuzz testing",
+      "description": "Generate and shrink malformed, boundary and reordered inputs to check invariants.",
+      "neuratrade_status": "partial",
+      "neuratrade_evidence": [
+        "services/neuratrade-cli-ts/src/scalping/real-money-readiness.property.test.ts"
+      ],
+      "peer_support": {
+        "hummingbot": "partial",
+        "freqtrade": "partial",
+        "nautilustrader": "partial",
+        "passivbot": "partial",
+        "octobot": "partial",
+        "jesse": "partial",
+        "agentkit": "none"
+      },
+      "blood_port_priority": "P1",
+      "verification_methods": [
+        "fuzz"
+      ]
+    },
+    {
+      "id": "tla-state-models",
+      "domain": "formal_and_fuzz_verification",
+      "name": "TLA+ state models",
+      "description": "Model bounded order, risk and restart interleavings with checked invariants.",
+      "neuratrade_status": "planned",
+      "neuratrade_evidence": [
+        "docs/state-machines.md"
+      ],
+      "peer_support": {
+        "hummingbot": "none",
+        "freqtrade": "none",
+        "nautilustrader": "none",
+        "passivbot": "none",
+        "octobot": "none",
+        "jesse": "none",
+        "agentkit": "none"
+      },
+      "blood_port_priority": "P0",
+      "verification_methods": [
+        "tla_plus"
+      ]
+    },
+    {
+      "id": "lean-arithmetic-proofs",
+      "domain": "formal_and_fuzz_verification",
+      "name": "Lean arithmetic proofs",
+      "description": "Prove fixed-width arithmetic and approval predicates imply the documented bounds.",
+      "neuratrade_status": "planned",
+      "neuratrade_evidence": [
+        "LAWS.bend",
+        "PROOF.bend"
+      ],
+      "peer_support": {
+        "hummingbot": "none",
+        "freqtrade": "none",
+        "nautilustrader": "none",
+        "passivbot": "none",
+        "octobot": "none",
+        "jesse": "none",
+        "agentkit": "none"
+      },
+      "blood_port_priority": "P0",
+      "verification_methods": [
+        "lean"
+      ]
+    },
+    {
+      "id": "strategy-package-manifests",
+      "domain": "marketplace_and_revenue",
+      "name": "Strategy package manifests",
+      "description": "Validate portable manifests with versions, provenance and reproducible settings.",
+      "neuratrade_status": "partial",
+      "neuratrade_evidence": [
+        "services/neuratrade-cli-ts/src/rules/spec.ts",
+        "services/neuratrade-cli-ts/src/scalping/strategy-profile.ts"
+      ],
+      "peer_support": {
+        "hummingbot": "partial",
+        "freqtrade": "partial",
+        "nautilustrader": "none",
+        "passivbot": "none",
+        "octobot": "full",
+        "jesse": "partial",
+        "agentkit": "none"
+      },
+      "blood_port_priority": "P2",
+      "verification_methods": [
+        "integration",
+        "e2e"
+      ]
+    },
+    {
+      "id": "marketplace-discovery",
+      "domain": "marketplace_and_revenue",
+      "name": "Marketplace discovery",
+      "description": "Discover and import published strategies without granting live privileges.",
+      "neuratrade_status": "missing",
+      "neuratrade_evidence": [],
+      "peer_support": {
+        "hummingbot": "partial",
+        "freqtrade": "partial",
+        "nautilustrader": "none",
+        "passivbot": "none",
+        "octobot": "partial",
+        "jesse": "none",
+        "agentkit": "none"
+      },
+      "blood_port_priority": "P3",
+      "verification_methods": [
+        "integration",
+        "e2e"
+      ]
+    },
+    {
+      "id": "copytrade-consent-and-bounds",
+      "domain": "marketplace_and_revenue",
+      "name": "Copytrade consent and bounds",
+      "description": "Apply follower-local limits and deduplication to a revocable opt-in leader feed.",
+      "neuratrade_status": "missing",
+      "neuratrade_evidence": [],
+      "peer_support": {
+        "hummingbot": "none",
+        "freqtrade": "none",
+        "nautilustrader": "none",
+        "passivbot": "none",
+        "octobot": "partial",
+        "jesse": "none",
+        "agentkit": "none"
+      },
+      "blood_port_priority": "P3",
+      "verification_methods": [
+        "integration",
+        "e2e",
+        "fuzz",
+        "tla_plus"
+      ]
+    },
+    {
+      "id": "performance-disclosures",
+      "domain": "marketplace_and_revenue",
+      "name": "Performance and fee disclosures",
+      "description": "Distinguish simulated and live returns; show fees, slippage, drawdown and sample windows.",
+      "neuratrade_status": "partial",
+      "neuratrade_evidence": [
+        "services/neuratrade-cli-ts/src/scalping/readiness.ts",
+        "services/neuratrade-cli-ts/src/scalping/backtest.ts"
+      ],
+      "peer_support": {
+        "hummingbot": "partial",
+        "freqtrade": "full",
+        "nautilustrader": "partial",
+        "passivbot": "full",
+        "octobot": "partial",
+        "jesse": "partial",
+        "agentkit": "none"
+      },
+      "blood_port_priority": "P2",
+      "verification_methods": [
+        "integration",
+        "e2e"
+      ]
+    }
+  ]
+}

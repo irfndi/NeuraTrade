@@ -1,0 +1,44 @@
+# Default template: Hyperliquid Perp DEX connection (API/Agent wallet)
+# Copy to $NEURATRADE_HOME/connections/<your-id>.toml and bind your signer ref.
+# Use an API/agent wallet with trade-only permissions (no withdrawal rights).
+
+schema_version = 1
+id = "hyperliquid-default"
+kind = "perp_dex"
+venue = "hyperliquid"
+network = "testnet" # testnet | mainnet
+enabled = true
+
+[auth]
+signer_ref = "env:HYPERLIQUID_AGENT_PRIVATE_KEY"
+# Prefer external signer in production:
+# signer_ref = "wallet_signer:ipc:/run/neuratrade/signer.sock"
+
+[chain]
+chain_id = 421614 # Arbitrum Sepolia testnet (use 42161 for Arbitrum One mainnet)
+rpc_url_ref = "env:HYPERLIQUID_API_URL"
+wallet_address_ref = "env:HYPERLIQUID_VAULT_ADDRESS"
+max_slippage_bps = 15
+
+[limits]
+max_total_capital_usdt = "500.00"
+max_concurrent_profiles = 4
+rate_limit_rps = 10
+max_open_orders = 25
+
+[fees]
+taker_fee_bp = 4
+maker_fee_bp = 1
+default_slippage_bp = 3
+funding_interval_hours = 1
+
+[defaults]
+product_type = "PERP"
+margin_mode = "isolated"
+leverage = 3
+timeframe = "5m"
+
+[attribution]
+# Optional Hyperliquid builder attribution for live adapter routing (never a secret).
+builder_code = ""
+builder_fee_bp = 0

@@ -1,0 +1,1328 @@
+[
+  {
+    "name": "basic_lev1",
+    "inputs": {
+      "market": {
+        "exchange": "bybit-futures",
+        "symbol": "BTC/USDT:USDT",
+        "timeframe": "15m"
+      },
+      "bar_ms": 900000,
+      "initial_capital": 100,
+      "starting_capital": 100,
+      "first_bar_index": 0,
+      "config": {
+        "step_bp": 100,
+        "grid_max_grids": 5,
+        "grid_pause_after_loss_bars": 0,
+        "rungs": 2,
+        "target_ratio_x100": 100,
+        "only_with_trend": false,
+        "chop_gate_adx": 0,
+        "max_hold_bars": 0,
+        "stop_ratio_x100": 0,
+        "conservative_intrabar": true,
+        "max_drawdown_pct": 0,
+        "slippage_bps": 0
+      },
+      "sizing": {
+        "max_position_pct": 100,
+        "leverage": 1,
+        "max_leverage": 10,
+        "fully_dynamic": false,
+        "maker_fee_bp": 5,
+        "taker_fee_bp": 5,
+        "entry_cross_bps": 0
+      },
+      "candles": [
+        {
+          "ts_ms": 0,
+          "open": 100,
+          "high": 100,
+          "low": 100,
+          "close": 100,
+          "volume": 1
+        },
+        {
+          "ts_ms": 900000,
+          "open": 100,
+          "high": 101,
+          "low": 98.8,
+          "close": 99,
+          "volume": 1
+        },
+        {
+          "ts_ms": 1800000,
+          "open": 99,
+          "high": 101.2,
+          "low": 99,
+          "close": 100.8,
+          "volume": 1
+        },
+        {
+          "ts_ms": 2700000,
+          "open": 100.8,
+          "high": 100.8,
+          "low": 100.8,
+          "close": 100.8,
+          "volume": 1
+        }
+      ]
+    },
+    "ts": {
+      "fills": [
+        {
+          "ts_ms": 900000,
+          "side": "long",
+          "rung": 1,
+          "level": "99",
+          "price": "99",
+          "qty": "0.50505051"
+        },
+        {
+          "ts_ms": 900000,
+          "side": "short",
+          "rung": 1,
+          "level": "101",
+          "price": "101",
+          "qty": "0.4950495"
+        }
+      ],
+      "ledger": [
+        {
+          "entry_ts_ms": 900000,
+          "ts_ms": 1800000,
+          "side": "long",
+          "rung": 1,
+          "reason": "target",
+          "entry_price": "99",
+          "exit_price": "100",
+          "qty": "0.50505050505050505051",
+          "capital_before": "100",
+          "capital_after": "100.4550505050505",
+          "realized_pnl": "0.4550505050505",
+          "fee": "0.05"
+        },
+        {
+          "entry_ts_ms": 900000,
+          "ts_ms": 1800000,
+          "side": "short",
+          "rung": 1,
+          "reason": "target",
+          "entry_price": "101",
+          "exit_price": "100",
+          "qty": "0.4950495049504950495",
+          "capital_before": "100.4550505050505",
+          "capital_after": "100.902125210021002",
+          "realized_pnl": "0.447074704970502",
+          "fee": "0.05022752525252525"
+        }
+      ],
+      "bar_state": [
+        {
+          "ts_ms": 0,
+          "capital": "100",
+          "peak_capital": "100",
+          "paused": 0
+        },
+        {
+          "ts_ms": 900000,
+          "capital": "100",
+          "peak_capital": "100",
+          "paused": 0
+        },
+        {
+          "ts_ms": 1800000,
+          "capital": "100.902125210021002",
+          "peak_capital": "100.902125210021002",
+          "paused": 0
+        },
+        {
+          "ts_ms": 2700000,
+          "capital": "100.902125210021002",
+          "peak_capital": "100.902125210021002",
+          "paused": 0
+        }
+      ],
+      "final_state": {
+        "capital": "100.902125210021002",
+        "peak_capital": "100.902125210021002",
+        "wins": 2,
+        "losses": 0,
+        "paused": 0,
+        "long_base": "100.8",
+        "short_base": "100.8",
+        "long_rungs": [
+          {
+            "rung": 1,
+            "side": "long",
+            "filled": false,
+            "level": "99.792",
+            "step": "1.008",
+            "entry_price": "0",
+            "entry_bar": 0,
+            "entry_ts_ms": 0,
+            "qty": "0"
+          },
+          {
+            "rung": 2,
+            "side": "long",
+            "filled": false,
+            "level": "98.78399999999999",
+            "step": "1.008",
+            "entry_price": "0",
+            "entry_bar": 0,
+            "entry_ts_ms": 0,
+            "qty": "0"
+          }
+        ],
+        "short_rungs": [
+          {
+            "rung": 1,
+            "side": "short",
+            "filled": false,
+            "level": "101.80799999999999",
+            "step": "1.008",
+            "entry_price": "0",
+            "entry_bar": 0,
+            "entry_ts_ms": 0,
+            "qty": "0"
+          },
+          {
+            "rung": 2,
+            "side": "short",
+            "filled": false,
+            "level": "102.816",
+            "step": "1.008",
+            "entry_price": "0",
+            "entry_bar": 0,
+            "entry_ts_ms": 0,
+            "qty": "0"
+          }
+        ]
+      },
+      "native_state": {
+        "pause_elapsed": 0,
+        "provisional_paused": 0
+      }
+    },
+    "rust": {
+      "bar_state": [
+        {
+          "capital": "100",
+          "paused": 0,
+          "peak_capital": "100",
+          "ts_ms": 0
+        },
+        {
+          "capital": "100",
+          "paused": 0,
+          "peak_capital": "100",
+          "ts_ms": 900000
+        },
+        {
+          "capital": "100.902126",
+          "paused": 0,
+          "peak_capital": "100.902126",
+          "ts_ms": 1800000
+        },
+        {
+          "capital": "100.902126",
+          "paused": 0,
+          "peak_capital": "100.902126",
+          "ts_ms": 2700000
+        }
+      ],
+      "fills": [
+        {
+          "level": "99",
+          "price": "99",
+          "qty": "0.50505",
+          "rung": 1,
+          "side": "long",
+          "ts_ms": 900000
+        },
+        {
+          "level": "101",
+          "price": "101",
+          "qty": "0.495049",
+          "rung": 1,
+          "side": "short",
+          "ts_ms": 900000
+        }
+      ],
+      "final_state": {
+        "capital": "100.902126",
+        "long_base": "100.8",
+        "long_rungs": [
+          {
+            "entry_bar": 0,
+            "entry_price": "0",
+            "entry_ts_ms": 0,
+            "filled": false,
+            "level": "99.792",
+            "qty": "0",
+            "rung": 1,
+            "side": "long",
+            "step": "1.008"
+          },
+          {
+            "entry_bar": 0,
+            "entry_price": "0",
+            "entry_ts_ms": 0,
+            "filled": false,
+            "level": "98.784",
+            "qty": "0",
+            "rung": 2,
+            "side": "long",
+            "step": "1.008"
+          }
+        ],
+        "losses": 0,
+        "paused": 0,
+        "peak_capital": "100.902126",
+        "short_base": "100.8",
+        "short_rungs": [
+          {
+            "entry_bar": 0,
+            "entry_price": "0",
+            "entry_ts_ms": 0,
+            "filled": false,
+            "level": "101.808",
+            "qty": "0",
+            "rung": 1,
+            "side": "short",
+            "step": "1.008"
+          },
+          {
+            "entry_bar": 0,
+            "entry_price": "0",
+            "entry_ts_ms": 0,
+            "filled": false,
+            "level": "102.816",
+            "qty": "0",
+            "rung": 2,
+            "side": "short",
+            "step": "1.008"
+          }
+        ],
+        "wins": 2
+      },
+      "ledger": [
+        {
+          "capital_after": "100.455051",
+          "capital_before": "100",
+          "entry_price": "99",
+          "entry_ts_ms": 900000,
+          "exit_price": "100",
+          "fee": "0.05",
+          "qty": "0.50505",
+          "realized_pnl": "0.455051",
+          "reason": "target",
+          "rung": 1,
+          "side": "long",
+          "ts_ms": 1800000
+        },
+        {
+          "capital_after": "100.902126",
+          "capital_before": "100.455051",
+          "entry_price": "101",
+          "entry_ts_ms": 900000,
+          "exit_price": "100",
+          "fee": "0.050227",
+          "qty": "0.495049",
+          "realized_pnl": "0.447075",
+          "reason": "target",
+          "rung": 1,
+          "side": "short",
+          "ts_ms": 1800000
+        }
+      ],
+      "native_state": {
+        "bars_consumed": 4,
+        "last_ts_ms": 2700000
+      }
+    }
+  },
+  {
+    "name": "basic_lev3",
+    "inputs": {
+      "market": {
+        "exchange": "bybit-futures",
+        "symbol": "BTC/USDT:USDT",
+        "timeframe": "15m"
+      },
+      "bar_ms": 900000,
+      "initial_capital": 100,
+      "starting_capital": 100,
+      "first_bar_index": 0,
+      "config": {
+        "step_bp": 100,
+        "grid_max_grids": 5,
+        "grid_pause_after_loss_bars": 0,
+        "rungs": 2,
+        "target_ratio_x100": 100,
+        "only_with_trend": false,
+        "chop_gate_adx": 0,
+        "max_hold_bars": 0,
+        "stop_ratio_x100": 0,
+        "conservative_intrabar": true,
+        "max_drawdown_pct": 0,
+        "slippage_bps": 0
+      },
+      "sizing": {
+        "max_position_pct": 100,
+        "leverage": 3,
+        "max_leverage": 10,
+        "fully_dynamic": false,
+        "maker_fee_bp": 5,
+        "taker_fee_bp": 5,
+        "entry_cross_bps": 0
+      },
+      "candles": [
+        {
+          "ts_ms": 0,
+          "open": 100,
+          "high": 100,
+          "low": 100,
+          "close": 100,
+          "volume": 1
+        },
+        {
+          "ts_ms": 900000,
+          "open": 100,
+          "high": 101,
+          "low": 98.8,
+          "close": 99,
+          "volume": 1
+        },
+        {
+          "ts_ms": 1800000,
+          "open": 99,
+          "high": 101.2,
+          "low": 99,
+          "close": 100.8,
+          "volume": 1
+        },
+        {
+          "ts_ms": 2700000,
+          "open": 100.8,
+          "high": 100.8,
+          "low": 100.8,
+          "close": 100.8,
+          "volume": 1
+        }
+      ]
+    },
+    "ts": {
+      "fills": [
+        {
+          "ts_ms": 900000,
+          "side": "long",
+          "rung": 1,
+          "level": "99",
+          "price": "99",
+          "qty": "0.50505051"
+        },
+        {
+          "ts_ms": 900000,
+          "side": "short",
+          "rung": 1,
+          "level": "101",
+          "price": "101",
+          "qty": "0.4950495"
+        }
+      ],
+      "ledger": [
+        {
+          "entry_ts_ms": 900000,
+          "ts_ms": 1800000,
+          "side": "long",
+          "rung": 1,
+          "reason": "target",
+          "entry_price": "99",
+          "exit_price": "100",
+          "qty": "0.50505050505050505051",
+          "capital_before": "100",
+          "capital_after": "101.3651515151515",
+          "realized_pnl": "1.3651515151515",
+          "fee": "0.15"
+        },
+        {
+          "entry_ts_ms": 900000,
+          "ts_ms": 1800000,
+          "side": "short",
+          "rung": 1,
+          "reason": "target",
+          "entry_price": "101",
+          "exit_price": "100",
+          "qty": "0.4950495049504950495",
+          "capital_before": "101.3651515151515",
+          "capital_after": "102.71852683018299773",
+          "realized_pnl": "1.35337531503149773",
+          "fee": "0.15204772727272725"
+        }
+      ],
+      "bar_state": [
+        {
+          "ts_ms": 0,
+          "capital": "100",
+          "peak_capital": "100",
+          "paused": 0
+        },
+        {
+          "ts_ms": 900000,
+          "capital": "100",
+          "peak_capital": "100",
+          "paused": 0
+        },
+        {
+          "ts_ms": 1800000,
+          "capital": "102.71852683018299773",
+          "peak_capital": "102.71852683018299773",
+          "paused": 0
+        },
+        {
+          "ts_ms": 2700000,
+          "capital": "102.71852683018299773",
+          "peak_capital": "102.71852683018299773",
+          "paused": 0
+        }
+      ],
+      "final_state": {
+        "capital": "102.71852683018299773",
+        "peak_capital": "102.71852683018299773",
+        "wins": 2,
+        "losses": 0,
+        "paused": 0,
+        "long_base": "100.8",
+        "short_base": "100.8",
+        "long_rungs": [
+          {
+            "rung": 1,
+            "side": "long",
+            "filled": false,
+            "level": "99.792",
+            "step": "1.008",
+            "entry_price": "0",
+            "entry_bar": 0,
+            "entry_ts_ms": 0,
+            "qty": "0"
+          },
+          {
+            "rung": 2,
+            "side": "long",
+            "filled": false,
+            "level": "98.78399999999999",
+            "step": "1.008",
+            "entry_price": "0",
+            "entry_bar": 0,
+            "entry_ts_ms": 0,
+            "qty": "0"
+          }
+        ],
+        "short_rungs": [
+          {
+            "rung": 1,
+            "side": "short",
+            "filled": false,
+            "level": "101.80799999999999",
+            "step": "1.008",
+            "entry_price": "0",
+            "entry_bar": 0,
+            "entry_ts_ms": 0,
+            "qty": "0"
+          },
+          {
+            "rung": 2,
+            "side": "short",
+            "filled": false,
+            "level": "102.816",
+            "step": "1.008",
+            "entry_price": "0",
+            "entry_bar": 0,
+            "entry_ts_ms": 0,
+            "qty": "0"
+          }
+        ]
+      },
+      "native_state": {
+        "pause_elapsed": 0,
+        "provisional_paused": 0
+      }
+    },
+    "rust": {
+      "bar_state": [
+        {
+          "capital": "100",
+          "paused": 0,
+          "peak_capital": "100",
+          "ts_ms": 0
+        },
+        {
+          "capital": "100",
+          "paused": 0,
+          "peak_capital": "100",
+          "ts_ms": 900000
+        },
+        {
+          "capital": "102.718527",
+          "paused": 0,
+          "peak_capital": "102.718527",
+          "ts_ms": 1800000
+        },
+        {
+          "capital": "102.718527",
+          "paused": 0,
+          "peak_capital": "102.718527",
+          "ts_ms": 2700000
+        }
+      ],
+      "fills": [
+        {
+          "level": "99",
+          "price": "99",
+          "qty": "0.50505",
+          "rung": 1,
+          "side": "long",
+          "ts_ms": 900000
+        },
+        {
+          "level": "101",
+          "price": "101",
+          "qty": "0.495049",
+          "rung": 1,
+          "side": "short",
+          "ts_ms": 900000
+        }
+      ],
+      "final_state": {
+        "capital": "102.718527",
+        "long_base": "100.8",
+        "long_rungs": [
+          {
+            "entry_bar": 0,
+            "entry_price": "0",
+            "entry_ts_ms": 0,
+            "filled": false,
+            "level": "99.792",
+            "qty": "0",
+            "rung": 1,
+            "side": "long",
+            "step": "1.008"
+          },
+          {
+            "entry_bar": 0,
+            "entry_price": "0",
+            "entry_ts_ms": 0,
+            "filled": false,
+            "level": "98.784",
+            "qty": "0",
+            "rung": 2,
+            "side": "long",
+            "step": "1.008"
+          }
+        ],
+        "losses": 0,
+        "paused": 0,
+        "peak_capital": "102.718527",
+        "short_base": "100.8",
+        "short_rungs": [
+          {
+            "entry_bar": 0,
+            "entry_price": "0",
+            "entry_ts_ms": 0,
+            "filled": false,
+            "level": "101.808",
+            "qty": "0",
+            "rung": 1,
+            "side": "short",
+            "step": "1.008"
+          },
+          {
+            "entry_bar": 0,
+            "entry_price": "0",
+            "entry_ts_ms": 0,
+            "filled": false,
+            "level": "102.816",
+            "qty": "0",
+            "rung": 2,
+            "side": "short",
+            "step": "1.008"
+          }
+        ],
+        "wins": 2
+      },
+      "ledger": [
+        {
+          "capital_after": "101.365152",
+          "capital_before": "100",
+          "entry_price": "99",
+          "entry_ts_ms": 900000,
+          "exit_price": "100",
+          "fee": "0.15",
+          "qty": "0.50505",
+          "realized_pnl": "1.365152",
+          "reason": "target",
+          "rung": 1,
+          "side": "long",
+          "ts_ms": 1800000
+        },
+        {
+          "capital_after": "102.718527",
+          "capital_before": "101.365152",
+          "entry_price": "101",
+          "entry_ts_ms": 900000,
+          "exit_price": "100",
+          "fee": "0.152047",
+          "qty": "0.495049",
+          "realized_pnl": "1.353375",
+          "reason": "target",
+          "rung": 1,
+          "side": "short",
+          "ts_ms": 1800000
+        }
+      ],
+      "native_state": {
+        "bars_consumed": 4,
+        "last_ts_ms": 2700000
+      }
+    }
+  },
+  {
+    "name": "drawdown_latch",
+    "inputs": {
+      "market": {
+        "exchange": "bybit-futures",
+        "symbol": "BTC/USDT:USDT",
+        "timeframe": "15m"
+      },
+      "bar_ms": 900000,
+      "initial_capital": 100,
+      "starting_capital": 91,
+      "first_bar_index": 1,
+      "config": {
+        "step_bp": 100,
+        "grid_max_grids": 5,
+        "grid_pause_after_loss_bars": 3,
+        "rungs": 2,
+        "target_ratio_x100": 100,
+        "only_with_trend": false,
+        "chop_gate_adx": 0,
+        "max_hold_bars": 0,
+        "stop_ratio_x100": 0,
+        "conservative_intrabar": true,
+        "max_drawdown_pct": 8,
+        "slippage_bps": 0
+      },
+      "sizing": {
+        "max_position_pct": 100,
+        "leverage": 1,
+        "max_leverage": 10,
+        "fully_dynamic": false,
+        "maker_fee_bp": 5,
+        "taker_fee_bp": 5,
+        "entry_cross_bps": 0
+      },
+      "candles": [
+        {
+          "ts_ms": 900000,
+          "open": 100,
+          "high": 100.1,
+          "low": 99.9,
+          "close": 100,
+          "volume": 1
+        },
+        {
+          "ts_ms": 1800000,
+          "open": 100,
+          "high": 100.1,
+          "low": 99.9,
+          "close": 100,
+          "volume": 1
+        },
+        {
+          "ts_ms": 2700000,
+          "open": 100,
+          "high": 100.1,
+          "low": 99.9,
+          "close": 100,
+          "volume": 1
+        },
+        {
+          "ts_ms": 3600000,
+          "open": 100,
+          "high": 100.1,
+          "low": 99.9,
+          "close": 100,
+          "volume": 1
+        },
+        {
+          "ts_ms": 4500000,
+          "open": 100,
+          "high": 99,
+          "low": 98.9,
+          "close": 99.3,
+          "volume": 1
+        }
+      ]
+    },
+    "ts": {
+      "fills": [
+        {
+          "ts_ms": 4500000,
+          "side": "long",
+          "rung": 1,
+          "level": "99",
+          "price": "99",
+          "qty": "0.45959596"
+        }
+      ],
+      "ledger": [],
+      "bar_state": [
+        {
+          "ts_ms": 900000,
+          "capital": "91",
+          "peak_capital": "91",
+          "paused": 3
+        },
+        {
+          "ts_ms": 1800000,
+          "capital": "91",
+          "peak_capital": "91",
+          "paused": 2
+        },
+        {
+          "ts_ms": 2700000,
+          "capital": "91",
+          "peak_capital": "91",
+          "paused": 1
+        },
+        {
+          "ts_ms": 3600000,
+          "capital": "91",
+          "peak_capital": "91",
+          "paused": 0
+        },
+        {
+          "ts_ms": 4500000,
+          "capital": "91",
+          "peak_capital": "91",
+          "paused": 0
+        }
+      ],
+      "final_state": {
+        "capital": "91",
+        "peak_capital": "91",
+        "wins": 0,
+        "losses": 0,
+        "paused": 0,
+        "long_base": "100",
+        "short_base": "100",
+        "long_rungs": [
+          {
+            "rung": 1,
+            "side": "long",
+            "filled": true,
+            "level": "99",
+            "step": "1",
+            "entry_price": "99",
+            "entry_bar": 5,
+            "entry_ts_ms": 4500000,
+            "qty": "0.45959595959595959596"
+          },
+          {
+            "rung": 2,
+            "side": "long",
+            "filled": false,
+            "level": "98",
+            "step": "1",
+            "entry_price": "0",
+            "entry_bar": 0,
+            "entry_ts_ms": 0,
+            "qty": "0"
+          }
+        ],
+        "short_rungs": [
+          {
+            "rung": 1,
+            "side": "short",
+            "filled": false,
+            "level": "101",
+            "step": "1",
+            "entry_price": "0",
+            "entry_bar": 0,
+            "entry_ts_ms": 0,
+            "qty": "0"
+          },
+          {
+            "rung": 2,
+            "side": "short",
+            "filled": false,
+            "level": "102",
+            "step": "1",
+            "entry_price": "0",
+            "entry_bar": 0,
+            "entry_ts_ms": 0,
+            "qty": "0"
+          }
+        ]
+      },
+      "native_state": {
+        "pause_elapsed": 0,
+        "provisional_paused": 0
+      }
+    },
+    "rust": {
+      "bar_state": [
+        {
+          "capital": "91",
+          "paused": 3,
+          "peak_capital": "91",
+          "ts_ms": 900000
+        },
+        {
+          "capital": "91",
+          "paused": 2,
+          "peak_capital": "91",
+          "ts_ms": 1800000
+        },
+        {
+          "capital": "91",
+          "paused": 1,
+          "peak_capital": "91",
+          "ts_ms": 2700000
+        },
+        {
+          "capital": "91",
+          "paused": 0,
+          "peak_capital": "91",
+          "ts_ms": 3600000
+        },
+        {
+          "capital": "91",
+          "paused": 0,
+          "peak_capital": "91",
+          "ts_ms": 4500000
+        }
+      ],
+      "fills": [
+        {
+          "level": "99",
+          "price": "99",
+          "qty": "0.459595",
+          "rung": 1,
+          "side": "long",
+          "ts_ms": 4500000
+        }
+      ],
+      "final_state": {
+        "capital": "91",
+        "long_base": "100",
+        "long_rungs": [
+          {
+            "entry_bar": 5,
+            "entry_price": "99",
+            "entry_ts_ms": 4500000,
+            "filled": true,
+            "level": "99",
+            "qty": "0.459595",
+            "rung": 1,
+            "side": "long",
+            "step": "1"
+          },
+          {
+            "entry_bar": 0,
+            "entry_price": "0",
+            "entry_ts_ms": 0,
+            "filled": false,
+            "level": "98",
+            "qty": "0",
+            "rung": 2,
+            "side": "long",
+            "step": "1"
+          }
+        ],
+        "losses": 0,
+        "paused": 0,
+        "peak_capital": "91",
+        "short_base": "100",
+        "short_rungs": [
+          {
+            "entry_bar": 0,
+            "entry_price": "0",
+            "entry_ts_ms": 0,
+            "filled": false,
+            "level": "101",
+            "qty": "0",
+            "rung": 1,
+            "side": "short",
+            "step": "1"
+          },
+          {
+            "entry_bar": 0,
+            "entry_price": "0",
+            "entry_ts_ms": 0,
+            "filled": false,
+            "level": "102",
+            "qty": "0",
+            "rung": 2,
+            "side": "short",
+            "step": "1"
+          }
+        ],
+        "wins": 0
+      },
+      "ledger": [],
+      "native_state": {
+        "bars_consumed": 2,
+        "last_ts_ms": 4500000
+      }
+    }
+  },
+  {
+    "name": "entry_cross_15bps",
+    "inputs": {
+      "market": {
+        "exchange": "bybit-futures",
+        "symbol": "BTC/USDT:USDT",
+        "timeframe": "15m"
+      },
+      "bar_ms": 900000,
+      "initial_capital": 100,
+      "starting_capital": 100,
+      "first_bar_index": 0,
+      "config": {
+        "step_bp": 100,
+        "grid_max_grids": 5,
+        "grid_pause_after_loss_bars": 0,
+        "rungs": 2,
+        "target_ratio_x100": 100,
+        "only_with_trend": false,
+        "chop_gate_adx": 0,
+        "max_hold_bars": 0,
+        "stop_ratio_x100": 0,
+        "conservative_intrabar": true,
+        "max_drawdown_pct": 0,
+        "slippage_bps": 0
+      },
+      "sizing": {
+        "max_position_pct": 100,
+        "leverage": 1,
+        "max_leverage": 10,
+        "fully_dynamic": false,
+        "maker_fee_bp": 5,
+        "taker_fee_bp": 5,
+        "entry_cross_bps": 15
+      },
+      "candles": [
+        {
+          "ts_ms": 0,
+          "open": 100,
+          "high": 100,
+          "low": 100,
+          "close": 100,
+          "volume": 1
+        },
+        {
+          "ts_ms": 900000,
+          "open": 100,
+          "high": 101,
+          "low": 98.8,
+          "close": 99,
+          "volume": 1
+        },
+        {
+          "ts_ms": 1800000,
+          "open": 99,
+          "high": 101.2,
+          "low": 99,
+          "close": 100.8,
+          "volume": 1
+        },
+        {
+          "ts_ms": 2700000,
+          "open": 100.8,
+          "high": 100.8,
+          "low": 100.8,
+          "close": 100.8,
+          "volume": 1
+        }
+      ]
+    },
+    "ts": {
+      "fills": [
+        {
+          "ts_ms": 900000,
+          "side": "long",
+          "rung": 1,
+          "level": "99",
+          "price": "99",
+          "qty": "0.50505051"
+        },
+        {
+          "ts_ms": 900000,
+          "side": "short",
+          "rung": 1,
+          "level": "101",
+          "price": "101",
+          "qty": "0.4950495"
+        }
+      ],
+      "ledger": [
+        {
+          "entry_ts_ms": 900000,
+          "ts_ms": 1800000,
+          "side": "long",
+          "rung": 1,
+          "reason": "target",
+          "entry_price": "99",
+          "exit_price": "100",
+          "qty": "0.50505050505050505051",
+          "capital_before": "100",
+          "capital_after": "100.3800505050505",
+          "realized_pnl": "0.3800505050505",
+          "fee": "0.125"
+        },
+        {
+          "entry_ts_ms": 900000,
+          "ts_ms": 1800000,
+          "side": "short",
+          "rung": 1,
+          "reason": "target",
+          "entry_price": "101",
+          "exit_price": "100",
+          "qty": "0.4950495049504950495",
+          "capital_before": "100.3800505050505",
+          "capital_after": "100.75150638501350125",
+          "realized_pnl": "0.37145587996300125",
+          "fee": "0.125475063131313125"
+        }
+      ],
+      "bar_state": [
+        {
+          "ts_ms": 0,
+          "capital": "100",
+          "peak_capital": "100",
+          "paused": 0
+        },
+        {
+          "ts_ms": 900000,
+          "capital": "100",
+          "peak_capital": "100",
+          "paused": 0
+        },
+        {
+          "ts_ms": 1800000,
+          "capital": "100.75150638501350125",
+          "peak_capital": "100.75150638501350125",
+          "paused": 0
+        },
+        {
+          "ts_ms": 2700000,
+          "capital": "100.75150638501350125",
+          "peak_capital": "100.75150638501350125",
+          "paused": 0
+        }
+      ],
+      "final_state": {
+        "capital": "100.75150638501350125",
+        "peak_capital": "100.75150638501350125",
+        "wins": 2,
+        "losses": 0,
+        "paused": 0,
+        "long_base": "100.8",
+        "short_base": "100.8",
+        "long_rungs": [
+          {
+            "rung": 1,
+            "side": "long",
+            "filled": false,
+            "level": "99.792",
+            "step": "1.008",
+            "entry_price": "0",
+            "entry_bar": 0,
+            "entry_ts_ms": 0,
+            "qty": "0"
+          },
+          {
+            "rung": 2,
+            "side": "long",
+            "filled": false,
+            "level": "98.78399999999999",
+            "step": "1.008",
+            "entry_price": "0",
+            "entry_bar": 0,
+            "entry_ts_ms": 0,
+            "qty": "0"
+          }
+        ],
+        "short_rungs": [
+          {
+            "rung": 1,
+            "side": "short",
+            "filled": false,
+            "level": "101.80799999999999",
+            "step": "1.008",
+            "entry_price": "0",
+            "entry_bar": 0,
+            "entry_ts_ms": 0,
+            "qty": "0"
+          },
+          {
+            "rung": 2,
+            "side": "short",
+            "filled": false,
+            "level": "102.816",
+            "step": "1.008",
+            "entry_price": "0",
+            "entry_bar": 0,
+            "entry_ts_ms": 0,
+            "qty": "0"
+          }
+        ]
+      },
+      "native_state": {
+        "pause_elapsed": 0,
+        "provisional_paused": 0
+      }
+    },
+    "rust": {
+      "bar_state": [
+        {
+          "capital": "100",
+          "paused": 0,
+          "peak_capital": "100",
+          "ts_ms": 0
+        },
+        {
+          "capital": "100",
+          "paused": 0,
+          "peak_capital": "100",
+          "ts_ms": 900000
+        },
+        {
+          "capital": "100.751507",
+          "paused": 0,
+          "peak_capital": "100.751507",
+          "ts_ms": 1800000
+        },
+        {
+          "capital": "100.751507",
+          "paused": 0,
+          "peak_capital": "100.751507",
+          "ts_ms": 2700000
+        }
+      ],
+      "fills": [
+        {
+          "level": "99",
+          "price": "99",
+          "qty": "0.50505",
+          "rung": 1,
+          "side": "long",
+          "ts_ms": 900000
+        },
+        {
+          "level": "101",
+          "price": "101",
+          "qty": "0.495049",
+          "rung": 1,
+          "side": "short",
+          "ts_ms": 900000
+        }
+      ],
+      "final_state": {
+        "capital": "100.751507",
+        "long_base": "100.8",
+        "long_rungs": [
+          {
+            "entry_bar": 0,
+            "entry_price": "0",
+            "entry_ts_ms": 0,
+            "filled": false,
+            "level": "99.792",
+            "qty": "0",
+            "rung": 1,
+            "side": "long",
+            "step": "1.008"
+          },
+          {
+            "entry_bar": 0,
+            "entry_price": "0",
+            "entry_ts_ms": 0,
+            "filled": false,
+            "level": "98.784",
+            "qty": "0",
+            "rung": 2,
+            "side": "long",
+            "step": "1.008"
+          }
+        ],
+        "losses": 0,
+        "paused": 0,
+        "peak_capital": "100.751507",
+        "short_base": "100.8",
+        "short_rungs": [
+          {
+            "entry_bar": 0,
+            "entry_price": "0",
+            "entry_ts_ms": 0,
+            "filled": false,
+            "level": "101.808",
+            "qty": "0",
+            "rung": 1,
+            "side": "short",
+            "step": "1.008"
+          },
+          {
+            "entry_bar": 0,
+            "entry_price": "0",
+            "entry_ts_ms": 0,
+            "filled": false,
+            "level": "102.816",
+            "qty": "0",
+            "rung": 2,
+            "side": "short",
+            "step": "1.008"
+          }
+        ],
+        "wins": 2
+      },
+      "ledger": [
+        {
+          "capital_after": "100.380051",
+          "capital_before": "100",
+          "entry_price": "99",
+          "entry_ts_ms": 900000,
+          "exit_price": "100",
+          "fee": "0.125",
+          "qty": "0.50505",
+          "realized_pnl": "0.380051",
+          "reason": "target",
+          "rung": 1,
+          "side": "long",
+          "ts_ms": 1800000
+        },
+        {
+          "capital_after": "100.751507",
+          "capital_before": "100.380051",
+          "entry_price": "101",
+          "entry_ts_ms": 900000,
+          "exit_price": "100",
+          "fee": "0.125475",
+          "qty": "0.495049",
+          "realized_pnl": "0.371456",
+          "reason": "target",
+          "rung": 1,
+          "side": "short",
+          "ts_ms": 1800000
+        }
+      ],
+      "native_state": {
+        "bars_consumed": 4,
+        "last_ts_ms": 2700000
+      }
+    }
+  }
+]

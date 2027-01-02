@@ -57,6 +57,7 @@
   "license": "MIT",
   "overrides": {
     "sharp": ">=0.35.5",
-    "tinypool": "^2.2.0"
+    "tinypool": "^2.2.0",
+    "ws": "8.23.4"
   }
 }
