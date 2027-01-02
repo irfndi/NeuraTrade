@@ -25,7 +25,7 @@ def normalize_value(value):
         except InvalidOperation:
             return value
         if d.is_finite():
-            return format(d.normalize(), "f") if d != 0 else "0"
+            return d
     return value
 
 
