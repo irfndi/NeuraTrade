@@ -1,0 +1,88 @@
+name: TLA+ risk model
+
+on:
+  pull_request:
+    paths: &risk-model-paths
+      - '.github/workflows/tla-blood.yml'
+      - '.blood-version'
+      - '.tla-blood-version'
+      - 'verification/tla/**'
+      - 'crates/nt-risk/**'
+      - 'crates/nt-execution/**'
+      - 'services/neuratrade-cli-ts/src/risk/**'
+      - 'services/neuratrade-cli-ts/src/paper-trading/grid-engine.ts'
+  push:
+    branches: [main]
+    paths: *risk-model-paths
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  risk-model:
+    name: tla-blood risk model (advisory)
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    continue-on-error: true
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.2.2
+        with:
+          persist-credentials: false
+
+      - name: Read toolchain pins
+        id: pins
+        run: |
+          blood_version="$(<.blood-version)"
+          tla_blood_sha="$(<.tla-blood-version)"
+          [[ "$blood_version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]
+          [[ "$tla_blood_sha" =~ ^([0-9a-f]{40}|[0-9a-f]{64})$ ]]
+          echo "blood_version=$blood_version" >> "$GITHUB_OUTPUT"
+          echo "tla_blood_sha=$tla_blood_sha" >> "$GITHUB_OUTPUT"
+
+      - name: Check out pinned tla-blood
+        env:
+          TLA_BLOOD_SHA: ${{ steps.pins.outputs.tla_blood_sha }}
+        run: |
+          object_format=sha1
+          if [[ ${#TLA_BLOOD_SHA} -eq 64 ]]; then
+            object_format=sha256
+          fi
+          git init --object-format="$object_format" tla-blood
+          git -C tla-blood remote add origin https://github.com/irfndi/tla-blood.git
+          git -C tla-blood fetch --depth 1 origin "$TLA_BLOOD_SHA"
+          git -C tla-blood checkout --detach "$TLA_BLOOD_SHA"
+
+      - name: Install pinned Blood
+        env:
+          BLOOD_VERSION: ${{ steps.pins.outputs.blood_version }}
+        run: |
+          installer="$RUNNER_TEMP/blood-install.sh"
+          curl -fsSL "https://raw.githubusercontent.com/anomalyco/blood/v${BLOOD_VERSION}/tools/install/install.sh" -o "$installer"
+          sh "$installer" --version "$BLOOD_VERSION"
+          "$HOME/.blood/bin/blood" --version
+          echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
+
+      - name: Build tla-blood
+        working-directory: tla-blood
+        run: BLOOD_CC="$PWD/scripts/blood-cc.sh" blood build tla_blood.main -o ./tla-blood
+
+      - name: Check risk model
+        run: |
+          ./tla-blood/tla-blood verification/tla/RiskApproval.tla
+          echo "RiskApproval exited 0"
+
+      - name: Check deliberately broken kill-switch guard
+        run: |
+          output="$RUNNER_TEMP/broken-kill-switch.log"
+          statuses=(0 0)
+          ./tla-blood/tla-blood verification/tla/RiskApproval.tla \
+            --cfg verification/tla/RiskApprovalBrokenKillSwitch.cfg 2>&1 \
+            | tee "$output" || statuses=("${PIPESTATUS[@]}")
+          echo "RiskApprovalBrokenKillSwitch exited ${statuses[0]} (expected 12)"
+          test "${statuses[0]}" -eq 12
+          test "${statuses[1]}" -eq 0
+          grep -Fq 'Invariant NoEntryWithEngagedKillSwitch is violated' "$output"
