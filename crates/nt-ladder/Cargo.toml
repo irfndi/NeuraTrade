@@ -6,3 +6,7 @@ edition.workspace = true
 [dependencies]
 nt-risk = { path = "../nt-risk" }
 nt-grid = { path = "../nt-grid" }
+
+[dev-dependencies]
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
