@@ -136,6 +136,7 @@ pub layer RunnerPorts.Live: RunnerPorts needs { std.sys.Clock, std.sys.Fs, std.s
 // ---------------------------------------------------------------------------
 
 @derive(Copy, Eq, std.Json)
+@std.Json(rename_all: "snake_case")
 pub enum ResearchMode {
     Backtest,
     Paper,
@@ -143,6 +144,7 @@ pub enum ResearchMode {
 }
 
 @derive(Copy, Eq, std.Json)
+@std.Json(rename_all: "snake_case")
 pub enum RunState {
     Queued,
     Running,
@@ -154,6 +156,7 @@ pub enum RunState {
 }
 
 @derive(Copy, Eq, std.Json)
+@std.Json(rename_all: "snake_case")
 pub enum Phase {
     Screen,
     Confirm,
@@ -199,6 +202,7 @@ pub struct HillClimbStopRequest {
 }
 
 @derive(Copy, Eq, std.Json)
+@std.Json(rename_all: "snake_case")
 pub enum StopReason {
     OperatorStop,
     BudgetExhausted,
@@ -208,6 +212,7 @@ pub enum StopReason {
 }
 
 @derive(Copy, Eq, std.Json)
+@std.Json(rename_all: "snake_case")
 pub enum ErrorCategory {
     Usage,
     Auth,
@@ -218,6 +223,7 @@ pub enum ErrorCategory {
 }
 
 @derive(Copy, Eq, std.Json)
+@std.Json(rename_all: "snake_case")
 pub enum ErrorCode {
     InvalidRequest,
     ProfileNotFound,
@@ -331,6 +337,26 @@ pub fn storage_failure(message: str) -> HillClimbError {
         code: .StorageFailure,
         category: .Internal,
         message: message.clone(),
+        retryable: false,
+        details: ErrorDetails {},
+    }
+}
+
+pub fn storage_io_failure(message: str) -> HillClimbError {
+    HillClimbError {
+        code: .StorageFailure,
+        category: .Internal,
+        message: message.clone(),
+        retryable: true,
+        details: ErrorDetails {},
+    }
+}
+
+pub fn revision_conflict(message: str) -> HillClimbError {
+    HillClimbError {
+        code: .RunConflict,
+        category: .State,
+        message: message.clone(),
         retryable: true,
         details: ErrorDetails {},
     }
@@ -394,6 +420,15 @@ pub fn OperatorLimits.default() -> OperatorLimits {
     OperatorLimits {}
 }
 
+/// Trust boundary for an operation: caller authority and whether the named
+/// profile resolved. Kept as one value so follow-up slices can extend it
+/// without reshuffling positional boolean flags.
+@derive(Copy, Eq)
+pub struct Authority {
+    pub authorized: bool = false,
+    pub profile_exists: bool = false,
+}
+
 @derive(std.Json)
 pub struct RunRecord {
     pub connection_id: str,
@@ -425,6 +460,7 @@ pub struct RunIndex {
 }
 
 @derive(Copy, Eq, std.Json)
+@std.Json(rename_all: "snake_case")
 pub enum Admission {
     Admitted,
     Exhausted,
@@ -510,6 +546,19 @@ pub fn validate_start_request(req: HillClimbStartRequest, limits: OperatorLimits
     }
     if req.budget.max_compute_ms > limits.max_compute_ms {
         return .Err(invalid_request("budget.max_compute_ms", "max_compute_ms exceeds operator limit"))
+    }
+    .Ok(())
+}
+
+pub fn validate_run_id(run_id: str) -> Result<(), HillClimbError> {
+    if run_id.is_empty() {
+        return .Err(invalid_request("run_id", "run_id must be nonempty"))
+    }
+    if run_id.len() > 128u64 {
+        return .Err(invalid_request("run_id", "run_id is too long"))
+    }
+    if run_id.starts_with(".") || run_id.contains("/") || run_id.contains("\\") || run_id.contains("..") {
+        return .Err(invalid_request("run_id", "run_id must be a safe opaque path segment"))
     }
     .Ok(())
 }
@@ -704,10 +753,19 @@ priv fn missing_claim_gates(ev: neuratrade.hill_climb_core.ClaimEvidence) -> Vec
     missing
 }
 
+@derive(Copy, Eq, std.Json)
+@std.Json(rename_all: "snake_case")
+pub enum PublishOutcome {
+    Published,
+    BudgetExhausted,
+}
+
 /// Publishes a completed result only when the run is running, no trial is in
 /// flight and the compute budget has not elapsed. A claim requires every
 /// witness in ClaimEvidence; exhaustion never becomes an implicit claim.
-pub fn publish_complete(mut run: RunRecord, now_ms: u64, incumbent_ref: str, evidence: Option<neuratrade.hill_climb_core.ClaimEvidence>, claim_ref: Option<str>) -> Result<(), HillClimbError> {
+/// Exhaustion is returned as a typed outcome after moving the record to its
+/// terminal stopped state.
+pub fn publish_complete(mut run: RunRecord, now_ms: u64, incumbent_ref: str, evidence: Option<neuratrade.hill_climb_core.ClaimEvidence>, claim_ref: Option<str>) -> Result<PublishOutcome, HillClimbError> {
     if run.state != .Running {
         return .Err(invalid_request("state", "only a running run can publish a result"))
     }
@@ -716,7 +774,7 @@ pub fn publish_complete(mut run: RunRecord, now_ms: u64, incumbent_ref: str, evi
         run.state = .Stopped
         run.active_since_ms = .None
         run.stop_reason = .Some(.BudgetExhausted)
-        return .Err(invalid_request("budget", "compute budget exhausted before publication"))
+        return .Ok(.BudgetExhausted)
     }
     if in_flight(run) > 0u32 {
         return .Err(invalid_request("progress", "cannot publish while trials are in flight"))
@@ -736,7 +794,7 @@ pub fn publish_complete(mut run: RunRecord, now_ms: u64, incumbent_ref: str, evi
     run.incumbent_ref = .Some(incumbent_ref.clone())
     run.state = .Completed
     run.active_since_ms = .None
-    .Ok(())
+    .Ok(.Published)
 }
 
 // ---------------------------------------------------------------------------
@@ -751,11 +809,12 @@ priv fn decode_json<T: std.Json>(text: str) -> Result<T, HillClimbError> {
 }
 
 pub fn load_run(root: str, run_id: str) -> Result<Option<RunRecord>, HillClimbError> needs { RunnerPorts } {
+    validate_run_id(run_id)?
     let path = run_path(root, run_id)
     let text = match RunnerPorts.read_text(path) {
         .Ok(.Some(text)) => text,
         .Ok(.None) => return .Ok(.None),
-        .Err(e) => return .Err(storage_failure(e.message)),
+        .Err(e) => return .Err(storage_io_failure(e.message)),
     }
     let record = decode_json<RunRecord>(text)?
     .Ok(.Some(record))
@@ -766,21 +825,21 @@ pub fn save_run(root: str, run: RunRecord) -> Result<(), HillClimbError> needs {
     let text = std.json.encode(run)
     match RunnerPorts.write_text(run_path(root, run.run_id), text) {
         .Ok(()) => .Ok(()),
-        .Err(e) => .Err(storage_failure(e.message)),
+        .Err(e) => .Err(storage_io_failure(e.message)),
     }
 }
 
 priv fn ensure_root_dir(root: str) -> Result<(), HillClimbError> needs { RunnerPorts } {
     match RunnerPorts.ensure_dir(root) {
         .Ok(()) => .Ok(()),
-        .Err(e) => .Err(storage_failure(e.message)),
+        .Err(e) => .Err(storage_io_failure(e.message)),
     }
 }
 
 priv fn ensure_runs_dir(root: str) -> Result<(), HillClimbError> needs { RunnerPorts } {
     match RunnerPorts.ensure_dir("${root}/$RUNS_DIR") {
         .Ok(()) => .Ok(()),
-        .Err(e) => .Err(storage_failure(e.message)),
+        .Err(e) => .Err(storage_io_failure(e.message)),
     }
 }
 
@@ -788,7 +847,7 @@ priv fn read_index(root: str) -> Result<(Option<str>, RunIndex), HillClimbError>
     let path = index_path(root)
     let text = match RunnerPorts.read_text(path) {
         .Ok(maybe) => maybe,
-        .Err(e) => return .Err(storage_failure(e.message)),
+        .Err(e) => return .Err(storage_io_failure(e.message)),
     }
     match text {
         .Some(t) => {
@@ -803,8 +862,8 @@ priv fn write_index_cas(root: str, index: RunIndex, expected_text: Option<str>) 
     let text = std.json.encode(index)
     match RunnerPorts.compare_replace(index_path(root), expected_text, text) {
         .Ok(.Applied) => .Ok(()),
-        .Ok(.Conflict) => .Err(run_conflict(.None, "profile run index changed concurrently")),
-        .Err(e) => .Err(storage_failure(e.message)),
+        .Ok(.Conflict) => .Err(revision_conflict("profile run index changed concurrently")),
+        .Err(e) => .Err(storage_io_failure(e.message)),
     }
 }
 
@@ -828,12 +887,13 @@ priv fn release_active(root: str, run_id: str) -> Result<(), HillClimbError> nee
 // Operations: start / status / stop
 // ---------------------------------------------------------------------------
 
-pub fn start_run(root: str, request: HillClimbStartRequest, dataset: DatasetProvenance, limits: OperatorLimits, profile_exists: bool, authorized: bool, run_id: str) -> Result<HillClimbStartResult, HillClimbError> needs { RunnerPorts } {
-    if !authorized {
+pub fn start_run(root: str, request: HillClimbStartRequest, dataset: DatasetProvenance, limits: OperatorLimits, authority: Authority, run_id: str) -> Result<HillClimbStartResult, HillClimbError> needs { RunnerPorts } {
+    if !authority.authorized {
         return .Err(unauthorized("caller is not authorized for this profile"))
     }
+    validate_run_id(run_id)?
     validate_provenance(dataset)?
-    validate_start_request(request, limits, profile_exists)?
+    validate_start_request(request, limits, authority.profile_exists)?
     ensure_runs_dir(root)?
     let (raw_index, index) = read_index(root)?
     match index.active_run_id {
@@ -851,7 +911,7 @@ pub fn start_run(root: str, request: HillClimbStartRequest, dataset: DatasetProv
         .Some(value) => value,
         .None => match RunnerPorts.random_u64() {
             .Ok(value) => value,
-            .Err(e) => return .Err(storage_failure(e.message)),
+            .Err(e) => return .Err(storage_io_failure(e.message)),
         },
     }
     let run = new_run(request, run_id, seed, dataset)
@@ -867,22 +927,22 @@ pub fn start_run(root: str, request: HillClimbStartRequest, dataset: DatasetProv
     .Ok(HillClimbStartResult { run: snapshot(run, now), seed: seed, dataset: dataset.clone() })
 }
 
-pub fn status_run(root: str, request: HillClimbStatusRequest, authorized: bool) -> Result<HillClimbStatusResult, HillClimbError> needs { RunnerPorts } {
-    if !authorized {
+pub fn status_run(root: str, request: HillClimbStatusRequest, authority: Authority) -> Result<HillClimbStatusResult, HillClimbError> needs { RunnerPorts } {
+    if !authority.authorized {
         return .Err(unauthorized("caller is not authorized for this profile"))
     }
     let .Some(run) = load_run(root, request.run_id)? else {
         return .Err(run_not_found(request.run_id))
     }
     if run.connection_id != request.connection_id || run.profile_id != request.profile_id {
-        return .Err(unauthorized("run is bound to another connection/profile"))
+        return .Err(run_not_found(request.run_id))
     }
     let now = RunnerPorts.now_ms()
     .Ok(snapshot(run, now))
 }
 
-pub fn stop_run(root: str, request: HillClimbStopRequest, authorized: bool) -> Result<HillClimbStopResult, HillClimbError> needs { RunnerPorts } {
-    if !authorized {
+pub fn stop_run(root: str, request: HillClimbStopRequest, authority: Authority) -> Result<HillClimbStopResult, HillClimbError> needs { RunnerPorts } {
+    if !authority.authorized {
         return .Err(unauthorized("caller is not authorized for this profile"))
     }
     let .Some(loaded) = load_run(root, request.run_id)? else {
@@ -890,7 +950,7 @@ pub fn stop_run(root: str, request: HillClimbStopRequest, authorized: bool) -> R
     }
     let run = loaded
     if run.connection_id != request.connection_id || run.profile_id != request.profile_id {
-        return .Err(unauthorized("run is bound to another connection/profile"))
+        return .Err(run_not_found(request.run_id))
     }
     let now = RunnerPorts.now_ms()
     let was_terminal = run.state.is_terminal()
@@ -909,6 +969,7 @@ pub fn stop_run(root: str, request: HillClimbStopRequest, authorized: bool) -> R
 // ---------------------------------------------------------------------------
 
 @derive(Copy, Eq, std.Json)
+@std.Json(rename_all: "snake_case")
 pub enum CandidateVerdict {
     Kept,
     Rejected,
@@ -937,7 +998,7 @@ pub fn append_ledger(root: str, record: LedgerRecord) -> Result<(), HillClimbErr
     let line = std.json.encode(record)
     match RunnerPorts.append_line(ledger_path(root), line) {
         .Ok(()) => .Ok(()),
-        .Err(e) => .Err(storage_failure(e.message)),
+        .Err(e) => .Err(storage_io_failure(e.message)),
     }
 }
 
@@ -957,32 +1018,33 @@ pub fn load_champion(root: str) -> Result<Option<ChampionRecord>, HillClimbError
     let text = match RunnerPorts.read_text(champion_path(root)) {
         .Ok(.Some(text)) => text,
         .Ok(.None) => return .Ok(.None),
-        .Err(e) => return .Err(storage_failure(e.message)),
+        .Err(e) => return .Err(storage_io_failure(e.message)),
     }
     let record = decode_json<ChampionRecord>(text)?
     .Ok(.Some(record))
 }
 
-/// Compare-and-replace champion.json against the revision the caller read.
-/// A stale expected revision is a retryable storage conflict, never an
-/// overwrite of a newer incumbent.
-pub fn save_champion(root: str, expected_revision: u64, record: ChampionRecord) -> Result<ChampionRecord, HillClimbError> needs { RunnerPorts } {
+/// Compare-and-replace champion.json against the revision carried by the
+/// record the caller read. A stale revision is a retryable state conflict,
+/// never an overwrite of a newer incumbent.
+pub fn save_champion(root: str, record: ChampionRecord) -> Result<ChampionRecord, HillClimbError> needs { RunnerPorts } {
     ensure_root_dir(root)?
     let path = champion_path(root)
     let raw = match RunnerPorts.read_text(path) {
         .Ok(maybe) => maybe,
-        .Err(e) => return .Err(storage_failure(e.message)),
+        .Err(e) => return .Err(storage_io_failure(e.message)),
     }
+    let expected_revision = record.revision
     match raw {
         .Some(text) => {
             let current = decode_json<ChampionRecord>(text.clone())?
             if current.revision != expected_revision {
-                return .Err(storage_failure("champion.json changed concurrently; retry with the current revision"))
+                return .Err(revision_conflict("champion.json changed concurrently; retry with the current revision"))
             }
         },
         .None => {
             if expected_revision != 0u64 {
-                return .Err(storage_failure("champion.json is absent for the expected revision"))
+                return .Err(revision_conflict("champion.json is absent for the expected revision"))
             }
         },
     }
@@ -997,8 +1059,8 @@ pub fn save_champion(root: str, expected_revision: u64, record: ChampionRecord) 
     }
     match RunnerPorts.compare_replace(path, raw, std.json.encode(next)) {
         .Ok(.Applied) => .Ok(next),
-        .Ok(.Conflict) => .Err(storage_failure("champion.json changed concurrently; retry with the current revision")),
-        .Err(e) => .Err(storage_failure(e.message)),
+        .Ok(.Conflict) => .Err(revision_conflict("champion.json changed concurrently; retry with the current revision")),
+        .Err(e) => .Err(storage_io_failure(e.message)),
     }
 }
 
@@ -1010,11 +1072,7 @@ pub struct ClaimRecord {
     pub lineage_generation: i64,
     pub claim_ref: str,
     pub candidate_id: str,
-    pub keep_guards: bool,
-    pub claim_bars: bool,
-    pub walk_forward: bool,
-    pub holdout: bool,
-    pub deflated_sharpe_robust: bool,
+    pub evidence: neuratrade.hill_climb_core.ClaimEvidence,
     pub dataset_hash: str,
     pub revision: u64 = 0u64,
 }
@@ -1029,7 +1087,7 @@ pub fn load_claim(root: str) -> Result<Option<ClaimRecord>, HillClimbError> need
     let text = match RunnerPorts.read_text(claimed_path(root)) {
         .Ok(.Some(text)) => text,
         .Ok(.None) => return .Ok(.None),
-        .Err(e) => return .Err(storage_failure(e.message)),
+        .Err(e) => return .Err(storage_io_failure(e.message)),
     }
     let record = decode_json<ClaimRecord>(text)?
     .Ok(.Some(record))
@@ -1064,21 +1122,14 @@ pub fn commit_claim(root: str, before: neuratrade.config_schema.ProfileConfig, a
     if claim.connection_id != after.connection || claim.profile_id != after.id {
         return .Err(promotion_blocked("claim does not match the promoted profile binding"))
     }
-    let evidence = neuratrade.hill_climb_core.ClaimEvidence {
-        keep_guards: claim.keep_guards,
-        claim_bars: claim.claim_bars,
-        walk_forward: claim.walk_forward,
-        holdout: claim.holdout,
-        deflated_sharpe_robust: claim.deflated_sharpe_robust,
-    }
-    if !neuratrade.hill_climb_core.may_claim(evidence) {
-        return .Err(promotion_blocked_gates("claim evidence is incomplete", missing_claim_gates(evidence)))
+    if !neuratrade.hill_climb_core.may_claim(claim.evidence) {
+        return .Err(promotion_blocked_gates("claim evidence is incomplete", missing_claim_gates(claim.evidence)))
     }
     ensure_root_dir(root)?
     let path = claimed_path(root)
     let raw = match RunnerPorts.read_text(path) {
         .Ok(maybe) => maybe,
-        .Err(e) => return .Err(storage_failure(e.message)),
+        .Err(e) => return .Err(storage_io_failure(e.message)),
     }
     let next_revision = match raw {
         .Some(text) => {
@@ -1095,9 +1146,17 @@ pub fn commit_claim(root: str, before: neuratrade.config_schema.ProfileConfig, a
             if claim.lineage_generation != existing.lineage_generation + 1i64 {
                 return .Err(promotion_blocked("claim must advance one lineage generation at a time"))
             }
+            if claim.revision != existing.revision {
+                return .Err(revision_conflict("claimed.json revision changed concurrently"))
+            }
             existing.revision.saturating_add(1u64)
         },
-        .None => 1u64,
+        .None => {
+            if claim.revision != 0u64 {
+                return .Err(revision_conflict("claimed.json is absent for the expected revision"))
+            }
+            1u64
+        },
     }
     let next = ClaimRecord {
         connection_id: claim.connection_id.clone(),
@@ -1105,17 +1164,13 @@ pub fn commit_claim(root: str, before: neuratrade.config_schema.ProfileConfig, a
         lineage_generation: claim.lineage_generation,
         claim_ref: claim.claim_ref.clone(),
         candidate_id: claim.candidate_id.clone(),
-        keep_guards: claim.keep_guards,
-        claim_bars: claim.claim_bars,
-        walk_forward: claim.walk_forward,
-        holdout: claim.holdout,
-        deflated_sharpe_robust: claim.deflated_sharpe_robust,
+        evidence: claim.evidence,
         dataset_hash: claim.dataset_hash.clone(),
         revision: next_revision,
     }
     match RunnerPorts.compare_replace(path, raw, std.json.encode(next)) {
         .Ok(.Applied) => .Ok(.Claimed),
-        .Ok(.Conflict) => .Err(storage_failure("claimed.json changed concurrently; retry with the current claim")),
-        .Err(e) => .Err(storage_failure(e.message)),
+        .Ok(.Conflict) => .Err(revision_conflict("claimed.json changed concurrently; retry with the current claim")),
+        .Err(e) => .Err(storage_io_failure(e.message)),
     }
 }

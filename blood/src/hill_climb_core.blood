@@ -619,7 +619,7 @@ pub fn replace_incumbent(incumbent: Option<Incumbent>, candidate_score: f64, can
 
 /// Claim evidence across the pinned phases. Every witness must be explicitly
 /// true; missing evidence is a false, never a pass.
-@derive(Copy)
+@derive(Copy, std.Json)
 pub struct ClaimEvidence {
     pub keep_guards: bool,
     pub claim_bars: bool,

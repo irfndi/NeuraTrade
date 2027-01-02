@@ -742,6 +742,10 @@ fn runner_request(max_trials: u32, max_compute_ms: u64) -> neuratrade.hill_climb
     }
 }
 
+fn authority(authorized: bool, profile_exists: bool) -> neuratrade.hill_climb_runner.Authority {
+    neuratrade.hill_climb_runner.Authority { authorized: authorized, profile_exists: profile_exists }
+}
+
 fn claim_record(claim_ref: str, generation: i64) -> neuratrade.hill_climb_runner.ClaimRecord {
     neuratrade.hill_climb_runner.ClaimRecord {
         connection_id: "bitget-futures-default",
@@ -749,11 +753,13 @@ fn claim_record(claim_ref: str, generation: i64) -> neuratrade.hill_climb_runner
         lineage_generation: generation,
         claim_ref: claim_ref.clone(),
         candidate_id: "cand-1",
-        keep_guards: true,
-        claim_bars: true,
-        walk_forward: true,
-        holdout: true,
-        deflated_sharpe_robust: true,
+        evidence: neuratrade.hill_climb_core.ClaimEvidence {
+            keep_guards: true,
+            claim_bars: true,
+            walk_forward: true,
+            holdout: true,
+            deflated_sharpe_robust: true,
+        },
         dataset_hash: "sha256:fixture",
         revision: 0u64,
     }
@@ -763,7 +769,7 @@ test "runner: one active writer per connection/profile and validated budgets" {
     provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Random.Fixed, neuratrade.hill_climb_runner.RunnerPorts.Live } {
         let limits = neuratrade.hill_climb_runner.OperatorLimits.default()
         let started = neuratrade.hill_climb_runner.start_run(
-            "/p", runner_request(10u32, 1_000u64), runner_provenance(), limits, true, true, "run-1",
+            "/p", runner_request(10u32, 1_000u64), runner_provenance(), limits, authority(true, true), "run-1",
         )?
         assert started.run.state == .Queued
         assert started.run.run_id == "run-1"
@@ -772,7 +778,7 @@ test "runner: one active writer per connection/profile and validated budgets" {
         // A second writer for the same connection/profile is rejected.
         let conflict = false
         match neuratrade.hill_climb_runner.start_run(
-            "/p", runner_request(10u32, 1_000u64), runner_provenance(), limits, true, true, "run-2",
+            "/p", runner_request(10u32, 1_000u64), runner_provenance(), limits, authority(true, true), "run-2",
         ) {
             .Ok(_) => assert false,
             .Err(e) => {
@@ -785,7 +791,7 @@ test "runner: one active writer per connection/profile and validated budgets" {
         // Budgets must be positive and within operator limits.
         let bad_trials = false
         match neuratrade.hill_climb_runner.start_run(
-            "/p2", runner_request(0u32, 1_000u64), runner_provenance(), limits, true, true, "r0",
+            "/p2", runner_request(0u32, 1_000u64), runner_provenance(), limits, authority(true, true), "r0",
         ) {
             .Err(e) => bad_trials = e.code == neuratrade.hill_climb_runner.ErrorCode.InvalidRequest,
             .Ok(_) => (),
@@ -793,7 +799,7 @@ test "runner: one active writer per connection/profile and validated budgets" {
         assert bad_trials
         let over_limit = false
         match neuratrade.hill_climb_runner.start_run(
-            "/p2", runner_request(limits.max_trials + 1u32, 1_000u64), runner_provenance(), limits, true, true, "r1",
+            "/p2", runner_request(limits.max_trials + 1u32, 1_000u64), runner_provenance(), limits, authority(true, true), "r1",
         ) {
             .Err(e) => over_limit = e.code == neuratrade.hill_climb_runner.ErrorCode.InvalidRequest,
             .Ok(_) => (),
@@ -802,13 +808,13 @@ test "runner: one active writer per connection/profile and validated budgets" {
 
         // Missing profile and unauthorized callers fail closed.
         match neuratrade.hill_climb_runner.start_run(
-            "/p2", runner_request(1u32, 1_000u64), runner_provenance(), limits, false, true, "r2",
+            "/p2", runner_request(1u32, 1_000u64), runner_provenance(), limits, authority(true, false), "r2",
         ) {
             .Err(e) => assert e.code == neuratrade.hill_climb_runner.ErrorCode.ProfileNotFound,
             .Ok(_) => assert false,
         }
         match neuratrade.hill_climb_runner.start_run(
-            "/p2", runner_request(1u32, 1_000u64), runner_provenance(), limits, true, false, "r3",
+            "/p2", runner_request(1u32, 1_000u64), runner_provenance(), limits, authority(false, true), "r3",
         ) {
             .Err(e) => assert e.code == neuratrade.hill_climb_runner.ErrorCode.Unauthorized,
             .Ok(_) => assert false,
@@ -821,7 +827,7 @@ test "runner: one active writer per connection/profile and validated budgets" {
             neuratrade.hill_climb_runner.SymbolBarCount { symbol: "BTC/USDT:USDT", bars: 1u64 },
         ]
         match neuratrade.hill_climb_runner.start_run(
-            "/p2", runner_request(1u32, 1_000u64), bad_provenance, limits, true, true, "r4",
+            "/p2", runner_request(1u32, 1_000u64), bad_provenance, limits, authority(true, true), "r4",
         ) {
             .Err(e) => assert e.code == neuratrade.hill_climb_runner.ErrorCode.ProvenanceMismatch,
             .Ok(_) => assert false,
@@ -833,19 +839,19 @@ test "runner: stop is idempotent and releases the active writer slot" {
     provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Random.Fixed, neuratrade.hill_climb_runner.RunnerPorts.Live } {
         let limits = neuratrade.hill_climb_runner.OperatorLimits.default()
         let _ = neuratrade.hill_climb_runner.start_run(
-            "/p", runner_request(5u32, 1_000u64), runner_provenance(), limits, true, true, "run-1",
+            "/p", runner_request(5u32, 1_000u64), runner_provenance(), limits, authority(true, true), "run-1",
         )?
         let stop = neuratrade.hill_climb_runner.HillClimbStopRequest {
             connection_id: "bitget-futures-default",
             profile_id: "aa",
             run_id: "run-1",
         }
-        let first = neuratrade.hill_climb_runner.stop_run("/p", stop, true)?
+        let first = neuratrade.hill_climb_runner.stop_run("/p", stop, authority(true, true))?
         assert first.run.state == .Stopped
         assert first.run.stop_reason == .Some(.OperatorStop)
         let first_compute = first.run.progress.compute_ms
         // Repeated stop returns the same terminal snapshot without error.
-        let second = neuratrade.hill_climb_runner.stop_run("/p", stop, true)?
+        let second = neuratrade.hill_climb_runner.stop_run("/p", stop, authority(true, true))?
         assert second.run.state == .Stopped
         assert second.run.stop_reason == .Some(.OperatorStop)
         assert second.run.progress.compute_ms == first_compute
@@ -855,11 +861,11 @@ test "runner: stop is idempotent and releases the active writer slot" {
             profile_id: "aa",
             run_id: "run-1",
         }
-        let status = neuratrade.hill_climb_runner.status_run("/p", status_req, true)?
+        let status = neuratrade.hill_climb_runner.status_run("/p", status_req, authority(true, true))?
         assert status.state == .Stopped
         // Once terminal, a new run may start.
         let next = neuratrade.hill_climb_runner.start_run(
-            "/p", runner_request(5u32, 1_000u64), runner_provenance(), limits, true, true, "run-2",
+            "/p", runner_request(5u32, 1_000u64), runner_provenance(), limits, authority(true, true), "run-2",
         )?
         assert next.run.run_id == "run-2"
         // Binding mismatch is rejected.
@@ -868,8 +874,8 @@ test "runner: stop is idempotent and releases the active writer slot" {
             profile_id: "aa",
             run_id: "run-2",
         }
-        match neuratrade.hill_climb_runner.stop_run("/p", wrong_binding, true) {
-            .Err(e) => assert e.code == neuratrade.hill_climb_runner.ErrorCode.Unauthorized,
+        match neuratrade.hill_climb_runner.stop_run("/p", wrong_binding, authority(true, true)) {
+            .Err(e) => assert e.code == neuratrade.hill_climb_runner.ErrorCode.RunNotFound,
             .Ok(_) => assert false,
         }
     }
@@ -928,13 +934,14 @@ test "runner: incomplete work is never published as complete" {
     assert neuratrade.hill_climb_runner.admit_trial(mut run, 0u64)? == .Admitted
     match neuratrade.hill_climb_runner.publish_complete(mut run, 10u64, "artifact://inc", .None, .None) {
         .Err(e) => assert e.code == neuratrade.hill_climb_runner.ErrorCode.InvalidRequest,
-        .Ok(()) => assert false,
+        .Ok(_) => assert false,
     }
     assert run.state == .Running
     assert run.incumbent_ref is .None
     let _ = neuratrade.hill_climb_runner.finish_trial(mut run, 20u64)?
     match neuratrade.hill_climb_runner.publish_complete(mut run, 30u64, "artifact://inc", .None, .None) {
-        .Ok(()) => (),
+        .Ok(.Published) => (),
+        .Ok(_) => assert false,
         .Err(_) => assert false,
     }
     assert run.state == .Completed
@@ -954,7 +961,7 @@ test "runner: incomplete work is never published as complete" {
     }
     match neuratrade.hill_climb_runner.publish_complete(mut claim_run, 2u64, "artifact://inc", .Some(partial), .Some("artifact://claim")) {
         .Err(e) => assert e.code == neuratrade.hill_climb_runner.ErrorCode.PromotionBlocked,
-        .Ok(()) => assert false,
+        .Ok(_) => assert false,
     }
     assert claim_run.state == .Running
     assert claim_run.claim_ref is .None
@@ -964,8 +971,9 @@ test "runner: incomplete work is never published as complete" {
     assert neuratrade.hill_climb_runner.admit_trial(mut late, 0u64)? == .Admitted
     let _ = neuratrade.hill_climb_runner.finish_trial(mut late, 1u64)?
     match neuratrade.hill_climb_runner.publish_complete(mut late, 500u64, "artifact://inc", .None, .None) {
-        .Err(_) => (),
-        .Ok(()) => assert false,
+        .Ok(.BudgetExhausted) => (),
+        .Ok(_) => assert false,
+        .Err(_) => assert false,
     }
     assert late.state == .Stopped && late.stop_reason == .Some(.BudgetExhausted)
 }
@@ -999,10 +1007,12 @@ test "runner: claim generation guard blocks double-increment and conflicting cla
         let .Some(stored) = neuratrade.hill_climb_runner.load_claim("/claim")? else { assert false; return () }
         assert stored.lineage_generation == 4i64
         assert stored.claim_ref == "artifact://claim-1"
-        // A later generation can advance one step once.
+        // A later generation can advance one step once, using the stored revision.
         let before5 = mk_profile_with_hill(4)
         let after6 = mk_profile_with_hill(5)
-        match neuratrade.hill_climb_runner.commit_claim("/claim", before5, after6, claim_record("artifact://claim-4", 5)) {
+        let next_claim = claim_record("artifact://claim-4", 5)
+        next_claim.revision = 1u64
+        match neuratrade.hill_climb_runner.commit_claim("/claim", before5, after6, next_claim) {
             .Ok(.Claimed) => (),
             _ => assert false,
         }
@@ -1016,7 +1026,7 @@ test "runner: claim generation guard blocks double-increment and conflicting cla
             pins_hash: "sha256:fixture",
             revision: 0u64,
         }
-        let saved = neuratrade.hill_climb_runner.save_champion("/claim", 0u64, first_champion)?
+        let saved = neuratrade.hill_climb_runner.save_champion("/claim", first_champion)?
         assert saved.revision == 1u64
         let stale = neuratrade.hill_climb_runner.ChampionRecord {
             connection_id: "bitget-futures-default",
@@ -1027,8 +1037,8 @@ test "runner: claim generation guard blocks double-increment and conflicting cla
             pins_hash: "sha256:fixture",
             revision: 0u64,
         }
-        match neuratrade.hill_climb_runner.save_champion("/claim", 0u64, stale) {
-            .Err(e) => assert e.code == neuratrade.hill_climb_runner.ErrorCode.StorageFailure,
+        match neuratrade.hill_climb_runner.save_champion("/claim", stale) {
+            .Err(e) => assert e.code == neuratrade.hill_climb_runner.ErrorCode.RunConflict && e.retryable,
             .Ok(_) => assert false,
         }
         // Ledger records append as JSONL without overwriting prior evidence.
@@ -1048,4 +1058,32 @@ test "runner: claim generation guard blocks double-increment and conflicting cla
         let ledger = std.sys.Fs.read_text("/claim/ledger.jsonl")?
         assert ledger.split("\n").len() >= 3u64
     }
+}
+
+test "runner: wire enums serialize spec snake_case and run_id rejects traversal" {
+    let status = neuratrade.hill_climb_runner.HillClimbStatusResult {
+        connection_id: "bitget-futures-default",
+        profile_id: "aa",
+        run_id: "run-1",
+        state: .Running,
+        phase: .Some(.WalkForward),
+        budget: neuratrade.hill_climb_runner.RunBudget { max_trials: 1u32, max_compute_ms: 1u64 },
+        progress: neuratrade.hill_climb_runner.RunProgress {},
+        incumbent_ref: .None,
+        claim_ref: .None,
+        stop_reason: .Some(.BudgetExhausted),
+    }
+    let encoded_status = std.json.encode(status)
+    assert encoded_status.contains("\"state\":\"running\"")
+    assert encoded_status.contains("walk_forward")
+    assert encoded_status.contains("budget_exhausted")
+    let err = neuratrade.hill_climb_runner.promotion_blocked("blocked")
+    let encoded_error = std.json.encode(err)
+    assert encoded_error.contains("\"code\":\"promotion_blocked\"")
+    assert encoded_error.contains("\"category\":\"risk_gate\"")
+    assert encoded_error.contains("\"retryable\":false")
+    assert neuratrade.hill_climb_runner.validate_run_id("run-1").is_ok()
+    assert neuratrade.hill_climb_runner.validate_run_id("../escape").is_err()
+    assert neuratrade.hill_climb_runner.validate_run_id("a/b").is_err()
+    assert neuratrade.hill_climb_runner.validate_run_id("").is_err()
 }
