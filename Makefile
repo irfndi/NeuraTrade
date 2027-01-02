@@ -238,8 +238,8 @@ blood-parity: ## Compare the isolated Blood port to the frozen TS parity fixture
 		python3 scripts/check-blood-money-risk-parity.py --observed "$$tmp/observed" -- "$$PARITY_FIXTURES_DIR"
 
 blood-e2e: ## E2E contract harness: real CLI invocations plus an MCP stdio session, envelope parity, fail-closed checks
-	@$(pinned-blood) "$$tool" build neuratrade.main -o ./neuratrade-blood; \
-		cd ..; \
+	@$(pinned-blood) "$$tool" build neuratrade.main -o ./neuratrade-blood && \
+		cd .. && \
 		python3 scripts/check-blood-interface-e2e.py blood/neuratrade-blood --report blood/e2e-interface-report.json
 
 migration-status: ## Measure progress against the frozen Blood migration baseline

@@ -71,11 +71,22 @@ def strip_generated(value):
 
 
 def main():
-    args = [a for a in sys.argv[1:] if not a.startswith("--report")]
-    binary = args[0] if args else "blood/neuratrade-blood"
+    positional = []
     report_path = None
-    if "--report" in sys.argv:
-        report_path = sys.argv[sys.argv.index("--report") + 1]
+    it = iter(range(1, len(sys.argv)))
+    skip_next = False
+    for i in it:
+        if skip_next:
+            skip_next = False
+            continue
+        if sys.argv[i] == "--report":
+            report_path = sys.argv[i + 1] if i + 1 < len(sys.argv) else None
+            skip_next = True
+        elif sys.argv[i].startswith("--report="):
+            report_path = sys.argv[i].split("=", 1)[1]
+        else:
+            positional.append(sys.argv[i])
+    binary = positional[0] if positional else "blood/neuratrade-blood"
 
     if not os.path.isfile(binary):
         print(f"binary not found: {binary}")
@@ -99,7 +110,7 @@ def main():
         )
     halted_file = os.path.join(fixtures, "halted.json")
     with open(halted_file, "w") as fh:
-        fh.write('{"connection_id":"paper-main","kill_switch":true}')
+        fh.write('{"connection_id":"paper-main","kill_switch":true,"equity":{"current":"300","peak":"300","day_start":"300","daily_realized_pnl":"0"},"limits":{"min_capital":"50"}}')
     bad_state = os.path.join(fixtures, "bad.json")
     with open(bad_state, "w") as fh:
         fh.write("{ not json")
@@ -156,9 +167,14 @@ def main():
     # kill switch active -> exit 1 even with no equity configured
     proc = cli(["risk", "status", "--state", halted_file, "--json"])
     env = envelope_of(proc)
+    result = env.get("result") or {}
     record(
         "cli risk status kill switch exit 1",
-        proc.returncode == 1 and env.get("ok") is True and (env.get("result") or {}).get("kill_switch") is True,
+        proc.returncode == 1
+        and env.get("ok") is True
+        and result.get("kill_switch") is True
+        and result.get("approved") is True
+        and result.get("violations") == [],
         f"exit={proc.returncode}",
     )
 
@@ -176,7 +192,12 @@ def main():
         proc = cli(cli_args)
         env = envelope_of(proc)
         cat = ((env.get("error") or {}).get("category")) if isinstance(env, dict) else None
-        record(name, proc.returncode == want_exit and env.get("ok") is False and cat == want_cat, f"exit={proc.returncode} cat={cat}")
+        shape = check_envelope_shape(env, env.get("op", "")) if isinstance(env, dict) else "no envelope"
+        record(
+            name,
+            proc.returncode == want_exit and env.get("ok") is False and cat == want_cat and shape is None,
+            f"exit={proc.returncode} cat={cat} shape={shape}",
+        )
 
     # --- CLI: review regressions ------------------------------------------
     proc = cli(["market", "candles", "--symbol", "BTCUSDT", "--input", candles_file, "--limit", "1", "--json"])
@@ -190,7 +211,7 @@ def main():
 
     allow_file = os.path.join(fixtures, "allow.json")
     with open(allow_file, "w") as fh:
-        fh.write('{"connection_id":"paper-main","equity":{"current":"300","peak":"300","day_start":"300","daily_realized_pnl":"0"},"limits":{"min_capital":"50","allowed_symbols":["BTCUSDT"]}}')
+        fh.write('{"connection_id":"paper-main","equity":{"current":"300","peak":"300","day_start":"300","daily_realized_pnl":"0"},"limits":{"min_capital":"50","allowed_symbols":["ETHUSDT"]}}')
     proc = cli(["risk", "status", "--state", allow_file, "--json"])
     env = envelope_of(proc)
     risk = env.get("result") or {}
@@ -382,14 +403,23 @@ def main():
         proc.kill()
         exit_code = -1
     record("mcp clean EOF exit", exit_code == 0, f"exit={exit_code}")
+    bogus_frame = responses.get("bogus") or {}
+    null_frame = responses.get(None) or {}
+    record(
+        "mcp garbage frames get protocol errors",
+        bogus_frame.get("error") is not None and null_frame.get("error") is not None,
+        f"bogus={'error' in bogus_frame} null={'error' in null_frame}",
+    )
     record("mcp survived garbage frames", responses.get(10) is not None, "")
 
     passed = sum(1 for r in RESULTS if r["ok"])
     total = len(RESULTS)
     print(f"\n{passed}/{total} cases passed")
     if report_path:
-        with open(report_path, "w") as fh:
+        tmp_report = report_path + ".tmp"
+        with open(tmp_report, "w") as fh:
             json.dump({"passed": passed, "total": total, "cases": RESULTS}, fh, indent=2)
+        os.replace(tmp_report, report_path)
         print(f"report: {report_path}")
     return 0 if passed == total else 1
 
