@@ -1,5 +1,11 @@
-import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
-import { dirname } from "node:path";
+import {
+  mkdirSync,
+  readFileSync,
+  renameSync,
+  rmSync,
+  writeFileSync,
+} from "node:fs";
+import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import {
   composeSignal,
@@ -120,6 +126,8 @@ function orderbook(input: ComposerInput): OrderBookMetricsInput {
 export function normalizeSignal(signal: ScalpingSignal | null): unknown {
   if (signal === null) return null;
   return {
+    exchange: signal.exchange,
+    symbol: signal.symbol,
     direction: signal.direction,
     confidence: signal.confidence,
     components: signal.components.map((component) => ({
@@ -220,14 +228,20 @@ function expandConfig(overrides: {
   };
 }
 
-function deepEqual(a: unknown, b: unknown): boolean {
+function deepEqual(a: unknown, b: unknown, tolerance = 0): boolean {
   if (typeof a === "number" && typeof b === "number") {
-    return Object.is(a, b) || (a === 0 && b === 0);
+    return (
+      Object.is(a, b) ||
+      (a === 0 && b === 0) ||
+      (Number.isFinite(a) &&
+        Number.isFinite(b) &&
+        Math.abs(a - b) <= tolerance)
+    );
   }
   if (Array.isArray(a) && Array.isArray(b)) {
     return (
       a.length === b.length &&
-      a.every((value, index) => deepEqual(value, b[index]))
+      a.every((value, index) => deepEqual(value, b[index], tolerance))
     );
   }
   if (a && b && typeof a === "object" && typeof b === "object") {
@@ -236,11 +250,78 @@ function deepEqual(a: unknown, b: unknown): boolean {
     const keys = Object.keys(left).sort();
     const rightKeys = Object.keys(right).sort();
     return (
-      deepEqual(keys, rightKeys) &&
-      keys.every((key) => deepEqual(left[key], right[key]))
+      deepEqual(keys, rightKeys, tolerance) &&
+      keys.every((key) => deepEqual(left[key], right[key], tolerance))
     );
   }
   return Object.is(a, b);
+}
+
+function jsonRoundTrip<T>(value: T): T {
+  return JSON.parse(JSON.stringify(value)) as T;
+}
+
+type CaseCoverage = {
+  name: string;
+  input: unknown;
+};
+
+function duplicateNames(names: readonly string[]): string[] {
+  const seen = new Set<string>();
+  const duplicates = new Set<string>();
+  for (const name of names) {
+    if (seen.has(name)) duplicates.add(name);
+    seen.add(name);
+  }
+  return [...duplicates];
+}
+
+function coverageFailures(
+  kind: string,
+  specs: readonly CaseCoverage[],
+  entries: readonly CaseCoverage[],
+  tolerance: number,
+): string[] {
+  const failures: string[] = [];
+  const specNames = specs.map((spec) => spec.name);
+  const entryNames = entries.map((entry) => entry.name);
+  const specDuplicates = duplicateNames(specNames);
+  const entryDuplicates = duplicateNames(entryNames);
+  if (specDuplicates.length > 0) {
+    failures.push(
+      `${kind} generated spec duplicates: ${specDuplicates.join(", ")}`,
+    );
+  }
+  if (entryDuplicates.length > 0) {
+    failures.push(
+      `${kind} fixture duplicates: ${entryDuplicates.join(", ")}`,
+    );
+  }
+
+  const specByName = new Map<string, CaseCoverage>();
+  for (const spec of specs) specByName.set(spec.name, spec);
+  const entryByName = new Map<string, CaseCoverage>();
+  for (const entry of entries) entryByName.set(entry.name, entry);
+
+  const missing = specNames.filter((name) => !entryByName.has(name));
+  const unexpected = entryNames.filter((name) => !specByName.has(name));
+  if (missing.length > 0) {
+    failures.push(`${kind} coverage missing: ${missing.join(", ")}`);
+  }
+  if (unexpected.length > 0) {
+    failures.push(`${kind} coverage unexpected: ${unexpected.join(", ")}`);
+  }
+
+  for (const spec of specs) {
+    const entry = entryByName.get(spec.name);
+    if (
+      entry &&
+      !deepEqual(jsonRoundTrip(spec.input), entry.input, tolerance)
+    ) {
+      failures.push(`${kind}/${spec.name} input changed from generated spec`);
+    }
+  }
+  return failures;
 }
 
 function readFixtures(): FixtureFile {
@@ -249,8 +330,22 @@ function readFixtures(): FixtureFile {
 
 function writeFixtures(fixtures: FixtureFile): void {
   const path = fileURLToPath(fixtureFile);
-  mkdirSync(dirname(path), { recursive: true });
-  writeFileSync(path, `${JSON.stringify(fixtures, null, 2)}\n`);
+  const directory = dirname(path);
+  mkdirSync(directory, { recursive: true });
+  const temporaryPath = join(
+    directory,
+    `.scenarios.json.${process.pid}.${Date.now()}.tmp`,
+  );
+  try {
+    writeFileSync(temporaryPath, `${JSON.stringify(fixtures, null, 2)}\n`, {
+      encoding: "utf8",
+      flag: "wx",
+    });
+    renameSync(temporaryPath, path);
+  } catch (error) {
+    rmSync(temporaryPath, { force: true });
+    throw error;
+  }
 }
 
 let randomState = 1;
@@ -358,6 +453,14 @@ function buildComposerSpecs(): Omit<ComposerCase, "expected">[] {
       {},
       { exchange: "synthetic" },
     ),
+    composerSpec("disabled-components-renormalize", trend, {
+      enabled: {
+        spread: false,
+        imbalance: false,
+        liquidity: false,
+        rsi: false,
+      },
+    }),
     composerSpec(
       "funding-contrarian",
       trend,
@@ -442,6 +545,13 @@ function buildExitSpecs(): Omit<ExitCase, "expected">[] {
     drift: -0.0001,
     wave: 0.003,
     noise: 0.002,
+  });
+  const fallingRsi = makeCandles({
+    seed: 73,
+    count: 40,
+    drift: -0.004,
+    wave: 0,
+    noise: 0,
   });
   const stats: SymbolStatistics = {
     atr14Pct: 0.006,
@@ -565,13 +675,18 @@ function buildExitSpecs(): Omit<ExitCase, "expected">[] {
       input: {
         kind: "rsi",
         side: "long",
-        candles: makeCandles({
-          seed: 73,
-          count: 40,
-          drift: -0.004,
-          wave: 0,
-          noise: 0,
-        }),
+        candles: fallingRsi,
+        exitRsiPeriod: 14,
+        exitRsiLongLevel: 60,
+        exitRsiShortLevel: 40,
+      },
+    },
+    {
+      name: "rsi-exit-short-true",
+      input: {
+        kind: "rsi",
+        side: "short",
+        candles: fallingRsi,
         exitRsiPeriod: 14,
         exitRsiLongLevel: 60,
         exitRsiShortLevel: 40,
@@ -607,15 +722,36 @@ function capture(): FixtureFile {
 }
 
 function verify(fixtures: FixtureFile): string[] {
+  const tolerance = fixtures.tolerance;
+  const validTolerance = Number.isFinite(tolerance) && tolerance >= 0;
+  const numericTolerance = validTolerance ? tolerance : 0;
   const failures: string[] = [];
+  if (!validTolerance) {
+    failures.push("fixture tolerance must be a non-negative finite number");
+  }
+  failures.push(
+    ...coverageFailures(
+      "composer",
+      buildComposerSpecs(),
+      fixtures.composer,
+      numericTolerance,
+    ),
+    ...coverageFailures(
+      "exit",
+      buildExitSpecs(),
+      fixtures.exit,
+      numericTolerance,
+    ),
+  );
   for (const entry of fixtures.composer) {
     const actual = observeComposer(entry.input);
-    if (!deepEqual(actual, entry.expected))
+    if (!deepEqual(actual, entry.expected, numericTolerance))
       failures.push(`composer/${entry.name}`);
   }
   for (const entry of fixtures.exit) {
     const actual = observeExit(entry.input);
-    if (!deepEqual(actual, entry.expected)) failures.push(`exit/${entry.name}`);
+    if (!deepEqual(actual, entry.expected, numericTolerance))
+      failures.push(`exit/${entry.name}`);
   }
   return failures;
 }

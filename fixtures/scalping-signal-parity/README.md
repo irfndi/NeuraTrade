@@ -16,4 +16,4 @@ make scalping-signal-fixtures
 
 The verify mode never rewrites the golden file. To intentionally recapture after a reviewed TypeScript behavior change, run `bun scripts/check-scalping-signal-parity.ts --capture` and review the JSON diff. Do not recapture to make a port pass.
 
-Candle rows are positional: `[timestamp_ms, open, high, low, close, volume]`. Funding rows are `[timestamp_ms, rate]`. Numeric outputs use JSON's round-trippable double representation; the Blood differential harness compares them with the file's `1e-9` tolerance because it is a separate floating-point implementation.
+Candle rows are positional: `[timestamp_ms, open, high, low, close, volume]`. Funding rows are `[timestamp_ms, rate]`. Numeric outputs use JSON's round-trippable double representation. TypeScript fixture verification compares them with the file's `1e-9` tolerance to avoid platform last-bit failures. Blood does not consume these fixtures yet; wiring them into the Blood differential harness is follow-up migration work.
