@@ -53,6 +53,67 @@ describe.skipIf(process.env.NEURATRADE_BLOOD_BRIDGE_INTEGRATION !== "1")(
       }
     });
 
+    it("requires explicit test-only enablement before loading the bridge", () => {
+      const original = process.env.NEURATRADE_BLOOD_BRIDGE_ENABLE;
+      delete process.env.NEURATRADE_BLOOD_BRIDGE_ENABLE;
+      try {
+        let failure: unknown;
+        try {
+          new BloodBridge();
+        } catch (error) {
+          failure = error;
+        }
+        if (!(failure instanceof BloodBridgeError)) {
+          throw new Error(
+            `Expected a Blood bridge error, got ${String(failure)}`,
+          );
+        }
+        expect(failure.code).toBe("bridge_disabled");
+      } finally {
+        if (original === undefined) {
+          delete process.env.NEURATRADE_BLOOD_BRIDGE_ENABLE;
+        } else {
+          process.env.NEURATRADE_BLOOD_BRIDGE_ENABLE = original;
+        }
+      }
+    });
+
+    it("rejects shared, resizable, and backing-aliased FFI buffers", () => {
+      const aliasedBacking = new ArrayBuffer(32);
+      const cases = [
+        [new Float64Array(new SharedArrayBuffer(16)), new Float64Array(2)],
+        [new Float64Array(2), new Float64Array(new SharedArrayBuffer(16))],
+        [
+          new Float64Array(new ArrayBuffer(16, { maxByteLength: 16 })),
+          new Float64Array(2),
+        ],
+        [
+          new Float64Array(2),
+          new Float64Array(new ArrayBuffer(16, { maxByteLength: 16 })),
+        ],
+        [
+          new Float64Array(aliasedBacking, 0, 2),
+          new Float64Array(aliasedBacking, 16, 2),
+        ],
+      ];
+
+      for (const [input, output] of cases) {
+        const bridge = new BloodBridge();
+        let failure: unknown;
+        try {
+          bridge.calculateSma(input, 1, output);
+        } catch (error) {
+          failure = error;
+        }
+        if (!(failure instanceof BloodBridgeError)) {
+          throw new Error(
+            `Expected a Blood bridge error, got ${String(failure)}`,
+          );
+        }
+        expect(failure.code).toBe("invalid_request");
+      }
+    });
+
     it("fails closed and poisons the bridge after a contract violation", () => {
       const bridge = new BloodBridge();
       let first: unknown;

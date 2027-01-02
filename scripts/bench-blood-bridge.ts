@@ -174,6 +174,12 @@ const subprocessNs = await measureAsync(async () => {
 const tsNs = measureSync(() => calculateSMA(values, period));
 subprocess.close();
 
+if (subprocessNs < ffiNs * 2) {
+  throw new Error(
+    `bridge latency invariant failed: subprocess ${Math.round(subprocessNs)} ns is less than 2x ffi ${Math.round(ffiNs)} ns`,
+  );
+}
+
 console.log(
   JSON.stringify({
     iterations,

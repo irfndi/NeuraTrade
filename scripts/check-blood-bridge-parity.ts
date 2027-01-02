@@ -1,6 +1,7 @@
 import {
   BloodBridge,
   BloodBridgeError,
+  resolveBloodLibraryPath,
 } from "../services/neuratrade-cli-ts/src/blood/bridge.js";
 import { calculateSmaThroughBlood } from "../services/neuratrade-cli-ts/src/blood/indicators.js";
 import { calculateSMA } from "../services/neuratrade-cli-ts/src/scalping/indicators.js";
@@ -10,6 +11,10 @@ type SmaCase = {
   values: number[];
   period: number;
 };
+
+type SeriesComparison =
+  | { equal: false; detail: string }
+  | { equal: true; detail?: undefined };
 
 const scratch = new DataView(new ArrayBuffer(8));
 
@@ -66,7 +71,7 @@ function sameSmaValue(actual: number, expected: number): boolean {
   return bitsOf(actual) === bitsOf(expected);
 }
 
-function compareSeries(case_: SmaCase): { equal: boolean; detail?: string } {
+function compareSeries(case_: SmaCase): SeriesComparison {
   const expected = calculateSMA(case_.values, case_.period);
   const actual = calculateSmaThroughBlood(case_.values, case_.period);
   if (actual.length !== expected.length) {
@@ -105,6 +110,50 @@ function checkParity(): void {
   );
 }
 
+function expectInvalidBufferContract(
+  input: Float64Array,
+  output: Float64Array,
+): void {
+  const bridge = new BloodBridge();
+  let failure: unknown;
+  try {
+    bridge.calculateSma(input, 1, output);
+  } catch (error) {
+    failure = error;
+  }
+  if (
+    !(failure instanceof BloodBridgeError) ||
+    failure.code !== "invalid_request"
+  ) {
+    throw new Error(
+      `Blood bridge accepted a shared, resizable, or aliased buffer: ${String(failure)}`,
+    );
+  }
+}
+
+function expectBufferContractRejections(): void {
+  const sharedInput = new Float64Array(new SharedArrayBuffer(16));
+  const sharedOutput = new Float64Array(new SharedArrayBuffer(16));
+  const resizableInput = new Float64Array(
+    new ArrayBuffer(16, { maxByteLength: 16 }),
+  );
+  const resizableOutput = new Float64Array(
+    new ArrayBuffer(16, { maxByteLength: 16 }),
+  );
+  const aliasedBacking = new ArrayBuffer(32);
+  expectInvalidBufferContract(sharedInput, new Float64Array(2));
+  expectInvalidBufferContract(new Float64Array(2), sharedOutput);
+  expectInvalidBufferContract(resizableInput, new Float64Array(2));
+  expectInvalidBufferContract(new Float64Array(2), resizableOutput);
+  expectInvalidBufferContract(
+    new Float64Array(aliasedBacking, 0, 2),
+    new Float64Array(aliasedBacking, 16, 2),
+  );
+  console.log(
+    "blood bridge buffer contract: shared, resizable, and backing-aliased buffers reject before entering Blood",
+  );
+}
+
 function expectPoisonedFailure(): void {
   const bridge = new BloodBridge();
   let first: unknown;
@@ -135,5 +184,7 @@ function expectPoisonedFailure(): void {
   );
 }
 
+console.log(`blood bridge library: ${resolveBloodLibraryPath()}`);
 checkParity();
+expectBufferContractRejections();
 expectPoisonedFailure();

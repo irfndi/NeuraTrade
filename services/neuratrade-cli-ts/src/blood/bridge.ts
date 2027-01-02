@@ -23,6 +23,7 @@ function loadBloodLibrary(libraryPath: string) {
 type BloodLibrary = ReturnType<typeof loadBloodLibrary>;
 
 export type BloodBridgeErrorCode =
+  | "bridge_disabled"
   | "load_failed"
   | "runtime_registration_failed"
   | "unsupported_abi"
@@ -51,12 +52,15 @@ function sourceTreeLibraryPath(): string {
   return resolve(moduleDir, `../../../../blood/${bloodLibraryFileName}`);
 }
 
+function isCompiledBunExecutable(): boolean {
+  return import.meta.url.startsWith("file:///$bunfs/");
+}
+
 export function bloodLibraryCandidates(): string[] {
-  return [
-    resolve(dirname(process.execPath), bloodLibraryFileName),
-    sourceTreeLibraryPath(),
-    resolve(process.cwd(), "blood", bloodLibraryFileName),
-  ];
+  if (isCompiledBunExecutable()) {
+    return [resolve(dirname(process.execPath), bloodLibraryFileName)];
+  }
+  return [sourceTreeLibraryPath()];
 }
 
 export function resolveBloodLibraryPath(
@@ -78,6 +82,42 @@ function f64Pointer(values: Float64Array) {
   return values.length === 0 ? null : ptr(values);
 }
 
+function usesSharedOrResizableStorage(values: Float64Array): boolean {
+  const buffer = values.buffer;
+  if (
+    typeof SharedArrayBuffer !== "undefined" &&
+    buffer instanceof SharedArrayBuffer
+  ) {
+    return true;
+  }
+  if ("resizable" in buffer && buffer.resizable === true) return true;
+  return false;
+}
+
+function validateBufferContract(
+  input: Float64Array,
+  output: Float64Array,
+): void {
+  if (usesSharedOrResizableStorage(input)) {
+    throw new BloodBridgeError(
+      "invalid_request",
+      "Blood SMA input must use fixed, non-shared backing storage",
+    );
+  }
+  if (usesSharedOrResizableStorage(output)) {
+    throw new BloodBridgeError(
+      "invalid_request",
+      "Blood SMA output must use fixed, non-shared backing storage",
+    );
+  }
+  if (input.buffer === output.buffer) {
+    throw new BloodBridgeError(
+      "invalid_request",
+      "Blood SMA input and output must use separate backing storage",
+    );
+  }
+}
+
 function bloodErrorName(code: bigint): string {
   switch (code) {
     case -1n:
@@ -91,13 +131,20 @@ export class BloodBridge {
   private readonly library: BloodLibrary;
   private failure: BloodBridgeError | undefined;
 
-  constructor(libraryPath = resolveBloodLibraryPath()) {
+  constructor(libraryPath?: string) {
+    if (process.env.NEURATRADE_BLOOD_BRIDGE_ENABLE !== "1") {
+      throw new BloodBridgeError(
+        "bridge_disabled",
+        "Blood bridge is disabled; set NEURATRADE_BLOOD_BRIDGE_ENABLE=1 only for test-only bridge proof execution",
+      );
+    }
+    const resolvedLibraryPath = libraryPath ?? resolveBloodLibraryPath();
     try {
-      this.library = loadBloodLibrary(libraryPath);
+      this.library = loadBloodLibrary(resolvedLibraryPath);
     } catch (cause) {
       throw new BloodBridgeError(
         "load_failed",
-        `Unable to load Blood bridge library at ${libraryPath}`,
+        `Unable to load Blood bridge library at ${resolvedLibraryPath}`,
         { cause },
       );
     }
@@ -128,6 +175,7 @@ export class BloodBridge {
         `Invalid SMA period ${period}`,
       );
     }
+    validateBufferContract(input, output);
 
     let written: bigint;
     try {

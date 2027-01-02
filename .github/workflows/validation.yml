@@ -87,12 +87,15 @@ jobs:
       - name: Check TypeScript CLI formatting
         # Pinned (matches autofix's oxfmt@0.84.0): an unpinned formatter track
         # reformats churn across PRs as the tool updates.
-        run: cd services/neuratrade-cli-ts && bunx oxfmt@0.84.0 --check .
+        run: cd services/neuratrade-cli-ts && bunx oxfmt@0.84.0 --check . "$GITHUB_WORKSPACE/scripts/check-blood-bridge-parity.ts" "$GITHUB_WORKSPACE/scripts/bench-blood-bridge.ts"
 
       - name: Run TypeScript CLI lint
         # Pinned to services/neuratrade-cli-ts/package.json's oxlint (1.99.0,
         # same as telegram-service's) through the effect-tsgo bridge, mirroring oxfmt above.
-        run: cd services/neuratrade-cli-ts && ./node_modules/.bin/effect-tsgo oxlint .
+        run: cd services/neuratrade-cli-ts && ./node_modules/.bin/effect-tsgo oxlint . "$GITHUB_WORKSPACE/scripts/check-blood-bridge-parity.ts" "$GITHUB_WORKSPACE/scripts/bench-blood-bridge.ts"
+
+      - name: Check Blood bridge import boundary
+        run: python3 scripts/check-blood-import-boundary.py
 
       - name: Run TypeScript CLI typecheck
         run: cd services/neuratrade-cli-ts && bunx tsc --noEmit

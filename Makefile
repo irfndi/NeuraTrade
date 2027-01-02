@@ -75,7 +75,7 @@ fmt: ## Format TS code
 	fi
 	@if [ -d "services/neuratrade-cli-ts" ] && command -v bun >/dev/null 2>&1; then \
 		echo "$(GREEN)Formatting TypeScript CLI...$(NC)"; \
-		cd services/neuratrade-cli-ts && bunx oxfmt@$(OXFMT_VERSION); \
+		root="$$(pwd)"; cd services/neuratrade-cli-ts && bunx oxfmt@$(OXFMT_VERSION) . "$$root/scripts/check-blood-bridge-parity.ts" "$$root/scripts/bench-blood-bridge.ts"; \
 	fi
 
 fmt-check: ## Check if code is formatted (for CI)
@@ -86,7 +86,7 @@ fmt-check: ## Check if code is formatted (for CI)
 		echo "$(GREEN)Checking Telegram formatting...$(NC)"; \
 		(cd services/telegram-service && bunx oxfmt@$(OXFMT_VERSION) --check .) || exit $$?; \
 		echo "$(GREEN)Checking TypeScript CLI formatting...$(NC)"; \
-		(cd services/neuratrade-cli-ts && bunx oxfmt@$(OXFMT_VERSION) --check .) || exit $$?; \
+		root="$$(pwd)"; (cd services/neuratrade-cli-ts && bunx oxfmt@$(OXFMT_VERSION) --check . "$$root/scripts/check-blood-bridge-parity.ts" "$$root/scripts/bench-blood-bridge.ts") || exit $$?; \
 		echo "$(GREEN)Format checks passed!$(NC)"; \
 	elif [ -n "$$CI" ] && [ "$$ALLOW_SKIP" != "1" ]; then \
 		echo "$(RED)bun not found: fmt-check cannot run, refusing a false green (ALLOW_SKIP=1 to skip)$(NC)" >&2; exit 1; \
@@ -102,7 +102,7 @@ lint: ## Run lints
 		echo "$(GREEN)Running Telegram lint...$(NC)"; \
 		(cd services/telegram-service && bunx effect-tsgo oxlint .) || exit $$?; \
 		echo "$(GREEN)Running TypeScript CLI lint...$(NC)"; \
-		(cd services/neuratrade-cli-ts && bunx effect-tsgo oxlint .) || exit $$?; \
+		root="$$(pwd)"; (cd services/neuratrade-cli-ts && bunx effect-tsgo oxlint . "$$root/scripts/check-blood-bridge-parity.ts" "$$root/scripts/bench-blood-bridge.ts") || exit $$?; \
 	elif [ -n "$$CI" ] && [ "$$ALLOW_SKIP" != "1" ]; then \
 		echo "$(RED)bun not found: lint cannot run, refusing a false green (ALLOW_SKIP=1 to skip)$(NC)" >&2; exit 1; \
 	else \
@@ -196,7 +196,7 @@ native-ship: ## Print the box deploy recipe (set BOX_HOST; prints only)
 	@echo "scp crates/target/x86_64-unknown-linux-gnu/release/nt-cli $${BOX_HOST:?set BOX_HOST}:/opt/neuratrade/bin/nt-cli"
 	@echo "ssh $${BOX_HOST:?set BOX_HOST} 'pm2 restart nt-cli'"
 
-.PHONY: blood-check blood-test blood-build blood-bridge-build blood-bridge-subprocess-build blood-bridge-check-binary blood-bridge-parity blood-bridge-bench blood-bridge-package blood-grid-parity blood-parity migration-status scalping-signal-fixtures
+.PHONY: blood-check blood-test blood-build blood-bridge-build blood-bridge-subprocess-build blood-bridge-check-binary blood-bridge-import-boundary blood-bridge-parity blood-bridge-bench blood-bridge-package blood-grid-parity blood-parity migration-status scalping-signal-fixtures
 
 PARITY_FIXTURES_DIR ?= fixtures/money-risk-parity
 
@@ -239,26 +239,31 @@ blood-parity: ## Compare the isolated Blood port to the frozen TS parity fixture
 		python3 scripts/check-blood-money-risk-parity.py --observed "$$tmp/observed" -- "$$PARITY_FIXTURES_DIR"
 
 blood-bridge-build: ## Build the Blood shared library used by bun:ffi
-	@$(pinned-blood) "$$tool" build neuratrade.main --emit cdylib --emit-header ./neuratrade-blood.h -o ./libneuratrade-blood.so
+	@$(pinned-blood) ../scripts/build-blood-cdylib.sh "$$tool"; \
+		cd ..; python3 scripts/check-blood-bridge-abi.py
 
 blood-bridge-subprocess-build: ## Build the benchmark-only Blood subprocess candidate
-	@$(pinned-blood) "$$tool" build neuratrade.bridge_subprocess.main -o ./neuratrade-blood-subprocess
+	@$(pinned-blood) BLOOD_CC="$$(cd .. && pwd)/scripts/zig/blood-cc-zig.sh" "$$tool" build neuratrade.bridge_subprocess.main -o ./neuratrade-blood-subprocess
 
 blood-bridge-check-binary: ## Compile the standalone Blood bridge parity checker
 	@mkdir -p bin
 	@bun build scripts/check-blood-bridge-parity.ts --compile --outfile bin/neuratrade-blood-bridge-check
 
-blood-bridge-parity: blood-bridge-build ## Run the TypeScript-to-Blood bridge parity, integration, and fail-closed checks
-	@bun scripts/check-blood-bridge-parity.ts
-	@cd services/neuratrade-cli-ts && NEURATRADE_BLOOD_BRIDGE_INTEGRATION=1 bun test tests/integration/blood-bridge.test.ts
+blood-bridge-import-boundary: ## Check that production runtime modules do not import the test-only Blood bridge
+	@python3 scripts/check-blood-import-boundary.py
+
+blood-bridge-parity: blood-bridge-build blood-bridge-import-boundary ## Run the TypeScript-to-Blood bridge parity, integration, and fail-closed checks
+	@NEURATRADE_BLOOD_BRIDGE_ENABLE=1 bun scripts/check-blood-bridge-parity.ts
+	@cd services/neuratrade-cli-ts && NEURATRADE_BLOOD_BRIDGE_ENABLE=1 NEURATRADE_BLOOD_BRIDGE_INTEGRATION=1 bun test tests/integration/blood-bridge.test.ts
 
 blood-bridge-bench: blood-bridge-build blood-bridge-subprocess-build ## Measure bun:ffi versus long-lived subprocess bridge latency
-	@bun scripts/bench-blood-bridge.ts
+	@NEURATRADE_BLOOD_BRIDGE_ENABLE=1 bun scripts/bench-blood-bridge.ts
 
 blood-bridge-package: blood-bridge-build build-ts blood-bridge-check-binary ## Build the CLI Docker image and run the bridge smoke image
-	@docker build -f packaging/neuratrade-cli.Dockerfile --target runtime -t neuratrade-cli-blood:local .
-	@docker build -f packaging/neuratrade-cli.Dockerfile --target bridge-smoke -t neuratrade-cli-blood:bridge-smoke .
-	@docker run --rm neuratrade-cli-blood:bridge-smoke
+	@docker build -f packaging/neuratrade-cli.Dockerfile --target runtime -t neuratrade-cli:local .
+	@docker run --rm --entrypoint /bin/sh neuratrade-cli:local -c 'test ! -e /opt/neuratrade/libneuratrade-blood.so && test -z "$$NEURATRADE_BLOOD_LIBRARY" && test -z "$$NEURATRADE_BLOOD_BRIDGE_ENABLE"'
+	@docker build -f packaging/neuratrade-cli.Dockerfile --target bridge-smoke -t neuratrade-cli:bridge-smoke .
+	@docker run --rm neuratrade-cli:bridge-smoke
 
 migration-status: ## Measure progress against the frozen Blood migration baseline
 	@python3 scripts/blood-migration-counter.py

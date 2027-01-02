@@ -5,12 +5,27 @@ on:
     paths: &blood-bridge-paths
       - ".blood-version"
       - ".dockerignore"
+      - ".zig-version"
       - ".github/workflows/blood-bridge.yml"
       - "Makefile"
       - "blood/**"
       - "packaging/neuratrade-cli.Dockerfile"
       - "scripts/bench-blood-bridge.ts"
+      - "scripts/build-blood-cdylib.sh"
+      - "scripts/check-blood-bridge-abi.py"
       - "scripts/check-blood-bridge-parity.ts"
+      - "scripts/check-blood-import-boundary.py"
+      - "scripts/install-blood.sh"
+      - "scripts/zig/SHA256SUMS"
+      - "scripts/zig/blood-cc-zig.sh"
+      - "scripts/zig/ensure-zig.sh"
+      - "services/neuratrade-cli-ts/alchemy.run.ts"
+      - "services/neuratrade-cli-ts/bun.lock"
+      - "services/neuratrade-cli-ts/bunfig.toml"
+      - "services/neuratrade-cli-ts/index.ts"
+      - "services/neuratrade-cli-ts/package.json"
+      - "services/neuratrade-cli-ts/test-setup.ts"
+      - "services/neuratrade-cli-ts/tsconfig.json"
       - "services/neuratrade-cli-ts/src/blood/**"
       - "services/neuratrade-cli-ts/src/scalping/indicators.ts"
       - "services/neuratrade-cli-ts/tests/integration/blood-bridge.test.ts"
@@ -28,28 +43,15 @@ env:
 jobs:
   parity-and-package:
     name: Blood bridge parity and Docker smoke
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     timeout-minutes: 20
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.2.2
         with:
           persist-credentials: false
 
-      - name: Read Blood toolchain pin
-        id: pins
-        run: |
-          blood_version="$(<.blood-version)"
-          [[ "$blood_version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]
-          echo "blood_version=$blood_version" >> "$GITHUB_OUTPUT"
-
       - name: Install pinned Blood
-        env:
-          BLOOD_VERSION: ${{ steps.pins.outputs.blood_version }}
-        run: |
-          installer="$RUNNER_TEMP/blood-install.sh"
-          curl -fsSL "https://raw.githubusercontent.com/anomalyco/blood/v${BLOOD_VERSION}/tools/install/install.sh" -o "$installer"
-          sh "$installer" --version "$BLOOD_VERSION"
-          "$HOME/.blood/bin/blood" --version
+        run: scripts/install-blood.sh
 
       - name: Set up Bun
         uses: oven-sh/setup-bun@ecf28ddc73e819eb6fa29df6b34ef8921c743461 # v2
