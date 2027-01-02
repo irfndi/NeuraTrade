@@ -1,0 +1,1249 @@
+[
+  {
+    "name": "long-scaleout-gap-then-take-profit-close-fill",
+    "inputs": {
+      "initial_capital": 1000,
+      "fee_pct": 0.1,
+      "scale_out_pct": 50,
+      "entry": {
+        "side": "long",
+        "bid": 100.00999999999999,
+        "ask": 100.03,
+        "fill_price": 100.02,
+        "fill_qty": 0.4,
+        "fee": 0.02,
+        "stop_loss": 95,
+        "take_profit": 105,
+        "scale_out_price": 103
+      },
+      "candles": [
+        {
+          "ts_ms": 0,
+          "open": 100,
+          "high": 101,
+          "low": 99,
+          "close": 100
+        },
+        {
+          "ts_ms": 3600000,
+          "open": 103.4,
+          "high": 104,
+          "low": 102.9,
+          "close": 103.5
+        },
+        {
+          "ts_ms": 7200000,
+          "open": 106,
+          "high": 107,
+          "low": 103,
+          "close": 105.5,
+          "close_fill": {
+            "qty": 0.19,
+            "price": 106.5,
+            "fee": 0.0213
+          }
+        }
+      ]
+    },
+    "ts": {
+      "events": [
+        {
+          "step": 0,
+          "action": "opened",
+          "capital": "999.98",
+          "position": {
+            "side": "long",
+            "entry_price": "100.02",
+            "size": "0.4",
+            "stop_loss": "95",
+            "take_profit": "105",
+            "scale_out_price": "103",
+            "scaled_out": false
+          }
+        },
+        {
+          "step": 1,
+          "action": "scaled_out",
+          "capital": "1000.63532",
+          "position": {
+            "side": "long",
+            "entry_price": "100.02",
+            "size": "0.2",
+            "stop_loss": "100.02",
+            "take_profit": "105",
+            "scale_out_price": "103",
+            "scaled_out": true
+          }
+        },
+        {
+          "step": 2,
+          "action": "closed",
+          "capital": "1001.91002",
+          "position": null
+        }
+      ],
+      "trades": [
+        {
+          "step": 1,
+          "side": "long",
+          "entry_price": "100.02",
+          "exit_price": "103.4",
+          "size": "0.2",
+          "pnl": "0.676",
+          "pnl_pct": "3.3793241351729654069",
+          "exit_reason": "scale_out"
+        },
+        {
+          "step": 2,
+          "side": "long",
+          "entry_price": "100.02",
+          "exit_price": "106.5",
+          "size": "0.2",
+          "pnl": "1.296",
+          "pnl_pct": "6.4787042591481703659",
+          "exit_reason": "take_profit"
+        }
+      ],
+      "final_state": {
+        "capital": "1001.91002",
+        "position": null
+      }
+    }
+  },
+  {
+    "name": "long-stop-loss-gap-partial-entry",
+    "inputs": {
+      "initial_capital": 1000,
+      "fee_pct": 0.1,
+      "scale_out_pct": 50,
+      "entry": {
+        "side": "long",
+        "bid": 99.99,
+        "ask": 100.01,
+        "fill_price": 100,
+        "fill_qty": 1.23456789,
+        "fee": 0.01234567,
+        "stop_loss": 95,
+        "take_profit": 110,
+        "scale_out_price": 0
+      },
+      "candles": [
+        {
+          "ts_ms": 0,
+          "open": 100,
+          "high": 101,
+          "low": 99,
+          "close": 100
+        },
+        {
+          "ts_ms": 3600000,
+          "open": 94.5,
+          "high": 96,
+          "low": 94,
+          "close": 95
+        }
+      ]
+    },
+    "ts": {
+      "events": [
+        {
+          "step": 0,
+          "action": "opened",
+          "capital": "999.98765433",
+          "position": {
+            "side": "long",
+            "entry_price": "100",
+            "size": "1.23456789",
+            "stop_loss": "95",
+            "take_profit": "110",
+            "scale_out_price": "0",
+            "scaled_out": false
+          }
+        },
+        {
+          "step": 1,
+          "action": "closed",
+          "capital": "993.080864269395",
+          "position": null
+        }
+      ],
+      "trades": [
+        {
+          "step": 1,
+          "side": "long",
+          "entry_price": "100",
+          "exit_price": "94.5",
+          "size": "1.23456789",
+          "pnl": "-6.790123395",
+          "pnl_pct": "-5.5",
+          "exit_reason": "stop_loss"
+        }
+      ],
+      "final_state": {
+        "capital": "993.080864269395",
+        "position": null
+      }
+    }
+  },
+  {
+    "name": "long-take-profit-gap",
+    "inputs": {
+      "initial_capital": 1000,
+      "fee_pct": 0.1,
+      "scale_out_pct": 50,
+      "entry": {
+        "side": "long",
+        "bid": 99.99,
+        "ask": 100.01,
+        "fill_price": 100,
+        "fill_qty": 2,
+        "fee": 0.01,
+        "stop_loss": 95,
+        "take_profit": 105,
+        "scale_out_price": 0
+      },
+      "candles": [
+        {
+          "ts_ms": 0,
+          "open": 100,
+          "high": 101,
+          "low": 99,
+          "close": 100
+        },
+        {
+          "ts_ms": 3600000,
+          "open": 105.75,
+          "high": 106,
+          "low": 104,
+          "close": 105.5
+        }
+      ]
+    },
+    "ts": {
+      "events": [
+        {
+          "step": 0,
+          "action": "opened",
+          "capital": "999.99",
+          "position": {
+            "side": "long",
+            "entry_price": "100",
+            "size": "2",
+            "stop_loss": "95",
+            "take_profit": "105",
+            "scale_out_price": "0",
+            "scaled_out": false
+          }
+        },
+        {
+          "step": 1,
+          "action": "closed",
+          "capital": "1011.2785",
+          "position": null
+        }
+      ],
+      "trades": [
+        {
+          "step": 1,
+          "side": "long",
+          "entry_price": "100",
+          "exit_price": "105.75",
+          "size": "2",
+          "pnl": "11.5",
+          "pnl_pct": "5.75",
+          "exit_reason": "take_profit"
+        }
+      ],
+      "final_state": {
+        "capital": "1011.2785",
+        "position": null
+      }
+    }
+  },
+  {
+    "name": "long-signal-close",
+    "inputs": {
+      "initial_capital": 1000,
+      "fee_pct": 0.1,
+      "scale_out_pct": 50,
+      "entry": {
+        "side": "long",
+        "bid": 99.99,
+        "ask": 100.01,
+        "fill_price": 100,
+        "fill_qty": 3,
+        "fee": 0.03,
+        "stop_loss": 95,
+        "take_profit": 105,
+        "scale_out_price": 0
+      },
+      "candles": [
+        {
+          "ts_ms": 0,
+          "open": 100,
+          "high": 101,
+          "low": 99,
+          "close": 100
+        },
+        {
+          "ts_ms": 3600000,
+          "open": 101,
+          "high": 102,
+          "low": 100,
+          "close": 101.5,
+          "signal": "sell"
+        }
+      ]
+    },
+    "ts": {
+      "events": [
+        {
+          "step": 0,
+          "action": "opened",
+          "capital": "999.97",
+          "position": {
+            "side": "long",
+            "entry_price": "100",
+            "size": "3",
+            "stop_loss": "95",
+            "take_profit": "105",
+            "scale_out_price": "0",
+            "scaled_out": false
+          }
+        },
+        {
+          "step": 1,
+          "action": "closed",
+          "capital": "1004.1655",
+          "position": null
+        }
+      ],
+      "trades": [
+        {
+          "step": 1,
+          "side": "long",
+          "entry_price": "100",
+          "exit_price": "101.5",
+          "size": "3",
+          "pnl": "4.5",
+          "pnl_pct": "1.5",
+          "exit_reason": "signal"
+        }
+      ],
+      "final_state": {
+        "capital": "1004.1655",
+        "position": null
+      }
+    }
+  },
+  {
+    "name": "long-hold-until-stop-suppresses-signal",
+    "inputs": {
+      "initial_capital": 1000,
+      "fee_pct": 0.1,
+      "scale_out_pct": 50,
+      "entry": {
+        "side": "long",
+        "bid": 99.99,
+        "ask": 100.01,
+        "fill_price": 100,
+        "fill_qty": 2,
+        "fee": 0.02,
+        "stop_loss": 95,
+        "take_profit": 105,
+        "scale_out_price": 0
+      },
+      "candles": [
+        {
+          "ts_ms": 0,
+          "open": 100,
+          "high": 101,
+          "low": 99,
+          "close": 100
+        },
+        {
+          "ts_ms": 3600000,
+          "open": 101,
+          "high": 102,
+          "low": 100,
+          "close": 101.5,
+          "signal": "sell"
+        },
+        {
+          "ts_ms": 7200000,
+          "open": 94.8,
+          "high": 95.2,
+          "low": 94.5,
+          "close": 95
+        }
+      ],
+      "hold_until_stop": true
+    },
+    "ts": {
+      "events": [
+        {
+          "step": 0,
+          "action": "opened",
+          "capital": "999.98",
+          "position": {
+            "side": "long",
+            "entry_price": "100",
+            "size": "2",
+            "stop_loss": "95",
+            "take_profit": "105",
+            "scale_out_price": "0",
+            "scaled_out": false
+          }
+        },
+        {
+          "step": 1,
+          "action": "hold",
+          "capital": "999.98",
+          "position": {
+            "side": "long",
+            "entry_price": "100",
+            "size": "2",
+            "stop_loss": "95",
+            "take_profit": "105",
+            "scale_out_price": "0",
+            "scaled_out": false
+          }
+        },
+        {
+          "step": 2,
+          "action": "closed",
+          "capital": "989.3904",
+          "position": null
+        }
+      ],
+      "trades": [
+        {
+          "step": 2,
+          "side": "long",
+          "entry_price": "100",
+          "exit_price": "94.8",
+          "size": "2",
+          "pnl": "-10.4",
+          "pnl_pct": "-5.2",
+          "exit_reason": "stop_loss"
+        }
+      ],
+      "final_state": {
+        "capital": "989.3904",
+        "position": null
+      }
+    }
+  },
+  {
+    "name": "short-scaleout-gap-then-stop-close-fill",
+    "inputs": {
+      "initial_capital": 1000,
+      "fee_pct": 0.1,
+      "scale_out_pct": 50,
+      "entry": {
+        "side": "short",
+        "bid": 99.99,
+        "ask": 100.01,
+        "fill_price": 100,
+        "fill_qty": 0.8,
+        "fee": 0.02,
+        "stop_loss": 105,
+        "take_profit": 95,
+        "scale_out_price": 99
+      },
+      "candles": [
+        {
+          "ts_ms": 0,
+          "open": 100,
+          "high": 101,
+          "low": 99,
+          "close": 100
+        },
+        {
+          "ts_ms": 3600000,
+          "open": 98.6,
+          "high": 99,
+          "low": 98.5,
+          "close": 98.7
+        },
+        {
+          "ts_ms": 7200000,
+          "open": 100.5,
+          "high": 100.7,
+          "low": 99.8,
+          "close": 100.2,
+          "close_fill": {
+            "qty": 0.39,
+            "price": 100.4,
+            "fee": 0.016
+          }
+        }
+      ]
+    },
+    "ts": {
+      "events": [
+        {
+          "step": 0,
+          "action": "opened",
+          "capital": "999.98",
+          "position": {
+            "side": "short",
+            "entry_price": "100",
+            "size": "0.8",
+            "stop_loss": "105",
+            "take_profit": "95",
+            "scale_out_price": "99",
+            "scaled_out": false
+          }
+        },
+        {
+          "step": 1,
+          "action": "scaled_out",
+          "capital": "1000.50056",
+          "position": {
+            "side": "short",
+            "entry_price": "100",
+            "size": "0.4",
+            "stop_loss": "100",
+            "take_profit": "95",
+            "scale_out_price": "99",
+            "scaled_out": true
+          }
+        },
+        {
+          "step": 2,
+          "action": "closed",
+          "capital": "1000.32456",
+          "position": null
+        }
+      ],
+      "trades": [
+        {
+          "step": 1,
+          "side": "short",
+          "entry_price": "100",
+          "exit_price": "98.6",
+          "size": "0.4",
+          "pnl": "0.56",
+          "pnl_pct": "1.4",
+          "exit_reason": "scale_out"
+        },
+        {
+          "step": 2,
+          "side": "short",
+          "entry_price": "100",
+          "exit_price": "100.4",
+          "size": "0.4",
+          "pnl": "-0.16",
+          "pnl_pct": "-0.4",
+          "exit_reason": "stop_loss"
+        }
+      ],
+      "final_state": {
+        "capital": "1000.32456",
+        "position": null
+      }
+    }
+  },
+  {
+    "name": "short-take-profit-gap",
+    "inputs": {
+      "initial_capital": 1000,
+      "fee_pct": 0.1,
+      "scale_out_pct": 50,
+      "entry": {
+        "side": "short",
+        "bid": 99.99,
+        "ask": 100.01,
+        "fill_price": 100,
+        "fill_qty": 1.5,
+        "fee": 0.015,
+        "stop_loss": 105,
+        "take_profit": 95,
+        "scale_out_price": 0
+      },
+      "candles": [
+        {
+          "ts_ms": 0,
+          "open": 100,
+          "high": 101,
+          "low": 99,
+          "close": 100
+        },
+        {
+          "ts_ms": 3600000,
+          "open": 94.7,
+          "high": 95.5,
+          "low": 94,
+          "close": 94.8
+        }
+      ]
+    },
+    "ts": {
+      "events": [
+        {
+          "step": 0,
+          "action": "opened",
+          "capital": "999.985",
+          "position": {
+            "side": "short",
+            "entry_price": "100",
+            "size": "1.5",
+            "stop_loss": "105",
+            "take_profit": "95",
+            "scale_out_price": "0",
+            "scaled_out": false
+          }
+        },
+        {
+          "step": 1,
+          "action": "closed",
+          "capital": "1007.79295",
+          "position": null
+        }
+      ],
+      "trades": [
+        {
+          "step": 1,
+          "side": "short",
+          "entry_price": "100",
+          "exit_price": "94.7",
+          "size": "1.5",
+          "pnl": "7.95",
+          "pnl_pct": "5.3",
+          "exit_reason": "take_profit"
+        }
+      ],
+      "final_state": {
+        "capital": "1007.79295",
+        "position": null
+      }
+    }
+  },
+  {
+    "name": "short-stop-gap",
+    "inputs": {
+      "initial_capital": 1000,
+      "fee_pct": 0.1,
+      "scale_out_pct": 50,
+      "entry": {
+        "side": "short",
+        "bid": 99.99,
+        "ask": 100.01,
+        "fill_price": 100,
+        "fill_qty": 1.25,
+        "fee": 0.0125,
+        "stop_loss": 105,
+        "take_profit": 95,
+        "scale_out_price": 0
+      },
+      "candles": [
+        {
+          "ts_ms": 0,
+          "open": 100,
+          "high": 101,
+          "low": 99,
+          "close": 100
+        },
+        {
+          "ts_ms": 3600000,
+          "open": 105.8,
+          "high": 106,
+          "low": 104.9,
+          "close": 105.5
+        }
+      ]
+    },
+    "ts": {
+      "events": [
+        {
+          "step": 0,
+          "action": "opened",
+          "capital": "999.9875",
+          "position": {
+            "side": "short",
+            "entry_price": "100",
+            "size": "1.25",
+            "stop_loss": "105",
+            "take_profit": "95",
+            "scale_out_price": "0",
+            "scaled_out": false
+          }
+        },
+        {
+          "step": 1,
+          "action": "closed",
+          "capital": "992.60525",
+          "position": null
+        }
+      ],
+      "trades": [
+        {
+          "step": 1,
+          "side": "short",
+          "entry_price": "100",
+          "exit_price": "105.8",
+          "size": "1.25",
+          "pnl": "-7.25",
+          "pnl_pct": "-5.8",
+          "exit_reason": "stop_loss"
+        }
+      ],
+      "final_state": {
+        "capital": "992.60525",
+        "position": null
+      }
+    }
+  },
+  {
+    "name": "short-signal-close",
+    "inputs": {
+      "initial_capital": 1000,
+      "fee_pct": 0.1,
+      "scale_out_pct": 50,
+      "entry": {
+        "side": "short",
+        "bid": 99.99,
+        "ask": 100.01,
+        "fill_price": 100,
+        "fill_qty": 2.5,
+        "fee": 0.025,
+        "stop_loss": 105,
+        "take_profit": 95,
+        "scale_out_price": 0
+      },
+      "candles": [
+        {
+          "ts_ms": 0,
+          "open": 100,
+          "high": 101,
+          "low": 99,
+          "close": 100
+        },
+        {
+          "ts_ms": 3600000,
+          "open": 99,
+          "high": 100,
+          "low": 98.5,
+          "close": 99.2,
+          "signal": "buy"
+        }
+      ]
+    },
+    "ts": {
+      "events": [
+        {
+          "step": 0,
+          "action": "opened",
+          "capital": "999.975",
+          "position": {
+            "side": "short",
+            "entry_price": "100",
+            "size": "2.5",
+            "stop_loss": "105",
+            "take_profit": "95",
+            "scale_out_price": "0",
+            "scaled_out": false
+          }
+        },
+        {
+          "step": 1,
+          "action": "closed",
+          "capital": "1001.727",
+          "position": null
+        }
+      ],
+      "trades": [
+        {
+          "step": 1,
+          "side": "short",
+          "entry_price": "100",
+          "exit_price": "99.2",
+          "size": "2.5",
+          "pnl": "2",
+          "pnl_pct": "0.8",
+          "exit_reason": "signal"
+        }
+      ],
+      "final_state": {
+        "capital": "1001.727",
+        "position": null
+      }
+    }
+  },
+  {
+    "name": "long-no-exit-open-position",
+    "inputs": {
+      "initial_capital": 1000,
+      "fee_pct": 0.1,
+      "scale_out_pct": 50,
+      "entry": {
+        "side": "long",
+        "bid": 99.99,
+        "ask": 100.01,
+        "fill_price": 100,
+        "fill_qty": 1,
+        "fee": 0.01,
+        "stop_loss": 95,
+        "take_profit": 105,
+        "scale_out_price": 0
+      },
+      "candles": [
+        {
+          "ts_ms": 0,
+          "open": 100,
+          "high": 101,
+          "low": 99,
+          "close": 100
+        },
+        {
+          "ts_ms": 3600000,
+          "open": 101,
+          "high": 102,
+          "low": 100,
+          "close": 101.5
+        },
+        {
+          "ts_ms": 7200000,
+          "open": 102,
+          "high": 103,
+          "low": 101,
+          "close": 102.5,
+          "signal": "hold"
+        }
+      ]
+    },
+    "ts": {
+      "events": [
+        {
+          "step": 0,
+          "action": "opened",
+          "capital": "999.99",
+          "position": {
+            "side": "long",
+            "entry_price": "100",
+            "size": "1",
+            "stop_loss": "95",
+            "take_profit": "105",
+            "scale_out_price": "0",
+            "scaled_out": false
+          }
+        },
+        {
+          "step": 1,
+          "action": "hold",
+          "capital": "999.99",
+          "position": {
+            "side": "long",
+            "entry_price": "100",
+            "size": "1",
+            "stop_loss": "95",
+            "take_profit": "105",
+            "scale_out_price": "0",
+            "scaled_out": false
+          }
+        },
+        {
+          "step": 2,
+          "action": "hold",
+          "capital": "999.99",
+          "position": {
+            "side": "long",
+            "entry_price": "100",
+            "size": "1",
+            "stop_loss": "95",
+            "take_profit": "105",
+            "scale_out_price": "0",
+            "scaled_out": false
+          }
+        }
+      ],
+      "trades": [],
+      "final_state": {
+        "capital": "999.99",
+        "position": {
+          "side": "long",
+          "entry_price": "100",
+          "size": "1",
+          "stop_loss": "95",
+          "take_profit": "105",
+          "scale_out_price": "0",
+          "scaled_out": false
+        }
+      }
+    }
+  },
+  {
+    "name": "scaleout-then-no-exit-remains-open",
+    "inputs": {
+      "initial_capital": 1000,
+      "fee_pct": 0.1,
+      "scale_out_pct": 50,
+      "entry": {
+        "side": "long",
+        "bid": 99.99,
+        "ask": 100.01,
+        "fill_price": 100,
+        "fill_qty": 1,
+        "fee": 0.01,
+        "stop_loss": 95,
+        "take_profit": 110,
+        "scale_out_price": 103
+      },
+      "candles": [
+        {
+          "ts_ms": 0,
+          "open": 100,
+          "high": 101,
+          "low": 99,
+          "close": 100
+        },
+        {
+          "ts_ms": 3600000,
+          "open": 103,
+          "high": 104,
+          "low": 102,
+          "close": 103.5
+        },
+        {
+          "ts_ms": 7200000,
+          "open": 101,
+          "high": 102,
+          "low": 100.5,
+          "close": 101.5
+        }
+      ]
+    },
+    "ts": {
+      "events": [
+        {
+          "step": 0,
+          "action": "opened",
+          "capital": "999.99",
+          "position": {
+            "side": "long",
+            "entry_price": "100",
+            "size": "1",
+            "stop_loss": "95",
+            "take_profit": "110",
+            "scale_out_price": "103",
+            "scaled_out": false
+          }
+        },
+        {
+          "step": 1,
+          "action": "scaled_out",
+          "capital": "1001.4385",
+          "position": {
+            "side": "long",
+            "entry_price": "100",
+            "size": "0.5",
+            "stop_loss": "100",
+            "take_profit": "110",
+            "scale_out_price": "103",
+            "scaled_out": true
+          }
+        },
+        {
+          "step": 2,
+          "action": "hold",
+          "capital": "1001.4385",
+          "position": {
+            "side": "long",
+            "entry_price": "100",
+            "size": "0.5",
+            "stop_loss": "100",
+            "take_profit": "110",
+            "scale_out_price": "103",
+            "scaled_out": true
+          }
+        }
+      ],
+      "trades": [
+        {
+          "step": 1,
+          "side": "long",
+          "entry_price": "100",
+          "exit_price": "103",
+          "size": "0.5",
+          "pnl": "1.5",
+          "pnl_pct": "3",
+          "exit_reason": "scale_out"
+        }
+      ],
+      "final_state": {
+        "capital": "1001.4385",
+        "position": {
+          "side": "long",
+          "entry_price": "100",
+          "size": "0.5",
+          "stop_loss": "100",
+          "take_profit": "110",
+          "scale_out_price": "103",
+          "scaled_out": true
+        }
+      }
+    }
+  },
+  {
+    "name": "feeless-high-precision",
+    "inputs": {
+      "initial_capital": 1000,
+      "fee_pct": 0,
+      "scale_out_pct": 50,
+      "entry": {
+        "side": "long",
+        "bid": 99.99000099999999,
+        "ask": 100.010001,
+        "fill_price": 100.000001,
+        "fill_qty": 0.12345678,
+        "fee": 1e-08,
+        "stop_loss": 99.000001,
+        "take_profit": 101.000001,
+        "scale_out_price": 0
+      },
+      "candles": [
+        {
+          "ts_ms": 0,
+          "open": 100,
+          "high": 100.5,
+          "low": 99.5,
+          "close": 100.000001
+        },
+        {
+          "ts_ms": 3600000,
+          "open": 101.000002,
+          "high": 101.000003,
+          "low": 100.000002,
+          "close": 101.000002
+        }
+      ]
+    },
+    "ts": {
+      "events": [
+        {
+          "step": 0,
+          "action": "opened",
+          "capital": "999.99999999",
+          "position": {
+            "side": "long",
+            "entry_price": "100.000001",
+            "size": "0.12345678",
+            "stop_loss": "99.000001",
+            "take_profit": "101.000001",
+            "scale_out_price": "0",
+            "scaled_out": false
+          }
+        },
+        {
+          "step": 1,
+          "action": "closed",
+          "capital": "1000.12345689345678",
+          "position": null
+        }
+      ],
+      "trades": [
+        {
+          "step": 1,
+          "side": "long",
+          "entry_price": "100.000001",
+          "exit_price": "101.000002",
+          "size": "0.12345678",
+          "pnl": "0.12345690345678",
+          "pnl_pct": "1.0000009899999901",
+          "exit_reason": "take_profit"
+        }
+      ],
+      "final_state": {
+        "capital": "1000.12345689345678",
+        "position": null
+      }
+    }
+  },
+  {
+    "name": "scaleout-pct-repeating",
+    "inputs": {
+      "initial_capital": 1000,
+      "fee_pct": 0.1,
+      "scale_out_pct": 33.333333,
+      "entry": {
+        "side": "long",
+        "bid": 99.99,
+        "ask": 100.01,
+        "fill_price": 100,
+        "fill_qty": 0.9,
+        "fee": 0.009,
+        "stop_loss": 95,
+        "take_profit": 110,
+        "scale_out_price": 103
+      },
+      "candles": [
+        {
+          "ts_ms": 0,
+          "open": 100,
+          "high": 101,
+          "low": 99,
+          "close": 100
+        },
+        {
+          "ts_ms": 3600000,
+          "open": 103,
+          "high": 104,
+          "low": 102,
+          "close": 103.5
+        },
+        {
+          "ts_ms": 7200000,
+          "open": 94.5,
+          "high": 95,
+          "low": 94,
+          "close": 94.5
+        }
+      ]
+    },
+    "ts": {
+      "events": [
+        {
+          "step": 0,
+          "action": "opened",
+          "capital": "999.991",
+          "position": {
+            "side": "long",
+            "entry_price": "100",
+            "size": "0.9",
+            "stop_loss": "95",
+            "take_profit": "110",
+            "scale_out_price": "103",
+            "scaled_out": false
+          }
+        },
+        {
+          "step": 1,
+          "action": "scaled_out",
+          "capital": "1000.8600999913090001",
+          "position": {
+            "side": "long",
+            "entry_price": "100",
+            "size": "0.600000002999999964",
+            "stop_loss": "100",
+            "take_profit": "110",
+            "scale_out_price": "103",
+            "scaled_out": true
+          }
+        },
+        {
+          "step": 2,
+          "action": "closed",
+          "capital": "997.5033999745255003",
+          "position": null
+        }
+      ],
+      "trades": [
+        {
+          "step": 1,
+          "side": "long",
+          "entry_price": "100",
+          "exit_price": "103",
+          "size": "0.299999997000000036",
+          "pnl": "0.899999991000000108",
+          "pnl_pct": "3",
+          "exit_reason": "scale_out"
+        },
+        {
+          "step": 2,
+          "side": "long",
+          "entry_price": "100",
+          "exit_price": "94.5",
+          "size": "0.600000002999999964",
+          "pnl": "-3.300000016499999802",
+          "pnl_pct": "-5.5",
+          "exit_reason": "stop_loss"
+        }
+      ],
+      "final_state": {
+        "capital": "997.5033999745255003",
+        "position": null
+      }
+    }
+  },
+  {
+    "name": "close-fill-fee-dominates-positive-pnl",
+    "inputs": {
+      "initial_capital": 1000,
+      "fee_pct": 0.1,
+      "scale_out_pct": 50,
+      "entry": {
+        "side": "long",
+        "bid": 99.99,
+        "ask": 100.01,
+        "fill_price": 100,
+        "fill_qty": 1,
+        "fee": 0.01,
+        "stop_loss": 95,
+        "take_profit": 105,
+        "scale_out_price": 0
+      },
+      "candles": [
+        {
+          "ts_ms": 0,
+          "open": 100,
+          "high": 101,
+          "low": 99,
+          "close": 100
+        },
+        {
+          "ts_ms": 3600000,
+          "open": 105,
+          "high": 106,
+          "low": 104,
+          "close": 105.5,
+          "close_fill": {
+            "qty": 1,
+            "price": 105,
+            "fee": 4.5
+          }
+        }
+      ]
+    },
+    "ts": {
+      "events": [
+        {
+          "step": 0,
+          "action": "opened",
+          "capital": "999.99",
+          "position": {
+            "side": "long",
+            "entry_price": "100",
+            "size": "1",
+            "stop_loss": "95",
+            "take_profit": "105",
+            "scale_out_price": "0",
+            "scaled_out": false
+          }
+        },
+        {
+          "step": 1,
+          "action": "closed",
+          "capital": "1000.49",
+          "position": null
+        }
+      ],
+      "trades": [
+        {
+          "step": 1,
+          "side": "long",
+          "entry_price": "100",
+          "exit_price": "105",
+          "size": "1",
+          "pnl": "5",
+          "pnl_pct": "5",
+          "exit_reason": "take_profit"
+        }
+      ],
+      "final_state": {
+        "capital": "1000.49",
+        "position": null
+      }
+    }
+  }
+]
