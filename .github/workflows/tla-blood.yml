@@ -5,7 +5,8 @@ on:
     paths: &tla-model-paths
       - '.github/workflows/tla-blood.yml'
       - '.blood-version'
-      - 'scripts/install-blood.sh'
+      - 'scripts/install-blood-toolchain.sh'
+      - 'scripts/blood-toolchain-pins.txt'
       - '.tla-blood-version'
       - 'verification/tla/**'
       - 'crates/nt-risk/**'
@@ -63,7 +64,7 @@ jobs:
 
       - name: Install pinned Blood
         run: |
-          scripts/install-blood.sh
+          scripts/install-blood-toolchain.sh
           echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
 
       - name: Build tla-blood

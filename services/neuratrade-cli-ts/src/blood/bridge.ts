@@ -78,6 +78,25 @@ export function resolveBloodLibraryPath(
   );
 }
 
+function isFloat64Array<T extends object>(value: T): value is T & Float64Array {
+  return (
+    ArrayBuffer.isView(value) &&
+    Object.prototype.toString.call(value) === "[object Float64Array]"
+  );
+}
+
+function requireFloat64Array<T extends object>(
+  value: T,
+  label: string,
+): asserts value is T & Float64Array {
+  if (!isFloat64Array(value)) {
+    throw new BloodBridgeError(
+      "invalid_request",
+      `Blood SMA ${label} must be a Float64Array`,
+    );
+  }
+}
+
 function f64Pointer(values: Float64Array) {
   return values.length === 0 ? null : ptr(values);
 }
@@ -175,16 +194,29 @@ export class BloodBridge {
         `Invalid SMA period ${period}`,
       );
     }
+    requireFloat64Array(input, "input");
+    requireFloat64Array(output, "output");
     validateBufferContract(input, output);
+
+    const inputLength = input.length;
+    const outputLength = output.length;
+    const expectedCount =
+      period === 0 || inputLength === 0 ? 0n : BigInt(inputLength);
+    if (BigInt(outputLength) < expectedCount) {
+      throw new BloodBridgeError(
+        "invalid_request",
+        `Blood SMA output buffer has ${outputLength} values; expected at least ${expectedCount}`,
+      );
+    }
 
     let written: bigint;
     try {
       written = this.library.symbols.neuratrade_blood_calculate_sma(
         f64Pointer(input),
-        BigInt(input.length),
+        BigInt(inputLength),
         BigInt(period),
         f64Pointer(output),
-        BigInt(output.length),
+        BigInt(outputLength),
       );
     } catch (cause) {
       throw this.poison(
@@ -211,14 +243,12 @@ export class BloodBridge {
         `Blood bridge rejected the SMA invocation: ${bloodErrorName(written)}`,
       );
     }
-    if (written > BigInt(output.length)) {
+    if (written > BigInt(outputLength)) {
       throw this.poison(
         "invalid_response",
-        `Blood bridge reported ${written} SMA values in a ${output.length}-value buffer`,
+        `Blood bridge reported ${written} SMA values in a ${outputLength}-value buffer`,
       );
     }
-    const expectedCount =
-      period === 0 || input.length === 0 ? 0n : BigInt(input.length);
     if (written !== expectedCount) {
       throw this.poison(
         "invalid_response",

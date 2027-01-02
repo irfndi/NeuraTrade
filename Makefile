@@ -202,6 +202,7 @@ PARITY_FIXTURES_DIR ?= fixtures/money-risk-parity
 
 define pinned-blood
 set -eu; \
+root=$$(pwd); \
 version=$$(cat .blood-version); \
 tool="$$HOME/.blood/toolchains/v$$version/blood"; \
 if [ ! -x "$$tool" ]; then \
@@ -212,7 +213,8 @@ actual=$$("$$tool" --version); \
 case "$$actual" in "blood $$version"|"blood $$version "*) ;; \
 	*) echo "Expected Blood $$version; found $$actual" >&2; exit 1 ;; \
 esac; \
-cd blood;
+cd blood; \
+export BLOOD_CC="$$root/scripts/zig/blood-cc-zig.sh";
 endef
 
 blood-check: ## Check the isolated Blood package with the pinned toolchain

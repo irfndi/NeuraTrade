@@ -154,7 +154,39 @@ function expectBufferContractRejections(): void {
   );
 }
 
-function expectPoisonedFailure(): void {
+function expectWrongTypedArrayRejections(): void {
+  const wrongViews: Array<[unknown, unknown]> = [
+    [new Uint8Array(16), new Float64Array(2)],
+    [new Float32Array(4), new Float64Array(2)],
+    [new Int32Array(4), new Float64Array(2)],
+    [new DataView(new ArrayBuffer(16)), new Float64Array(2)],
+    [new Float64Array(2), new Uint8Array(16)],
+    [new Float64Array(2), new Float32Array(4)],
+    [new Float64Array(2), new DataView(new ArrayBuffer(16))],
+  ];
+  for (const [input, output] of wrongViews) {
+    const bridge = new BloodBridge();
+    let failure: unknown;
+    try {
+      bridge.calculateSma(input as Float64Array, 1, output as Float64Array);
+    } catch (error) {
+      failure = error;
+    }
+    if (
+      !(failure instanceof BloodBridgeError) ||
+      failure.code !== "invalid_request"
+    ) {
+      throw new Error(
+        `Blood bridge accepted a non-Float64Array view: ${String(failure)}`,
+      );
+    }
+  }
+  console.log(
+    "blood bridge typed-array contract: non-Float64Array inputs and outputs reject before entering Blood",
+  );
+}
+
+function expectUndersizedOutputRejectedWithoutPoisoning(): void {
   const bridge = new BloodBridge();
   let first: unknown;
   try {
@@ -162,29 +194,28 @@ function expectPoisonedFailure(): void {
   } catch (error) {
     first = error;
   }
-  if (!(first instanceof BloodBridgeError) || first.code !== "blood_error") {
+  if (
+    !(first instanceof BloodBridgeError) ||
+    first.code !== "invalid_request"
+  ) {
     throw new Error(
-      `Undersized Blood output did not fail closed with a Blood bridge error: ${String(first)}`,
+      `Undersized Blood output did not reject in TypeScript: ${String(first)}`,
     );
   }
 
-  let second: unknown;
-  try {
-    calculateSmaThroughBlood([1, 2, 3], 2, bridge);
-  } catch (error) {
-    second = error;
-  }
-  if (second !== first) {
+  const recovered = calculateSmaThroughBlood([1, 2, 3], 2, bridge);
+  if (recovered.length !== 3 || Number.isNaN(recovered[0]) === false) {
     throw new Error(
-      `Bridge did not stay fail-closed after rejection: ${String(second)}`,
+      `Bridge stayed poisoned after a TypeScript-side buffer rejection: ${String(recovered)}`,
     );
   }
   console.log(
-    "blood bridge failure behavior: contract violation rejects and poisons the bridge; later calls fail before entering Blood",
+    "blood bridge failure behavior: undersized output rejects in TypeScript without poisoning later calls",
   );
 }
 
 console.log(`blood bridge library: ${resolveBloodLibraryPath()}`);
 checkParity();
 expectBufferContractRejections();
-expectPoisonedFailure();
+expectWrongTypedArrayRejections();
+expectUndersizedOutputRejectedWithoutPoisoning();

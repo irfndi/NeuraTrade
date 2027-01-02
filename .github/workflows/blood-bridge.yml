@@ -15,7 +15,8 @@ on:
       - "scripts/check-blood-bridge-abi.py"
       - "scripts/check-blood-bridge-parity.ts"
       - "scripts/check-blood-import-boundary.py"
-      - "scripts/install-blood.sh"
+      - "scripts/install-blood-toolchain.sh"
+      - "scripts/blood-toolchain-pins.txt"
       - "scripts/zig/SHA256SUMS"
       - "scripts/zig/blood-cc-zig.sh"
       - "scripts/zig/ensure-zig.sh"
@@ -51,7 +52,7 @@ jobs:
           persist-credentials: false
 
       - name: Install pinned Blood
-        run: scripts/install-blood.sh
+        run: scripts/install-blood-toolchain.sh
 
       - name: Set up Bun
         uses: oven-sh/setup-bun@ecf28ddc73e819eb6fa29df6b34ef8921c743461 # v2

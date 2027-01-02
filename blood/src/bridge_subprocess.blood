@@ -28,6 +28,10 @@ pub fn main() -> u8 needs { std.sys.Stdio } {
             }
         }
         let count = std.sys.Stdio.read_in(mut input) ?? return 1u8
-        if count == 0u64 { return 0u8 }
+        if count == 0u64 {
+            // EOF with an incomplete frame is a truncated protocol stream, not a clean shutdown.
+            if input.len() > 0u64 { return 4u8 }
+            return 0u8
+        }
     }
 }

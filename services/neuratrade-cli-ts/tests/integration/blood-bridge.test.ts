@@ -114,27 +114,57 @@ describe.skipIf(process.env.NEURATRADE_BLOOD_BRIDGE_INTEGRATION !== "1")(
       }
     });
 
-    it("fails closed and poisons the bridge after a contract violation", () => {
+    it("rejects non-Float64Array views before entering the FFI boundary", () => {
+      const wrongViews: Array<[unknown, unknown]> = [
+        [new Uint8Array(16), new Float64Array(2)],
+        [new Float32Array(4), new Float64Array(2)],
+        [new Int32Array(4), new Float64Array(2)],
+        [new DataView(new ArrayBuffer(16)), new Float64Array(2)],
+        [new Float64Array(2), new Uint8Array(16)],
+        [new Float64Array(2), new Float32Array(4)],
+        [new Float64Array(2), new DataView(new ArrayBuffer(16))],
+        [[1, 2], new Float64Array(2)],
+        [new Float64Array(2), { length: 2 }],
+      ];
+
+      for (const [input, output] of wrongViews) {
+        const bridge = new BloodBridge();
+        let failure: unknown;
+        try {
+          bridge.calculateSma(input as Float64Array, 1, output as Float64Array);
+        } catch (error) {
+          failure = error;
+        }
+        if (!(failure instanceof BloodBridgeError)) {
+          throw new Error(
+            `Expected a Blood bridge error, got ${String(failure)}`,
+          );
+        }
+        expect(failure.code).toBe("invalid_request");
+      }
+    });
+
+    it("rejects undersized output without poisoning the bridge", () => {
       const bridge = new BloodBridge();
-      let first: unknown;
+      let failure: unknown;
       try {
         bridge.calculateSma(new Float64Array([1, 2]), 1, new Float64Array(1));
       } catch (error) {
-        first = error;
+        failure = error;
       }
 
-      if (!(first instanceof BloodBridgeError)) {
-        throw new Error(`Expected a Blood bridge error, got ${String(first)}`);
+      if (!(failure instanceof BloodBridgeError)) {
+        throw new Error(
+          `Expected a Blood bridge error, got ${String(failure)}`,
+        );
       }
-      expect(first.code).toBe("blood_error");
+      expect(failure.code).toBe("invalid_request");
 
-      let second: unknown;
-      try {
-        calculateSmaThroughBlood([1, 2, 3], 2, bridge);
-      } catch (error) {
-        second = error;
-      }
-      expect(second).toBe(first);
+      expect(calculateSmaThroughBlood([1, 2, 3], 2, bridge)).toEqual([
+        Number.NaN,
+        1.5,
+        2.5,
+      ]);
     });
   },
 );
