@@ -1243,50 +1243,53 @@ test "hill-climb ops: start, status, stop round-trip, single writer, idempotent 
         assert started.ok
         let .Some(start_result) = started.result else { assert false; return () }
         assert start_result.seed == 7u64
-        assert start_result.run.state == .Queued
+        // start drives the bounded trial loop: every admitted trial is
+        // evaluated and the run ends at budget exhaustion without a claim.
+        assert start_result.run.state == .Stopped
+        assert start_result.run.stop_reason == .Some(.BudgetExhausted)
+        assert start_result.run.progress.trials_started == 5u32
+        assert start_result.run.progress.trials_finished == 5u32
+        assert start_result.run.claim_ref is .None
         assert start_result.run.budget.max_trials == 5u32
         assert start_result.dataset.venue == "bitget"
         let run_id = start_result.run.run_id.clone()
         assert run_id.starts_with("run-")
+        // The pinned fixture is too short for any phase window: every
+        // candidate is rejected on screen and nothing is claimed.
+        let ledger = std.sys.Fs.read_text(neuratrade.hill_climb_runner.ledger_path(neuratrade.hill_climb_ops.store_root(home, conn, profile)))?
+        assert ledger.contains("\"phase\":\"screen\"")
+        assert ledger.contains("\"verdict\":\"rejected\"")
+        assert !ledger.contains("\"verdict\":\"kept\"")
+        // The terminal run released the active writer slot.
+        let index_text = std.sys.Fs.read_text("${neuratrade.hill_climb_ops.store_root(home, conn, profile)}/runs/index.json")?
+        assert index_text.contains("\"active_run_id\":null")
 
         let run_args = "{\"connection_id\":\"bitget-futures-default\",\"profile_id\":\"aa\",\"run_id\":\"${run_id}\"}"
 
-        // status is read-only and reports the queued run.
+        // status is read-only and reports the same terminal run.
         let status_outcome = neuratrade.hill_climb_ops.execute_ports(home, neuratrade.hill_climb_ops.OP_HILL_CLIMB_STATUS, run_args)
         assert status_outcome.ok
-        assert status_outcome.envelope_json.contains("\"state\":\"queued\"")
+        assert status_outcome.envelope_json.contains("\"state\":\"stopped\"")
         let status: OpsStatusReply = std.json.decode(status_outcome.envelope_json)?
         let .Some(status_result) = status.result else { assert false; return () }
         assert status_result.run_id == run_id
-        assert status_result.state == .Queued
-        assert status_result.progress.trials_started == 0u32
+        assert status_result.state == .Stopped
+        assert status_result.progress.trials_started == 5u32
 
-        // A second writer on the same connection/profile is rejected.
-        let conflict_outcome = neuratrade.hill_climb_ops.execute_ports(home, neuratrade.hill_climb_ops.OP_HILL_CLIMB_START, start_args)
-        assert !conflict_outcome.ok
-        let conflict: OpsStartReply = std.json.decode(conflict_outcome.envelope_json)?
-        assert !conflict.ok
-        let .Some(conflict_err) = conflict.error else { assert false; return () }
-        assert conflict_err.code == .RunConflict
-        assert conflict_err.category == .State
-        let want_run: Option<str> = .Some(run_id.clone())
-        assert conflict_err.details.run_id == want_run
-        assert conflict_outcome.exit is .UsageError
-
-        // stop is idempotent for the same authorized run.
+        // stop is idempotent and never rewrites a terminal run's reason.
         let stop_outcome = neuratrade.hill_climb_ops.execute_ports(home, neuratrade.hill_climb_ops.OP_HILL_CLIMB_STOP, run_args)
         assert stop_outcome.ok
         let stopped: OpsStopReply = std.json.decode(stop_outcome.envelope_json)?
         let .Some(stop_result) = stopped.result else { assert false; return () }
         assert stop_result.run.state == .Stopped
-        assert stop_result.run.stop_reason == .Some(.OperatorStop)
+        assert stop_result.run.stop_reason == .Some(.BudgetExhausted)
         let compute_first = stop_result.run.progress.compute_ms
         let stop_again = neuratrade.hill_climb_ops.execute_ports(home, neuratrade.hill_climb_ops.OP_HILL_CLIMB_STOP, run_args)
         assert stop_again.ok
         let stopped_again: OpsStopReply = std.json.decode(stop_again.envelope_json)?
         let .Some(stop_result_again) = stopped_again.result else { assert false; return () }
         assert stop_result_again.run.state == .Stopped
-        assert stop_result_again.run.stop_reason == .Some(.OperatorStop)
+        assert stop_result_again.run.stop_reason == .Some(.BudgetExhausted)
         assert stop_result_again.run.progress.compute_ms == compute_first
 
         // unknown run id fails closed on status and stop.
@@ -1411,8 +1414,11 @@ test "hill-climb CLI: parsed start/status/stop drive the runner round-trip" {
         assert stop_outcome.ok
         let stopped: OpsStopReply = std.json.decode(stop_outcome.envelope_json)?
         let .Some(stop_result) = stopped.result else { assert false; return () }
+        // The CLI start drives the bounded trial loop to budget exhaustion;
+        // stop is idempotent on the already-terminal run.
         assert stop_result.run.state == .Stopped
-        assert stop_result.run.stop_reason == .Some(.OperatorStop)
+        assert stop_result.run.stop_reason == .Some(.BudgetExhausted)
+        assert start_result.run.progress.trials_started == 3u32
     }
 }
 
@@ -1708,4 +1714,297 @@ test "evidence: completed runs record phase verdicts in ledger.jsonl and block i
         assert saved_late.stop_reason == .Some(.BudgetExhausted)
         assert saved_late.claim_ref is .None
     }
+}
+
+// ---------------------------------------------------------------------------
+// nt_hill_climb_eval: ladder phase evaluation, walk-forward folds, deflated
+// Sharpe diagnostics and the evaluation-driven runner loop
+// ---------------------------------------------------------------------------
+
+fn eval_passing_metrics() -> neuratrade.hill_climb_core.PhaseMetrics {
+    neuratrade.hill_climb_core.PhaseMetrics {
+        median_log_return_bp: 60,
+        win_rate_bp: 5600,
+        median_drawdown_bp: 300,
+        trades_per_sym_month: 12,
+        expectancy_bp: 30,
+    }
+}
+
+fn eval_failing_metrics() -> neuratrade.hill_climb_core.PhaseMetrics {
+    neuratrade.hill_climb_core.PhaseMetrics {
+        median_log_return_bp: 60,
+        win_rate_bp: 1000,
+        median_drawdown_bp: 300,
+        trades_per_sym_month: 12,
+        expectancy_bp: 30,
+    }
+}
+
+/// Scripted evaluator port: screen and confirm scores per trial index plus
+/// whether each confirm passes the keep guards. Deterministic by trial index.
+pub layer EvalScript (screen_scores: Vec<f64>, confirm_scores: Vec<f64>, confirm_guards: Vec<bool>): neuratrade.hill_climb_runner.HillClimbEvaluator {
+    fn evaluate(request: neuratrade.hill_climb_runner.EvalRequest) -> Result<neuratrade.hill_climb_runner.TrialSample, str> {
+        let i = request.trial_index.to_u64()
+        if request.phase == .Screen {
+            if i >= screen_scores.len() { return .Err("missing screen script") }
+            .Ok(neuratrade.hill_climb_runner.TrialSample {
+                metrics: .Some(eval_passing_metrics()),
+                score: screen_scores[i],
+                sharpe: .Some(0.8),
+                skewness: -0.2,
+                kurtosis: 3.4,
+                n_obs: 12u64,
+            })
+        } else {
+            if i >= confirm_scores.len() { return .Err("missing confirm script") }
+            let guards = if i < confirm_guards.len() { confirm_guards[i] } else { true }
+            let metrics = if guards { eval_passing_metrics() } else { eval_failing_metrics() }
+            .Ok(neuratrade.hill_climb_runner.TrialSample {
+                metrics: .Some(metrics),
+                score: confirm_scores[i],
+                sharpe: .Some(1.0 + i.to_f64() * 0.5),
+                skewness: -0.2,
+                kurtosis: 3.4,
+                n_obs: 12u64,
+            })
+        }
+    }
+}
+
+fn eval_settings() -> neuratrade.hill_climb_runner.DriveSettings {
+    neuratrade.hill_climb_eval.default_settings()
+}
+
+test "eval loop: deterministic seeded run reaches screen and confirm and records verdicts" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Random.Fixed, neuratrade.hill_climb_runner.RunnerPorts.Live } {
+        let root = "/drive"
+        let limits = neuratrade.hill_climb_runner.OperatorLimits.default()
+        let started = neuratrade.hill_climb_runner.start_run(
+            root, runner_request(3u32, 100_000u64), runner_provenance(), limits, authority(true, true), "run-1",
+        )?
+        let .Some(record) = neuratrade.hill_climb_runner.load_run(root, started.run.run_id.clone())? else { assert false; return () }
+        let screen_scores: Vec<f64> = Vec.new()
+        screen_scores.push(0.0005)
+        screen_scores.push(0.002)
+        screen_scores.push(0.004)
+        let confirm_scores: Vec<f64> = Vec.new()
+        confirm_scores.push(0.001)
+        confirm_scores.push(0.003)
+        confirm_scores.push(0.002)
+        let confirm_guards: Vec<bool> = Vec.new()
+        confirm_guards.push(true)
+        confirm_guards.push(true)
+        confirm_guards.push(true)
+        let outcome = provide { EvalScript(screen_scores, confirm_scores, confirm_guards) } {
+            neuratrade.hill_climb_runner.drive_run(root, record, eval_settings())
+        }?
+        assert outcome.screen_passed == 3u32
+        assert outcome.confirm_passed == 2u32
+        assert outcome.run.state == .Stopped
+        assert outcome.run.stop_reason == .Some(.BudgetExhausted)
+        assert outcome.run.progress.trials_started == 3u32
+        assert outcome.run.progress.trials_finished == 3u32
+        assert outcome.run.claim_ref is .None
+        assert outcome.incumbent_ref == .Some("candidate://run-1/cand-1")
+        assert outcome.deflated_sharpe is .Some(_)
+        let ledger = std.sys.Fs.read_text(neuratrade.hill_climb_runner.ledger_path(root))?
+        assert ledger.contains("\"phase\":\"screen\"")
+        assert ledger.contains("\"phase\":\"confirm\"")
+        assert ledger.contains("\"verdict\":\"kept\"")
+        assert ledger.contains("\"verdict\":\"rejected\"")
+        assert ledger.contains("\"phase\":\"deflated_sharpe\"")
+        let .Some(champion) = neuratrade.hill_climb_runner.load_champion(root)? else { assert false; return () }
+        assert champion.guards_pass
+        assert champion.score == 0.003
+        assert champion.incumbent_ref == "candidate://run-1/cand-1"
+        // The active writer slot is released once the run is terminal.
+        let next = neuratrade.hill_climb_runner.start_run(
+            root, runner_request(1u32, 100_000u64), runner_provenance(), limits, authority(true, true), "run-2",
+        )?
+        assert next.run.state == .Queued
+    }
+}
+
+test "eval loop: keep-guard failure cannot replace a promotable incumbent" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Random.Fixed, neuratrade.hill_climb_runner.RunnerPorts.Live } {
+        let root = "/drive-guard"
+        let limits = neuratrade.hill_climb_runner.OperatorLimits.default()
+        let _ = neuratrade.hill_climb_runner.start_run(
+            root, runner_request(2u32, 100_000u64), runner_provenance(), limits, authority(true, true), "run-g",
+        )?
+        let .Some(record) = neuratrade.hill_climb_runner.load_run(root, "run-g")? else { assert false; return () }
+        let screen_scores: Vec<f64> = Vec.new()
+        screen_scores.push(0.0005)
+        screen_scores.push(0.0006)
+        let confirm_scores: Vec<f64> = Vec.new()
+        confirm_scores.push(0.001)
+        confirm_scores.push(0.002)
+        let confirm_guards: Vec<bool> = Vec.new()
+        confirm_guards.push(true)
+        confirm_guards.push(false)
+        let outcome = provide { EvalScript(screen_scores, confirm_scores, confirm_guards) } {
+            neuratrade.hill_climb_runner.drive_run(root, record, eval_settings())
+        }?
+        assert outcome.screen_passed == 2u32
+        assert outcome.confirm_passed == 1u32
+        let .Some(champion) = neuratrade.hill_climb_runner.load_champion(root)? else { assert false; return () }
+        assert champion.guards_pass
+        assert champion.score == 0.001
+        assert champion.incumbent_ref == "candidate://run-g/cand-0"
+        let ledger = std.sys.Fs.read_text(neuratrade.hill_climb_runner.ledger_path(root))?
+        assert ledger.contains("\"verdict\":\"guard_failed\"")
+    }
+}
+
+test "eval loop: budget exhaustion terminates with no implicit claim" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Random.Fixed, neuratrade.hill_climb_runner.RunnerPorts.Live } {
+        let root = "/drive-budget"
+        let limits = neuratrade.hill_climb_runner.OperatorLimits.default()
+        let _ = neuratrade.hill_climb_runner.start_run(
+            root, runner_request(2u32, 100_000u64), runner_provenance(), limits, authority(true, true), "run-b",
+        )?
+        let .Some(record) = neuratrade.hill_climb_runner.load_run(root, "run-b")? else { assert false; return () }
+        let screen_scores: Vec<f64> = Vec.new()
+        screen_scores.push(0.001)
+        screen_scores.push(0.001)
+        let confirm_scores: Vec<f64> = Vec.new()
+        confirm_scores.push(0.001)
+        confirm_scores.push(0.002)
+        let confirm_guards: Vec<bool> = Vec.new()
+        confirm_guards.push(true)
+        confirm_guards.push(true)
+        let outcome = provide { EvalScript(screen_scores, confirm_scores, confirm_guards) } {
+            neuratrade.hill_climb_runner.drive_run(root, record, eval_settings())
+        }?
+        assert outcome.run.state == .Stopped
+        assert outcome.run.stop_reason == .Some(.BudgetExhausted)
+        assert outcome.run.progress.trials_started == 2u32
+        assert outcome.run.claim_ref is .None
+        let ledger = std.sys.Fs.read_text(neuratrade.hill_climb_runner.ledger_path(root))?
+        assert !ledger.contains("claim")
+        // Re-driving a terminal run admits no trials.
+        let .Some(terminal) = neuratrade.hill_climb_runner.load_run(root, "run-b")? else { assert false; return () }
+        let redrive = provide { EvalScript(screen_scores, confirm_scores, confirm_guards) } {
+            neuratrade.hill_climb_runner.drive_run(root, terminal, eval_settings())
+        }
+        assert redrive is .Err(_)
+    }
+}
+
+fn eval_panel(bars_count: u64, perturb_from: u64) -> neuratrade.hill_climb_eval.EvalPanel {
+    let symbols = Vec.with_capacity<neuratrade.hill_climb_eval.EvalSymbol>(3u64)
+    for s in 0u64..3u64 {
+        let bars = Vec.with_capacity<neuratrade.hill_climb_eval.EvalBar>(bars_count)
+        let level = 100.0 + s.to_f64() * 10.0
+        for i in 0u64..bars_count {
+            let phase = (i + s * 7u64).to_f64() * 0.25
+            let amplitude = if i >= perturb_from { 9.0 } else { 4.0 }
+            let open = level + amplitude * std.f64.sin(phase)
+            let close = level + amplitude * std.f64.sin(phase + 0.1)
+            let high = std.num.max(open, close) * 1.004
+            let low = std.num.min(open, close) * 0.996
+            bars.push(neuratrade.hill_climb_eval.EvalBar {
+                ts_ms: i.to_i64() * 900_000i64,
+                open: open,
+                high: high,
+                low: low,
+                close: close,
+                volume: 10.0,
+            })
+        }
+        symbols.push(neuratrade.hill_climb_eval.EvalSymbol { symbol: "SYM${s}", bars: bars })
+    }
+    neuratrade.hill_climb_eval.EvalPanel { symbols: symbols, bar_ms: 900_000i64 }
+}
+
+test "eval walk-forward: selection is unchanged by perturbing test-slice data only" {
+    let base = eval_panel(600u64, 600u64)
+    let perturbed = eval_panel(600u64, 450u64)
+    let knobs = neuratrade.hill_climb_eval.default_seed_knobs()
+    let space = neuratrade.hill_climb_eval.default_mutable_knobs()
+    let pinned = neuratrade.hill_climb_eval.EnginePinned {}
+    let first = neuratrade.hill_climb_eval.evaluate_walk_forward(base, 2u64, 2u64, 7u64, 2u64, knobs, space, pinned, 16u64)
+    let second = neuratrade.hill_climb_eval.evaluate_walk_forward(perturbed, 2u64, 2u64, 7u64, 2u64, knobs, space, pinned, 16u64)
+    assert first.folds.len() == 2u64
+    assert second.folds.len() == 2u64
+    // Only the trailing test slice changed, so both folds keep the exact
+    // candidate their training slices selected.
+    for i in 0u64..first.folds.len() {
+        assert first.folds[i].selected == second.folds[i].selected
+        assert first.folds[i].bounds == second.folds[i].bounds
+    }
+    // The perturbed test slice actually changed the scored outcome.
+    let changed = first.folds[1u64].test_net_profit_bp != second.folds[1u64].test_net_profit_bp
+    assert changed
+    assert first.verdict is neuratrade.hill_climb_evidence.WalkForwardVerdict.Qualified
+        || first.verdict is neuratrade.hill_climb_evidence.WalkForwardVerdict.NotProfitable
+        || first.verdict is neuratrade.hill_climb_evidence.WalkForwardVerdict.InsufficientFolds
+}
+
+test "eval deflated Sharpe: invalid or missing diagnostics block a claim" {
+    let blank = neuratrade.hill_climb_eval.empty_sample(3u64, "insufficient_windows")
+    assert neuratrade.hill_climb_eval.sharpe_diagnostics(blank, Vec.new<f64>()) is .None
+    assert neuratrade.hill_climb_evidence.deflated_sharpe_verdict(.None) == .Invalid
+    let invalid_outcomes = neuratrade.hill_climb_evidence.PhaseOutcomes {
+        keep_guards: true,
+        claim_bars: true,
+        walk_forward: .Qualified,
+        holdout: .Committed { verdict: .Passed },
+        deflated_sharpe: .Invalid,
+    }
+    let invalid_evidence = neuratrade.hill_climb_evidence.claim_evidence_from_phases(invalid_outcomes)
+    assert !invalid_evidence.deflated_sharpe_robust
+    assert !neuratrade.hill_climb_core.may_claim(invalid_evidence)
+    // A one-observation cohort cannot produce diagnostics either.
+    let single = neuratrade.hill_climb_eval.empty_sample(3u64, "")
+    single.returns.push(1.5)
+    assert neuratrade.hill_climb_eval.sharpe_diagnostics(single, Vec.new<f64>()) is .None
+    // A real cohort with comparable trial Sharpes yields a computed verdict.
+    let cohort = neuratrade.hill_climb_eval.empty_sample(3u64, "")
+    cohort.returns.push(1.2)
+    cohort.returns.push(-0.4)
+    cohort.returns.push(0.9)
+    cohort.returns.push(0.5)
+    cohort.returns.push(0.3)
+    cohort.returns.push(0.7)
+    let trials: Vec<f64> = Vec.new()
+    trials.push(0.2)
+    trials.push(-0.3)
+    trials.push(0.1)
+    let diagnostics = neuratrade.hill_climb_eval.sharpe_diagnostics(cohort, trials)
+    assert diagnostics is .Some(_)
+    let verdict = neuratrade.hill_climb_evidence.deflated_sharpe_verdict(diagnostics)
+    assert verdict != .Invalid
+}
+
+test "eval phase: ladder replay yields integer PhaseMetrics and fails closed on short data" {
+    let knobs = neuratrade.hill_climb_eval.default_seed_knobs()
+    let pinned = neuratrade.hill_climb_eval.EnginePinned {}
+    let panel = eval_panel(1300u64, 1300u64)
+    let sample = neuratrade.hill_climb_eval.evaluate_phase(panel, .Screen, knobs, pinned, 0u64)
+    assert sample.metrics is .Some(_)
+    assert std.f64.is_finite(sample.score)
+    assert sample.windows >= 12u64
+    assert sample.reason == ""
+    let .Some(metrics) = sample.metrics else { assert false; return () }
+    // Integer units: basis points for rates and returns, counts for throughput.
+    assert metrics.median_drawdown_bp >= 0
+    assert metrics.trades_per_sym_month >= 0
+    // Deterministic for the same pins.
+    let twin = neuratrade.hill_climb_eval.evaluate_phase(panel, .Screen, knobs, pinned, 0u64)
+    assert twin.score == sample.score
+    assert twin.metrics == sample.metrics
+    // Short data never yields a score or metrics.
+    let short = eval_panel(300u64, 300u64)
+    let none = neuratrade.hill_climb_eval.evaluate_phase(short, .Screen, knobs, pinned, 0u64)
+    assert none.metrics is .None
+    assert !std.f64.is_finite(none.score)
+    assert none.reason == "insufficient_bars"
+    // Too few symbols fails closed too.
+    let few = eval_panel(1300u64, 1300u64)
+    let _ = few.symbols.pop()?
+    let reduced = neuratrade.hill_climb_eval.evaluate_phase(few, .Screen, knobs, pinned, 0u64)
+    assert reduced.metrics is .None
+    assert reduced.reason == "insufficient_symbols"
 }

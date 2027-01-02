@@ -283,7 +283,7 @@ pub fn validate_candidate(seed: LadderKnobs, candidate: LadderKnobs, space: Muta
 // ---------------------------------------------------------------------------
 
 /// Confirm-cohort evidence in integer units: basis points and counts.
-@derive(Copy)
+@derive(Copy, Eq, std.Json)
 pub struct PhaseMetrics {
     pub median_log_return_bp: i64,
     pub win_rate_bp: i64,

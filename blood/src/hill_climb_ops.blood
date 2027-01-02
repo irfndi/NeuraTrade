@@ -483,12 +483,15 @@ priv fn snapshot_unavailable(message: str) -> neuratrade.hill_climb_runner.HillC
 /// funding) hashed into the persisted provenance. Missing, malformed or short
 /// data fails closed as `snapshot_unavailable`; conflicting duplicate data
 /// fails as `provenance_mismatch`.
-priv fn load_dataset(home: str, connection_id: str, profile_id: str) -> Result<neuratrade.hill_climb_runner.DatasetProvenance, neuratrade.hill_climb_runner.HillClimbError> needs { neuratrade.hill_climb_runner.RunnerPorts } {
+priv fn load_dataset(home: str, connection_id: str, profile_id: str) -> Result<(neuratrade.hill_climb_runner.DatasetProvenance, neuratrade.hill_climb_eval.EvalPanel), neuratrade.hill_climb_runner.HillClimbError> needs { neuratrade.hill_climb_runner.RunnerPorts } {
     let path = dataset_path(home, connection_id, profile_id)
     let text = match neuratrade.hill_climb_runner.RunnerPorts.read_text(path.clone()) {
         .Ok(.Some(text)) => text,
         .Ok(.None) => return .Err(snapshot_unavailable("pinned dataset $path is unavailable")),
         .Err(e) => return .Err(neuratrade.hill_climb_runner.storage_io_failure(e.message)),
+    }
+    let .Some(panel) = neuratrade.hill_climb_eval.panel_from_json(text.clone()) else {
+        return .Err(snapshot_unavailable("pinned dataset bars are malformed"))
     }
     let pin = match neuratrade.hill_climb_evidence.pin_dataset(text) {
         .Ok(pin) => pin,
@@ -502,16 +505,19 @@ priv fn load_dataset(home: str, connection_id: str, profile_id: str) -> Result<n
             bars: entry.bars,
         })
     }
-    .Ok(neuratrade.hill_climb_runner.DatasetProvenance {
-        venue: pin.venue,
-        source_timeframe: pin.source_timeframe,
-        panel_timeframe: pin.panel_timeframe,
-        symbols: pin.symbols,
-        first_bar_ms: pin.first_bar_ms,
-        last_bar_ms: pin.last_bar_ms,
-        bar_count_by_symbol: counts,
-        content_hash: pin.content_hash,
-    })
+    .Ok((
+        neuratrade.hill_climb_runner.DatasetProvenance {
+            venue: pin.venue,
+            source_timeframe: pin.source_timeframe,
+            panel_timeframe: pin.panel_timeframe,
+            symbols: pin.symbols,
+            first_bar_ms: pin.first_bar_ms,
+            last_bar_ms: pin.last_bar_ms,
+            bar_count_by_symbol: counts,
+            content_hash: pin.content_hash,
+        },
+        panel,
+    ))
 }
 
 // ---------------------------------------------------------------------------
@@ -532,7 +538,7 @@ priv fn start_at(home: str, raw_args: str) -> HillClimbOutcome needs { neuratrad
         .Ok(value) => value,
         .Err(e) => return failure(OP_HILL_CLIMB_START, envelope_mode, e),
     }
-    let dataset = match load_dataset(home, request.connection_id, request.profile_id) {
+    let (dataset, panel) = match load_dataset(home, request.connection_id, request.profile_id) {
         .Ok(value) => value,
         .Err(e) => return failure(OP_HILL_CLIMB_START, envelope_mode, e),
     }
@@ -543,9 +549,27 @@ priv fn start_at(home: str, raw_args: str) -> HillClimbOutcome needs { neuratrad
         .Err(e) => return failure(OP_HILL_CLIMB_START, envelope_mode, neuratrade.hill_climb_runner.storage_io_failure(e.message)),
     }
     let run_id = "run-${now}-${random}"
-    match neuratrade.hill_climb_runner.start_run(root, request, dataset, neuratrade.hill_climb_runner.OperatorLimits.default(), authority, run_id) {
-        .Ok(result) => {
-            let human = "hill-climb started run=${result.run.run_id} state=${run_state_str(result.run.state)} seed=${result.seed}"
+    let started = match neuratrade.hill_climb_runner.start_run(root, request, dataset, neuratrade.hill_climb_runner.OperatorLimits.default(), authority, run_id) {
+        .Ok(result) => result,
+        .Err(e) => return failure(OP_HILL_CLIMB_START, envelope_mode, e),
+    }
+    let .Some(record) = match neuratrade.hill_climb_runner.load_run(root, started.run.run_id.clone()) {
+        .Ok(value) => value,
+        .Err(e) => return failure(OP_HILL_CLIMB_START, envelope_mode, e),
+    } else {
+        return failure(OP_HILL_CLIMB_START, envelope_mode, neuratrade.hill_climb_runner.run_not_found(started.run.run_id.clone()))
+    }
+    let driven = provide { neuratrade.hill_climb_runner.HillClimbEvaluator.Live(panel, neuratrade.hill_climb_eval.EnginePinned {}) } {
+        neuratrade.hill_climb_runner.drive_run(root, record, neuratrade.hill_climb_eval.default_settings())
+    }
+    match driven {
+        .Ok(outcome) => {
+            let result = neuratrade.hill_climb_runner.HillClimbStartResult {
+                run: neuratrade.hill_climb_runner.snapshot(outcome.run, neuratrade.hill_climb_runner.RunnerPorts.now_ms()),
+                seed: started.seed,
+                dataset: started.dataset,
+            }
+            let human = "hill-climb started run=${result.run.run_id} state=${run_state_str(result.run.state)} stop_reason=${stop_reason_str(result.run.stop_reason)} screen=${outcome.screen_passed} confirm=${outcome.confirm_passed}"
             success(OP_HILL_CLIMB_START, envelope_mode, result, human)
         },
         .Err(e) => failure(OP_HILL_CLIMB_START, envelope_mode, e),

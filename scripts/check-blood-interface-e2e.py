@@ -14,6 +14,7 @@ Exit 0 when every case passes.
 """
 
 import json
+import math
 import os
 import select
 import subprocess
@@ -628,7 +629,7 @@ def main():
         fh.write('id = "aa"\n')
     with open(os.path.join(hc_home, "profiles", "bb.toml"), "w") as fh:
         fh.write('id = "bb"\n')
-    for extra_profile in ("cc", "dd", "ee"):
+    for extra_profile in ("cc", "dd", "ee", "ff"):
         with open(os.path.join(hc_home, "profiles", extra_profile + ".toml"), "w") as fh:
             fh.write(f'id = "{extra_profile}"\n')
 
@@ -647,6 +648,32 @@ def main():
         }
 
     # Deliberately unordered symbols and bars: the pin canonicalizes both.
+    def hc_synth_bars(count, level):
+        out = []
+        for i in range(count):
+            phase = i * 0.25 + level * 0.01
+            open_p = level + 4.0 * math.sin(phase)
+            close_p = level + 4.0 * math.sin(phase + 0.1)
+            high = max(open_p, close_p) * 1.004
+            low = min(open_p, close_p) * 0.996
+            out.append({
+                "ts_ms": 1_000_000 + i * 900000,
+                "open": f"{open_p:.6f}",
+                "high": f"{high:.6f}",
+                "low": f"{low:.6f}",
+                "close": f"{close_p:.6f}",
+                "volume": "10.0",
+            })
+        return out
+
+    confirm_doc = hc_dataset([
+        {"symbol": "ETH/USDT:USDT", "bars": hc_synth_bars(4310, 110.0)},
+        {"symbol": "BTC/USDT:USDT", "bars": hc_synth_bars(4310, 100.0)},
+        {"symbol": "SOL/USDT:USDT", "bars": hc_synth_bars(4310, 120.0)},
+    ])
+    with open(os.path.join(hc_home, "datasets", hc_conn, "ff.json"), "w") as fh:
+        fh.write(json.dumps(confirm_doc))
+
     dataset_doc = hc_dataset([
         {"symbol": "ETH/USDT:USDT", "bars": list(reversed(hc_bars(2, 2000)))},
         {
@@ -691,20 +718,31 @@ def main():
     start_result = start_env.get("result") or {}
     start_run = start_result.get("run") or {}
     run_id = start_run.get("run_id") or ""
+    ledger_path = os.path.join(hc_home, "hill-climb", hc_conn, "aa", "ledger.jsonl")
+    ledger_text = ""
+    if os.path.exists(ledger_path):
+        with open(ledger_path) as fh:
+            ledger_text = fh.read()
     record(
-        "cli hill-climb start returns a queued run with pinned seed and dataset",
+        "cli hill-climb start drives the bounded trial loop to budget exhaustion with pinned seed and dataset",
         proc.returncode == 0
         and shape is None
         and start_env.get("ok") is True
         and start_env.get("mode") == "backtest"
-        and start_run.get("state") == "queued"
+        and start_run.get("state") == "stopped"
+        and start_run.get("stop_reason") == "budget_exhausted"
+        and (start_run.get("progress") or {}).get("trials_started") == 5
+        and (start_run.get("progress") or {}).get("trials_finished") == 5
+        and start_run.get("claim_ref") is None
         and start_result.get("seed") == 7
         and run_id.startswith("run-")
         and (start_result.get("dataset") or {}).get("venue") == "bitget"
         and str((start_result.get("dataset") or {}).get("content_hash", "")).startswith("fnv1a128:")
         and (start_result.get("dataset") or {}).get("symbols") == ["BTC/USDT:USDT", "ETH/USDT:USDT"]
         and ((start_result.get("dataset") or {}).get("bar_count_by_symbol") or [{}])[0].get("bars") == 3
-        and ((start_result.get("dataset") or {}).get("bar_count_by_symbol") or [{}, {}])[1].get("bars") == 2,
+        and ((start_result.get("dataset") or {}).get("bar_count_by_symbol") or [{}, {}])[1].get("bars") == 2
+        and '"phase":"screen"' in ledger_text
+        and '"verdict":"rejected"' in ledger_text,
         f"exit={proc.returncode} shape={shape} result={json.dumps(start_result)[:160]}",
     )
 
@@ -767,25 +805,27 @@ def main():
         and shape is None
         and status_env.get("ok") is True
         and status_result.get("run_id") == run_id
-        and status_result.get("state") == "queued"
+        and status_result.get("state") == "stopped"
+        and status_result.get("stop_reason") == "budget_exhausted"
         and (status_result.get("budget") or {}).get("max_trials") == 5
-        and (status_result.get("progress") or {}).get("trials_started") == 0,
+        and (status_result.get("progress") or {}).get("trials_started") == 5,
         f"exit={proc.returncode} shape={shape}",
     )
 
-    proc = hc_cli(hc_start_args)
-    conflict_env = envelope_of(proc)
-    shape = check_envelope_shape(conflict_env, "strategy.hill_climb.start")
-    conflict_err = conflict_env.get("error") or {}
+    # A terminal run releases the writer slot, so a fresh start is admitted.
+    proc = hc_cli([
+        "strategy", "hill-climb", "start", "--connection", hc_conn, "--profile", "aa",
+        "--mode", "backtest", "--max-trials", "1", "--max-compute-ms", "1000", "--seed", "7", "--json",
+    ])
+    restart_env = envelope_of(proc)
+    restart_run = ((restart_env.get("result") or {}).get("run") or {})
     record(
-        "cli hill-climb second writer conflict is a typed state error",
-        proc.returncode == 2
-        and shape is None
-        and conflict_env.get("ok") is False
-        and conflict_err.get("code") == "run_conflict"
-        and conflict_err.get("category") == "state"
-        and (conflict_err.get("details") or {}).get("run_id") == run_id,
-        f"exit={proc.returncode} err={json.dumps(conflict_err)[:160]}",
+        "cli hill-climb second start after a terminal run is admitted",
+        proc.returncode == 0
+        and restart_env.get("ok") is True
+        and restart_run.get("state") == "stopped"
+        and restart_run.get("run_id") != run_id,
+        f"exit={proc.returncode} err={json.dumps(restart_env.get('error') or {})[:160]}",
     )
 
     hc_stop_args = ["strategy", "hill-climb", "stop", "--connection", hc_conn, "--profile", "aa", "--run-id", run_id, "--json"]
@@ -794,12 +834,12 @@ def main():
     shape = check_envelope_shape(stop_env, "strategy.hill_climb.stop")
     stopped_run = (stop_env.get("result") or {}).get("run") or {}
     record(
-        "cli hill-climb stop returns a stopped operator_stop snapshot",
+        "cli hill-climb stop keeps a terminal budget_exhausted snapshot",
         proc.returncode == 0
         and shape is None
         and stop_env.get("ok") is True
         and stopped_run.get("state") == "stopped"
-        and stopped_run.get("stop_reason") == "operator_stop",
+        and stopped_run.get("stop_reason") == "budget_exhausted",
         f"exit={proc.returncode} shape={shape}",
     )
     proc = hc_cli(hc_stop_args)
@@ -810,9 +850,37 @@ def main():
         proc.returncode == 0
         and stop_again_env.get("ok") is True
         and stop_again_run.get("state") == "stopped"
-        and stop_again_run.get("stop_reason") == "operator_stop"
+        and stop_again_run.get("stop_reason") == "budget_exhausted"
         and (stop_again_run.get("progress") or {}).get("compute_ms") == (stopped_run.get("progress") or {}).get("compute_ms"),
         f"exit={proc.returncode}",
+    )
+
+    # A seeded run over windows long enough for the real ladder engine reaches
+    # screen and confirm and records both verdicts in ledger.jsonl.
+    proc = hc_cli([
+        "strategy", "hill-climb", "start", "--connection", hc_conn, "--profile", "ff",
+        "--mode", "backtest", "--max-trials", "1", "--max-compute-ms", "60000", "--seed", "11", "--json",
+    ])
+    confirm_env = envelope_of(proc)
+    shape = check_envelope_shape(confirm_env, "strategy.hill_climb.start")
+    confirm_run = ((confirm_env.get("result") or {}).get("run") or {})
+    confirm_ledger = ""
+    confirm_ledger_path = os.path.join(hc_home, "hill-climb", hc_conn, "ff", "ledger.jsonl")
+    if os.path.exists(confirm_ledger_path):
+        with open(confirm_ledger_path) as fh:
+            confirm_ledger = fh.read()
+    record(
+        "cli hill-climb seeded run evaluates screen and confirm and records verdicts",
+        proc.returncode == 0
+        and shape is None
+        and confirm_env.get("ok") is True
+        and confirm_run.get("state") == "stopped"
+        and confirm_run.get("stop_reason") == "budget_exhausted"
+        and confirm_run.get("claim_ref") is None
+        and '"phase":"screen"' in confirm_ledger
+        and '"verdict":"kept"' in confirm_ledger
+        and '"phase":"confirm"' in confirm_ledger,
+        f"exit={proc.returncode} shape={shape} ledger={confirm_ledger[:200]}",
     )
 
     proc = hc_cli(["strategy", "hill-climb", "status", "--connection", hc_conn, "--profile", "aa", "--run-id", "run-missing", "--json"])

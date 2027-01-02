@@ -1,0 +1,683 @@
+/// nt_hill_climb_eval: pure evaluation orchestration for the strategy
+/// hill-climbing harness (docs/specs/strategy-hill-climbing.md section 3).
+/// Turns knob proposals into phase metrics by running the pure ladder engine
+/// over pinned dataset windows with the 15m phase geometry, plus the
+/// walk-forward fold selection and deflated-Sharpe diagnostics that gate a
+/// claim. No IO, clocks, randomness effects or order authority.
+namespace neuratrade.hill_climb_eval
+
+// ---------------------------------------------------------------------------
+// Phase geometry (15m ladder evaluator, spec section 3)
+// ---------------------------------------------------------------------------
+
+@derive(Copy, Eq)
+pub struct PhaseGeom {
+    pub first_bar: u64,
+    pub forward_bars: u64,
+    pub stride_bars: u64,
+    pub min_windows: u64,
+    pub min_symbols: u64,
+}
+
+/// Screen 672-bar windows, confirm 2,880-bar windows, 96-bar stride. The
+/// holdout is one trailing window per symbol.
+pub fn phase_geom(phase: neuratrade.hill_climb_runner.Phase) -> PhaseGeom {
+    match phase {
+        .Screen => PhaseGeom {
+            first_bar: 336u64,
+            forward_bars: 672u64,
+            stride_bars: 96u64,
+            min_windows: 4u64,
+            min_symbols: 3u64,
+        },
+        .Confirm => PhaseGeom {
+            first_bar: 672u64,
+            forward_bars: 2880u64,
+            stride_bars: 96u64,
+            min_windows: 8u64,
+            min_symbols: 3u64,
+        },
+        _ => PhaseGeom {
+            first_bar: 0u64,
+            forward_bars: 2880u64,
+            stride_bars: 96u64,
+            min_windows: 3u64,
+            min_symbols: 3u64,
+        },
+    }
+}
+
+/// Pinned engine/profile inputs for the ladder evaluator: fees, slippage,
+/// leverage, sizing and trend filter. Never mutated by the search.
+pub struct EnginePinned {
+    pub maker_fee_bp: f64 = 2.0,
+    pub taker_fee_bp: f64 = 6.0,
+    pub slippage_bps: f64 = 2.0,
+    pub leverage: f64 = 1.0,
+    pub position_fraction: f64 = 1.0,
+    pub trend_filter_period: u64 = 0u64,
+    pub initial_capital: f64 = 10_000.0,
+    pub conservative_intrabar: bool = true,
+    pub bar_ms: i64 = 900_000i64,
+}
+
+// ---------------------------------------------------------------------------
+// Pinned dataset panel
+// ---------------------------------------------------------------------------
+
+@derive(Copy)
+pub struct EvalBar {
+    pub ts_ms: i64,
+    pub open: f64,
+    pub high: f64,
+    pub low: f64,
+    pub close: f64,
+    pub volume: f64,
+}
+
+pub struct EvalSymbol {
+    pub symbol: str,
+    pub bars: Vec<EvalBar>,
+}
+
+/// Selection prefix of the pinned dataset: only these bars are ever read by
+/// screen, confirm and walk-forward evaluation.
+pub struct EvalPanel {
+    pub symbols: Vec<EvalSymbol>,
+    pub bar_ms: i64,
+}
+
+priv fn parse_price(text: str) -> Option<f64> {
+    match try std.num.parse_f64(text) {
+        .Ok(value) => {
+            if std.f64.is_finite(value) { .Some(value) } else { .None }
+        },
+        .Err(_) => .None,
+    }
+}
+
+priv fn timeframe_ms(text: str) -> i64 {
+    let bytes: [u8] = text
+    let n = bytes.len
+    if n < 2u64 { return 15i64 * 60_000i64 }
+    let multiplier = match bytes[n - 1u64] {
+        0x6du8 => 60_000i64,
+        0x68u8 => 3_600_000i64,
+        0x64u8 => 86_400_000i64,
+        _ => return 15i64 * 60_000i64,
+    }
+    let value = 0i64
+    for i in 0u64..(n - 1u64) {
+        let byte = bytes[i]
+        if byte < 0x30u8 || byte > 0x39u8 { return 15i64 * 60_000i64 }
+        value = value * 10i64 + (byte - 0x30u8).to_i64()
+    }
+    value * multiplier
+}
+
+/// Builds the evaluation panel from a pinned dataset document. Bars keep
+/// their pinned order (already validated by `pin_dataset`); malformed decimal
+/// text fails closed.
+pub fn panel_from_document(doc: neuratrade.hill_climb_evidence.DatasetDocument) -> Option<EvalPanel> {
+    let symbols = Vec.with_capacity<EvalSymbol>(doc.symbols.len())
+    for item in doc.symbols {
+        let entry = item.clone()
+        let bars = Vec.with_capacity<EvalBar>(entry.bars.len())
+        for row in entry.bars {
+            let .Some(open) = parse_price(row.open.clone()) else { return .None }
+            let .Some(high) = parse_price(row.high.clone()) else { return .None }
+            let .Some(low) = parse_price(row.low.clone()) else { return .None }
+            let .Some(close) = parse_price(row.close.clone()) else { return .None }
+            let .Some(volume) = parse_price(row.volume.clone()) else { return .None }
+            bars.push(EvalBar {
+                ts_ms: row.ts_ms,
+                open: open,
+                high: high,
+                low: low,
+                close: close,
+                volume: volume,
+            })
+        }
+        symbols.push(EvalSymbol { symbol: entry.symbol.clone(), bars: bars })
+    }
+    .Some(EvalPanel { symbols: symbols, bar_ms: timeframe_ms(doc.panel_timeframe.clone()) })
+}
+
+/// Parses a pinned dataset JSON document into an evaluation panel.
+pub fn panel_from_json(raw: str) -> Option<EvalPanel> {
+    let doc: neuratrade.hill_climb_evidence.DatasetDocument = match try std.json.decode<neuratrade.hill_climb_evidence.DatasetDocument>(raw) {
+        .Ok(value) => value,
+        .Err(_) => return .None,
+    }
+    panel_from_document(doc)
+}
+
+// ---------------------------------------------------------------------------
+// Knobs -> ladder engine configuration
+// ---------------------------------------------------------------------------
+
+pub fn ladder_config(knobs: neuratrade.hill_climb_core.LadderKnobs, pinned: EnginePinned) -> neuratrade.ladder.Config {
+    neuratrade.ladder.Config {
+        step_bp: knobs.grid_step_bp.to_f64(),
+        grid_max_grids: if knobs.grid_max_grids < 0i64 { 0u64 } else { knobs.grid_max_grids.to_u64() },
+        grid_pause_after_loss_bars: if knobs.grid_pause_after_loss_bars < 0i64 { 0u64 } else { knobs.grid_pause_after_loss_bars.to_u64() },
+        rungs: if knobs.rungs < 1i64 { 1u64 } else { knobs.rungs.to_u64() },
+        target_ratio_x100: knobs.target_ratio_x100.to_f64(),
+        only_with_trend: false,
+        chop_gate_adx: knobs.chop_gate_adx.to_f64(),
+        max_hold_bars: if knobs.max_hold_bars < 0i64 { 0u64 } else { knobs.max_hold_bars.to_u64() },
+        stop_ratio_x100: knobs.stop_ratio_x100.to_f64(),
+        conservative_intrabar: pinned.conservative_intrabar,
+        max_drawdown_pct: 0.0,
+        slippage_bps: pinned.slippage_bps,
+        funding_rate_pct8h: 0.0,
+        max_position_drawdown_pct: 0.0,
+        maintenance_margin_rate: 0.0,
+        trend_filter_period: pinned.trend_filter_period,
+    }
+}
+
+pub fn ladder_sizing(pinned: EnginePinned) -> neuratrade.ladder.Sizing {
+    let fraction = std.num.clamp(pinned.position_fraction, 0.0, 1.0)
+    neuratrade.ladder.Sizing {
+        max_position_pct: fraction * 100.0,
+        leverage: pinned.leverage,
+        max_leverage: pinned.leverage,
+        fully_dynamic: false,
+        maker_fee_bp: pinned.maker_fee_bp,
+        taker_fee_bp: pinned.taker_fee_bp,
+        entry_cross_bps: 0.0,
+        max_notional_pct: -1.0,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// One window: ladder replay -> return, drawdown, trades, expectancy
+// ---------------------------------------------------------------------------
+
+@derive(Copy)
+pub struct WindowSample {
+    pub ret_pct: f64,
+    pub dd_pct: f64,
+    pub trades: u64,
+    pub wins: u64,
+    pub pnl_fraction_sum: f64,
+}
+
+priv fn decimal_f64(value: decimal.Decimal) -> Option<f64> {
+    let number = value.to_f64()
+    if std.f64.is_finite(number) { .Some(number) } else { .None }
+}
+
+/// Replays one window slice through the pure ladder engine and reduces the
+/// replay into the per-window observations the phase comparisons use. Every
+/// cost (maker/taker fees, slippage) is already netted by the engine.
+pub fn replay_window(candles: [neuratrade.ladder.Candle], knobs: neuratrade.hill_climb_core.LadderKnobs, pinned: EnginePinned) -> Option<WindowSample> {
+    if candles.len() < 2u64 { return .None }
+    let capital = try {
+        neuratrade.ladder.number(pinned.initial_capital)?
+    } catch {
+        _ => return .None,
+    }
+    let config = ladder_config(knobs, pinned)
+    let sizing = ladder_sizing(pinned)
+    let bar_ms = pinned.bar_ms
+    let milliseconds_per_bar = bar_ms.to_u64()
+    let replay = try {
+        neuratrade.ladder.replay(capital, capital, 0u64, bar_ms, milliseconds_per_bar, config, sizing, candles)?
+    } catch {
+        _ => return .None,
+    }
+    let .Some(final_capital) = decimal_f64(replay.state.book.capital) else {
+        return .None
+    }
+    let ret_pct = (final_capital - pinned.initial_capital) / pinned.initial_capital * 100.0
+    let peak = 0.0
+    let max_dd = 0.0
+    for bar in replay.bar_state {
+        let .Some(bar_capital) = decimal_f64(bar.capital) else { continue }
+        if bar_capital > peak { peak = bar_capital }
+        if peak > 0.0 {
+            let dd = (peak - bar_capital) / peak * 100.0
+            if dd > max_dd { max_dd = dd }
+        }
+    }
+    let leverage = if pinned.leverage < 1.0 { 1.0 } else { pinned.leverage }
+    let maker_fee = (pinned.maker_fee_bp / 100.0) / 100.0
+    let taker_fee = (pinned.taker_fee_bp / 100.0) / 100.0
+    let target_fee = maker_fee * 2.0
+    let stop_fee = maker_fee + taker_fee
+    let trades = replay.ledger.len()
+    let wins = 0u64
+    let pnl_sum = 0.0
+    for close in replay.ledger {
+        let fee_rate = if close.reason == .Target { target_fee } else { stop_fee }
+        let price_pnl = if close.side == .Long {
+            (close.exit_price - close.entry_price) / close.entry_price
+        } else {
+            (close.entry_price - close.exit_price) / close.entry_price
+        }
+        let net = price_pnl - fee_rate
+        let leveraged = if close.reason == .Liquidation { -1.0 } else { net * leverage }
+        pnl_sum += leveraged
+        if close.reason != .Liquidation && net >= 0.0 { wins += 1u64 }
+    }
+    .Some(WindowSample {
+        ret_pct: ret_pct,
+        dd_pct: max_dd,
+        trades: trades,
+        wins: wins,
+        pnl_fraction_sum: pnl_sum,
+    })
+}
+
+// ---------------------------------------------------------------------------
+// Phase sample: aggregate windows -> PhaseMetrics in integer units
+// ---------------------------------------------------------------------------
+
+pub struct PhaseSample {
+    pub metrics: Option<neuratrade.hill_climb_core.PhaseMetrics>,
+    /// Unrounded median log return (the ranking score); `-inf` when absent.
+    pub score: f64,
+    /// Per-window percentage returns of the cohort (Sharpe diagnostics input).
+    pub returns: Vec<f64>,
+    pub windows: u64,
+    pub trades: u64,
+    pub symbols: u64,
+    pub reason: str,
+}
+
+pub fn empty_sample(symbols: u64, reason: str) -> PhaseSample {
+    PhaseSample {
+        metrics: .None,
+        score: std.f64.NEG_INFINITY,
+        returns: Vec.new<f64>(),
+        windows: 0u64,
+        trades: 0u64,
+        symbols: symbols,
+        reason: reason.clone(),
+    }
+}
+
+priv fn compare_f64(a: f64, b: f64) -> std.Ordering {
+    if a < b { .Less } else if a > b { .Greater } else { .Equal }
+}
+
+/// Median of the finite values; `None` when nothing finite is present.
+pub fn median(values: Vec<f64>) -> Option<f64> {
+    let kept: Vec<f64> = Vec.new()
+    for value in values {
+        if std.f64.is_finite(value) { kept.push(value) }
+    }
+    if kept.is_empty() { return .None }
+    kept.sort_by { a, b => compare_f64(a, b) }
+    let n = kept.len()
+    let mid = n / 2u64
+    if n % 2u64 == 1u64 { .Some(kept[mid]) } else { .Some((kept[mid - 1u64] + kept[mid]) / 2.0) }
+}
+
+/// Fail-closed integer conversion: higher-is-better metrics truncate downward,
+/// drawdown truncates upward, so displayed integer metrics never round a
+/// failing candidate into a pass.
+priv fn floor_i64(value: f64) -> i64 {
+    if !std.f64.is_finite(value) { return 0i64 }
+    let floored = std.f64.floor(value)
+    if floored > std.i64.MAX.to_f64() { return std.i64.MAX }
+    if floored < std.i64.MIN.to_f64() { return std.i64.MIN }
+    floored.to_i64()
+}
+
+priv fn ceil_i64(value: f64) -> i64 {
+    if !std.f64.is_finite(value) { return 0i64 }
+    let ceiled = std.f64.ceil(value)
+    if ceiled > std.i64.MAX.to_f64() { return std.i64.MAX }
+    if ceiled < std.i64.MIN.to_f64() { return std.i64.MIN }
+    ceiled.to_i64()
+}
+
+priv fn build_candles(bars: [EvalBar], start: u64, end: u64) -> Vec<neuratrade.ladder.Candle> {
+    let out = Vec.with_capacity<neuratrade.ladder.Candle>(end - start)
+    for i in start..end {
+        let bar = bars[i]
+        out.push(neuratrade.ladder.Candle {
+            ts_ms: bar.ts_ms,
+            open: bar.open,
+            high: bar.high,
+            low: bar.low,
+            close: bar.close,
+            volume: bar.volume,
+        })
+    }
+    out
+}
+
+/// Aggregated window observations for one evaluation range.
+priv struct WindowCohort {
+    rets: Vec<f64>,
+    dds: Vec<f64>,
+    trades: u64,
+    wins: u64,
+    pnl_sum: f64,
+    windows: u64,
+}
+
+/// Evaluates one slice of the panel: window start indices from `first_bar` up
+/// to and including `last_start`, stepping `geom.stride_bars`, `max_steps`
+/// windows at most (0 = unbounded). Every window must hold at least 90% of
+/// `forward_bars` bars, mirroring the TS evaluator.
+priv fn collect_cohort(panel: EvalPanel, geom: PhaseGeom, first_bar: u64, last_start: u64, knobs: neuratrade.hill_climb_core.LadderKnobs, pinned: EnginePinned, max_steps: u64) -> WindowCohort {
+    let rets: Vec<f64> = Vec.new()
+    let dds: Vec<f64> = Vec.new()
+    let trades = 0u64
+    let wins = 0u64
+    let pnl_sum = 0.0
+    let windows = 0u64
+    if last_start < first_bar { return WindowCohort { rets: rets, dds: dds, trades: trades, wins: wins, pnl_sum: pnl_sum, windows: windows } }
+    let bar = first_bar
+    let steps = 0u64
+    while bar <= last_start {
+        if max_steps > 0u64 && steps >= max_steps { break }
+        steps += 1u64
+        for symbol in panel.symbols {
+            let total = symbol.bars.len()
+            if bar >= total { continue }
+            let end = std.num.min(total, bar + geom.forward_bars)
+            let span = end - bar
+            if span * 10u64 < geom.forward_bars * 9u64 { continue }
+            let candles = build_candles(symbol.bars.items.slice(0u64, symbol.bars.len()), bar, end)
+            match replay_window(candles.items.slice(0u64, candles.len()), knobs, pinned) {
+                .Some(sample) => {
+                    rets.push(sample.ret_pct)
+                    dds.push(sample.dd_pct)
+                    trades += sample.trades
+                    wins += sample.wins
+                    pnl_sum += sample.pnl_fraction_sum
+                    windows += 1u64
+                },
+                .None => (),
+            }
+        }
+        bar += geom.stride_bars
+    }
+    WindowCohort { rets: rets, dds: dds, trades: trades, wins: wins, pnl_sum: pnl_sum, windows: windows }
+}
+
+priv fn summarize(move cohort: WindowCohort, geom: PhaseGeom, symbols: u64) -> PhaseSample {
+    if cohort.windows < geom.min_windows {
+        let out = empty_sample(symbols, "insufficient_windows")
+        out.returns = cohort.rets
+        return out
+    }
+    let log_rets = Vec.with_capacity<f64>(cohort.rets.len())
+    for ret in cohort.rets {
+        let clamped = if ret / 100.0 < -0.95 { -0.95 } else { ret / 100.0 }
+        log_rets.push(std.f64.ln(1.0 + clamped))
+    }
+    let .Some(median_log_return) = median(log_rets) else {
+        return empty_sample(symbols, "non_finite_score")
+    }
+    let .Some(median_dd) = median(cohort.dds) else {
+        return empty_sample(symbols, "non_finite_score")
+    }
+    if !std.f64.is_finite(median_log_return) || !std.f64.is_finite(median_dd) {
+        return empty_sample(symbols, "non_finite_score")
+    }
+    let window_months = geom.forward_bars.to_f64() * 15.0 / (60.0 * 24.0 * 30.0)
+    let avg_trades_per_window = cohort.trades.to_f64() / cohort.windows.to_f64()
+    let trades_per_sym_month = if window_months > 0.0 { avg_trades_per_window / window_months } else { 0.0 }
+    let win_rate_pct = if cohort.trades > 0u64 { cohort.wins.to_f64() / cohort.trades.to_f64() * 100.0 } else { 0.0 }
+    let expectancy = if cohort.trades > 0u64 { cohort.pnl_sum / cohort.trades.to_f64() } else { 0.0 }
+    let metrics = neuratrade.hill_climb_core.PhaseMetrics {
+        median_log_return_bp: floor_i64(median_log_return * 10_000.0),
+        win_rate_bp: floor_i64(win_rate_pct * 100.0),
+        median_drawdown_bp: ceil_i64(median_dd * 100.0),
+        trades_per_sym_month: floor_i64(trades_per_sym_month),
+        expectancy_bp: floor_i64(expectancy * 10_000.0),
+    }
+    PhaseSample {
+        metrics: .Some(metrics),
+        score: median_log_return,
+        returns: cohort.rets,
+        windows: cohort.windows,
+        trades: cohort.trades,
+        symbols: symbols,
+        reason: "",
+    }
+}
+
+/// Evaluates a phase over the panel's selection prefix with the spec geometry.
+/// Missing or insufficient evidence yields no metrics and a non-finite score.
+pub fn evaluate_phase(panel: EvalPanel, phase: neuratrade.hill_climb_runner.Phase, knobs: neuratrade.hill_climb_core.LadderKnobs, pinned: EnginePinned, max_steps: u64) -> PhaseSample {
+    let geom = phase_geom(phase)
+    let symbols = panel.symbols.len()
+    if symbols < geom.min_symbols {
+        return empty_sample(symbols, "insufficient_symbols")
+    }
+    let selection_bars = 0u64
+    let first = true
+    for symbol in panel.symbols {
+        let count = symbol.bars.len()
+        if first { selection_bars = count; first = false } else if count < selection_bars { selection_bars = count }
+    }
+    if selection_bars < geom.first_bar + geom.forward_bars + 1u64 {
+        return empty_sample(symbols, "insufficient_bars")
+    }
+    let last_start = selection_bars - geom.forward_bars - 1u64
+    let cohort = collect_cohort(panel, geom, geom.first_bar, last_start, knobs, pinned, max_steps)
+    summarize(cohort, geom, symbols)
+}
+
+/// Evaluates a candidate over one explicit bar range of the panel, used by
+/// the walk-forward folds to score a training or test slice.
+pub fn evaluate_slice(panel: EvalPanel, forward_bars: u64, min_windows: u64, first_bar: u64, last_start: u64, knobs: neuratrade.hill_climb_core.LadderKnobs, pinned: EnginePinned) -> PhaseSample {
+    let symbols = panel.symbols.len()
+    if symbols == 0u64 { return empty_sample(0u64, "insufficient_symbols") }
+    let geom = PhaseGeom { first_bar: first_bar, forward_bars: forward_bars, stride_bars: phase_geom(.Screen).stride_bars, min_windows: min_windows, min_symbols: 1u64 }
+    let cohort = collect_cohort(panel, geom, first_bar, last_start, knobs, pinned, 0u64)
+    summarize(cohort, geom, symbols)
+}
+
+// ---------------------------------------------------------------------------
+// Walk-forward folds: select on training bars only, freeze, score test bars
+// ---------------------------------------------------------------------------
+
+@derive(Copy, Eq)
+pub struct FoldSelection {
+    pub bounds: neuratrade.hill_climb_evidence.FoldBounds,
+    /// Index of the frozen candidate inside the pinned recipe's candidate list.
+    pub selected: u64,
+    pub complete: bool,
+    pub test_net_profit_bp: i64,
+}
+
+pub struct WalkForwardSample {
+    pub verdict: neuratrade.hill_climb_evidence.WalkForwardVerdict,
+    pub folds: Vec<FoldSelection>,
+}
+
+/// Chronological non-overlapping folds inside the selection prefix: fold i
+/// trains on `[2*i*segment, (2*i+1)*segment)` and tests on the strictly later
+/// `[(2*i+1)*segment, (2*i+2)*segment)`. A later fold never trains on an
+/// earlier test slice, so no test bar can leak into any selection.
+pub fn fold_bounds(selection_bars: u64, fold_count: u64) -> Vec<neuratrade.hill_climb_evidence.FoldBounds> {
+    let out = Vec.with_capacity<neuratrade.hill_climb_evidence.FoldBounds>(fold_count)
+    if fold_count == 0u64 { return out }
+    let segment = selection_bars / (fold_count * 2u64)
+    if segment == 0u64 { return out }
+    for i in 0u64..fold_count {
+        let train_start = segment * (i * 2u64)
+        let train_end = segment * (i * 2u64 + 1u64)
+        let test_start = train_end
+        let test_end = std.num.min(selection_bars, segment * (i * 2u64 + 2u64))
+        out.push(neuratrade.hill_climb_evidence.FoldBounds {
+            train_start: train_start,
+            train_end: train_end,
+            test_start: test_start,
+            test_end: test_end,
+        })
+    }
+    out
+}
+
+/// Runs the pinned recipe per fold: the candidate list is generated once
+/// from the run seed and the recipe never reads the test slice. Each fold
+/// selects the best candidate on its training slice, freezes it and scores
+/// that exact candidate on the strictly later test bars.
+pub fn evaluate_walk_forward(panel: EvalPanel, fold_count: u64, min_folds: u64, recipe_seed: u64, trial_count: u64, seed_knobs: neuratrade.hill_climb_core.LadderKnobs, space: neuratrade.hill_climb_core.MutableKnobs, pinned: EnginePinned, forward_bars: u64) -> WalkForwardSample {
+    let symbols = panel.symbols.len()
+    let selection_bars = 0u64
+    let first = true
+    for symbol in panel.symbols {
+        let count = symbol.bars.len()
+        if first { selection_bars = count; first = false } else if count < selection_bars { selection_bars = count }
+    }
+    let bounds = fold_bounds(selection_bars, fold_count)
+    let folds = Vec.with_capacity<FoldSelection>(bounds.len())
+    if trial_count == 0u64 || symbols == 0u64 {
+        let verdict = neuratrade.hill_climb_evidence.walk_forward_verdict(selection_bars, min_folds, Vec.new<neuratrade.hill_climb_evidence.FoldResult>())
+        return WalkForwardSample { verdict: verdict, folds: folds }
+    }
+    let candidates = Vec.with_capacity<neuratrade.hill_climb_core.LadderKnobs>(trial_count)
+    for t in 0u64..trial_count {
+        candidates.push(neuratrade.hill_climb_runner.propose_candidate(recipe_seed, t, seed_knobs, space))
+    }
+    for bound in bounds {
+        let train_scores = Vec.with_capacity<i64>(candidates.len())
+        for candidate in candidates {
+            let sample = evaluate_slice(panel, forward_bars, 1u64, bound.train_start, if bound.train_end > forward_bars { bound.train_end - forward_bars } else { 0u64 }, candidate, pinned)
+            match sample.metrics {
+                .Some(m) => train_scores.push(m.median_log_return_bp),
+                .None => train_scores.push(std.i64.MIN),
+            }
+        }
+        let .Some(selected) = neuratrade.hill_climb_evidence.select_fold_winner(train_scores.items.slice(0u64, train_scores.len())) else {
+            let verdict = neuratrade.hill_climb_evidence.walk_forward_verdict(selection_bars, min_folds, Vec.new<neuratrade.hill_climb_evidence.FoldResult>())
+            return WalkForwardSample { verdict: verdict, folds: folds }
+        }
+        let chosen = candidates[selected]
+        let test_last_start = if bound.test_end > forward_bars { bound.test_end - forward_bars } else { 0u64 }
+        let test_sample = evaluate_slice(panel, forward_bars, 1u64, bound.test_start, test_last_start, chosen, pinned)
+        let complete = test_sample.metrics is .Some(_)
+        let test_profit_bp = match test_sample.metrics {
+            .Some(m) => m.median_log_return_bp,
+            .None => 0i64,
+        }
+        folds.push(FoldSelection {
+            bounds: bound,
+            selected: selected,
+            complete: complete,
+            test_net_profit_bp: test_profit_bp,
+        })
+    }
+    let results = Vec.with_capacity<neuratrade.hill_climb_evidence.FoldResult>(folds.len())
+    for fold in folds {
+        results.push(neuratrade.hill_climb_evidence.FoldResult {
+            bounds: fold.bounds,
+            complete: fold.complete,
+            test_net_profit_bp: fold.test_net_profit_bp,
+        })
+    }
+    let verdict = neuratrade.hill_climb_evidence.walk_forward_verdict(selection_bars, min_folds, results.items.slice(0u64, results.len()))
+    WalkForwardSample { verdict: verdict, folds: folds }
+}
+
+// ---------------------------------------------------------------------------
+// Deflated Sharpe diagnostics from the pinned confirm cohort
+// ---------------------------------------------------------------------------
+
+/// Candidate confirm-cohort Sharpe, moments and observation count, plus the
+/// raw comparable trial Sharpes (including discarded confirms). Missing or
+/// invalid cohort evidence yields no diagnostics, which blocks a claim.
+pub fn sharpe_diagnostics(sample: PhaseSample, move trial_sharpes: Vec<f64>) -> Option<neuratrade.hill_climb_evidence.SharpeDiagnostics> {
+    let n_obs = sample.returns.len()
+    if n_obs < 2u64 { return .None }
+    let returns = sample.returns.clone()
+    let .Some(observed) = neuratrade.deflated_sharpe.sharpe_from_returns(returns) else {
+        return .None
+    }
+    if !std.f64.is_finite(observed) { return .None }
+    let moments = neuratrade.deflated_sharpe.return_moments(sample.returns.clone())
+    if !std.f64.is_finite(moments.skewness) || !std.f64.is_finite(moments.kurtosis) || moments.kurtosis <= 0.0 {
+        return .None
+    }
+    .Some(neuratrade.hill_climb_evidence.SharpeDiagnostics {
+        observed_sharpe: observed,
+        skewness: moments.skewness,
+        kurtosis: moments.kurtosis,
+        n_obs: n_obs,
+        trial_sharpes: trial_sharpes,
+        effective_trials: .None,
+    })
+}
+
+// ---------------------------------------------------------------------------
+// Portable ladder defaults (templates/profiles/default-ladder-hillclimb.toml)
+// ---------------------------------------------------------------------------
+
+pub fn default_seed_knobs() -> neuratrade.hill_climb_core.LadderKnobs {
+    neuratrade.hill_climb_core.LadderKnobs {
+        rungs: 1,
+        grid_step_bp: 130,
+        grid_max_grids: 3,
+        grid_pause_after_loss_bars: 4,
+        stop_ratio_x100: 150,
+        target_ratio_x100: 195,
+        max_hold_bars: 48,
+        chop_gate_adx: 0,
+    }
+}
+
+pub fn default_mutable_knobs() -> neuratrade.hill_climb_core.MutableKnobs {
+    let space = neuratrade.hill_climb_core.MutableKnobs {}
+    space.set(0u64, neuratrade.hill_climb_core.KnobBounds { min: 1, max: 5, step: 1 })
+    space.set(1u64, neuratrade.hill_climb_core.KnobBounds { min: 50, max: 300, step: 10 })
+    space.set(2u64, neuratrade.hill_climb_core.KnobBounds { min: 1, max: 8, step: 1 })
+    space.set(3u64, neuratrade.hill_climb_core.KnobBounds { min: 0, max: 24, step: 2 })
+    space.set(4u64, neuratrade.hill_climb_core.KnobBounds { min: 100, max: 300, step: 25 })
+    space.set(5u64, neuratrade.hill_climb_core.KnobBounds { min: 125, max: 400, step: 25 })
+    space.set(6u64, neuratrade.hill_climb_core.KnobBounds { min: 12, max: 144, step: 12 })
+    space.set(7u64, neuratrade.hill_climb_core.KnobBounds { min: 0, max: 35, step: 5 })
+    space
+}
+
+pub fn default_settings() -> neuratrade.hill_climb_runner.DriveSettings {
+    neuratrade.hill_climb_runner.DriveSettings {
+        seed_knobs: default_seed_knobs(),
+        space: default_mutable_knobs(),
+        keep_bars: neuratrade.config_schema.HillClimbBars.keep_defaults(),
+        claim_bars: neuratrade.config_schema.HillClimbBars.claim_defaults(),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Live evaluator layer: wires the pure ladder engine to the runner port
+// ---------------------------------------------------------------------------
+
+pub fn trial_sample(sample: PhaseSample) -> neuratrade.hill_climb_runner.TrialSample {
+    let sharpe: Option<f64> = match neuratrade.deflated_sharpe.sharpe_from_returns(sample.returns.clone()) {
+        .Some(value) => if std.f64.is_finite(value) { .Some(value) } else { .None },
+        .None => .None,
+    }
+    let moments = neuratrade.deflated_sharpe.return_moments(sample.returns.clone())
+    neuratrade.hill_climb_runner.TrialSample {
+        metrics: sample.metrics,
+        score: sample.score,
+        sharpe: sharpe,
+        skewness: moments.skewness,
+        kurtosis: moments.kurtosis,
+        n_obs: sample.returns.len(),
+        reason: sample.reason.clone(),
+    }
+}
+
+pub layer neuratrade.hill_climb_runner.HillClimbEvaluator.Live(panel: EvalPanel, pinned: EnginePinned): neuratrade.hill_climb_runner.HillClimbEvaluator {
+    fn evaluate(request: neuratrade.hill_climb_runner.EvalRequest) -> Result<neuratrade.hill_climb_runner.TrialSample, str> {
+        match request.phase {
+            // Bounded window counts match the TS evaluator budget (screen 12,
+            // confirm 40 steps); the stride still follows the phase geometry.
+            .Screen => .Ok(trial_sample(evaluate_phase(panel, .Screen, request.knobs, pinned, 12u64))),
+            .Confirm => .Ok(trial_sample(evaluate_phase(panel, .Confirm, request.knobs, pinned, 40u64))),
+            _ => .Err("phase evaluation is not in the screen/confirm slice"),
+        }
+    }
+}
