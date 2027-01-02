@@ -179,10 +179,10 @@
         {"name": "scale-out and signal helpers", "start_line": 1812, "end_line": 2223, "loc": 381, "status": "remaining"}
       ]
     },
-    {"path": "services/neuratrade-cli-ts/src/scalping/composer.ts", "loc": 1457, "status": "remaining"},
+    {"path": "services/neuratrade-cli-ts/src/scalping/composer.ts", "loc": 1457, "status": "shadow-only"},
     {"path": "services/neuratrade-cli-ts/src/scalping/deflated-sharpe.ts", "loc": 301, "status": "shadow-only"},
     {"path": "services/neuratrade-cli-ts/src/scalping/edge-validation.ts", "loc": 312, "status": "remaining"},
-    {"path": "services/neuratrade-cli-ts/src/scalping/exit-engine.ts", "loc": 281, "status": "remaining"},
+    {"path": "services/neuratrade-cli-ts/src/scalping/exit-engine.ts", "loc": 281, "status": "shadow-only"},
     {"path": "services/neuratrade-cli-ts/src/scalping/flow-backtest.ts", "loc": 1144, "status": "remaining"},
     {"path": "services/neuratrade-cli-ts/src/scalping/flow-recorder.ts", "loc": 750, "status": "remaining"},
     {
@@ -214,7 +214,7 @@
     {"path": "services/neuratrade-cli-ts/src/scalping/indicators.ts", "loc": 559, "status": "shadow-only"},
     {"path": "services/neuratrade-cli-ts/src/scalping/ladder-grid.ts", "loc": 1067, "status": "remaining"},
     {"path": "services/neuratrade-cli-ts/src/scalping/ladder-validation.ts", "loc": 235, "status": "remaining"},
-    {"path": "services/neuratrade-cli-ts/src/scalping/market-filter.ts", "loc": 229, "status": "remaining"},
+    {"path": "services/neuratrade-cli-ts/src/scalping/market-filter.ts", "loc": 229, "status": "shadow-only"},
     {"path": "services/neuratrade-cli-ts/src/scalping/performance-metrics.ts", "loc": 180, "status": "shadow-only"},
     {"path": "services/neuratrade-cli-ts/src/scalping/presets.ts", "loc": 235, "status": "remaining"},
     {"path": "services/neuratrade-cli-ts/src/scalping/readiness.ts", "loc": 184, "status": "remaining"},
@@ -227,7 +227,7 @@
     {"path": "services/neuratrade-cli-ts/src/scalping/symbol-stats.ts", "loc": 313, "status": "shadow-only"},
     {"path": "services/neuratrade-cli-ts/src/scalping/timesfm-evaluation.ts", "loc": 307, "status": "remaining"},
     {"path": "services/neuratrade-cli-ts/src/scalping/timesfm-grid-filter.ts", "loc": 111, "status": "remaining"},
-    {"path": "services/neuratrade-cli-ts/src/scalping/types.ts", "loc": 235, "status": "remaining"},
+    {"path": "services/neuratrade-cli-ts/src/scalping/types.ts", "loc": 235, "status": "shadow-only"},
     {"path": "services/neuratrade-cli-ts/src/scalping/walk-forward.ts", "loc": 146, "status": "remaining"},
     {"path": "services/neuratrade-cli-ts/src/schemas/gateway-state.ts", "loc": 28, "status": "remaining"},
     {"path": "services/neuratrade-cli-ts/src/schemas/local-config.ts", "loc": 66, "status": "remaining"},
