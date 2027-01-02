@@ -411,7 +411,7 @@ fn parse_bars(v: Val, path: str, base: HillClimbBars) -> HillClimbBars fails { C
 
 fn parse_readiness(v: Val, path: str) -> HillClimbReadiness fails { ConfigError } {
     let base = HillClimbReadiness {}
-    HillClimbReadiness {
+    let out = HillClimbReadiness {
         min_trades_per_month: opt_int(v, path, "min_trades_per_month", base.min_trades_per_month)?,
         min_oos_trades: opt_int(v, path, "min_oos_trades", base.min_oos_trades)?,
         min_win_rate_bp: opt_int(v, path, "min_win_rate_bp", base.min_win_rate_bp)?,
@@ -422,6 +422,11 @@ fn parse_readiness(v: Val, path: str) -> HillClimbReadiness fails { ConfigError 
         max_mc_ruin_bp: opt_int(v, path, "max_mc_ruin_bp", base.max_mc_ruin_bp)?,
         max_avg_duration_hours: opt_int(v, path, "max_avg_duration_hours", base.max_avg_duration_hours)?,
     }
+    // A negative duration cap would silently disable the G4 gate; reject it.
+    if out.max_avg_duration_hours < 0 {
+        fail err(.BadValue, join_path(path, "max_avg_duration_hours"), "max_avg_duration_hours must not be negative")
+    }
+    out
 }
 
 // ---------------------------------------------------------------------------
