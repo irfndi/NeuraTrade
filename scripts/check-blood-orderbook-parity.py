@@ -11,7 +11,7 @@ from pathlib import Path
 from typing import Any
 
 ROOT = Path(__file__).resolve().parents[1]
-ORACLE = ROOT / "services/neuratrade-cli-ts/scripts/blood-orderbook-oracle.ts"
+CLI = ROOT / "services/neuratrade-cli-ts"
 
 
 def canonical_payload_text(payload: Any) -> str:
@@ -32,15 +32,7 @@ def oracle_input(case: dict[str, Any], payload_text: str | None = None) -> str:
     )
 
 
-def run_process(command: list[str], input_text: str, label: str) -> list[str]:
-    result = subprocess.run(
-        command,
-        input=input_text,
-        text=True,
-        capture_output=True,
-        cwd=ROOT,
-        check=False,
-    )
+def process_lines(result: subprocess.CompletedProcess[str], label: str) -> list[str]:
     if result.returncode != 0:
         raise RuntimeError(
             f"{label} exited {result.returncode}: {result.stderr.strip() or result.stdout.strip()}"
@@ -49,11 +41,29 @@ def run_process(command: list[str], input_text: str, label: str) -> list[str]:
 
 
 def run_oracle(input_lines: list[str]) -> list[str]:
-    return run_process(["bun", "run", str(ORACLE)], "\n".join(input_lines) + "\n", "TS oracle")
+    result = subprocess.run(
+        ["bun", "run", "scripts/blood-orderbook-oracle.ts"],
+        input="\n".join(input_lines) + "\n",
+        text=True,
+        capture_output=True,
+        cwd=CLI,
+        check=False,
+    )
+    return process_lines(result, "TS oracle")
 
 
 def run_blood(binary: Path, input_lines: list[str]) -> list[str]:
-    return run_process([str(binary)], "\n".join(input_lines) + "\n", "Blood parity runner")
+    if binary.name != "orderbook-parity":
+        raise ValueError("--blood-bin must name an orderbook-parity binary")
+    result = subprocess.run(
+        ["./orderbook-parity"],
+        input="\n".join(input_lines) + "\n",
+        text=True,
+        capture_output=True,
+        cwd=binary.parent,
+        check=False,
+    )
+    return process_lines(result, "Blood parity runner")
 
 
 def book_container(payload: Any, venue: str) -> Any:
