@@ -1,0 +1,107 @@
+namespace neuratrade.performance_metrics
+
+pub struct TradeSample {
+    pnl: f64
+    pnl_pct: f64
+    initial_risk_pct: Option<f64>
+    entry_ms: f64
+    exit_ms: f64
+}
+
+pub struct PerformanceInput {
+    initial_capital: f64
+    max_drawdown_pct: f64
+    total_return_pct: f64
+    candle_span_ms: f64
+    risk_free_rate: f64 = 0.0
+}
+
+pub struct Metrics {
+    profit_factor: f64 = 0.0
+    expectancy: f64 = 0.0
+    average_r_multiple: f64 = 0.0
+    sortino_ratio: f64 = 0.0
+    calmar_ratio: f64 = 0.0
+    max_consecutive_losses: u64 = 0
+    average_trade_duration_hours: f64 = 0.0
+    time_in_market_pct: f64 = 0.0
+}
+
+priv fn nan_to_zero(x: f64) -> f64 {
+    if std.f64.is_nan(x) { 0.0 } else { x }
+}
+
+pub fn compute_performance_metrics(trades: Vec<TradeSample>, input: PerformanceInput) -> Metrics {
+    if trades.is_empty() || input.initial_capital <= 0.0 { return Metrics {} }
+
+    let gross_profit = 0.0
+    let gross_loss = 0.0
+    let win_pct = 0.0
+    let loss_pct = 0.0
+    let wins: f64 = 0.0
+    let losses: f64 = 0.0
+    let returns = 0.0
+    let downside = 0.0
+    let downside_count: f64 = 0.0
+    let r_sum = 0.0
+    let r_count: f64 = 0.0
+    let duration = 0.0
+    let streak: u64 = 0
+    let longest: u64 = 0
+    for trade in trades {
+        if trade.pnl > 0.0 {
+            gross_profit += trade.pnl
+            win_pct += trade.pnl_pct
+            wins += 1.0
+        }
+        if trade.pnl < 0.0 {
+            gross_loss += trade.pnl
+            loss_pct += trade.pnl_pct
+            losses += 1.0
+            streak += 1
+            if streak > longest { longest = streak }
+        } else {
+            streak = 0
+        }
+        let risk = match trade.initial_risk_pct { .Some(value) => value, .None => 0.0 }
+        let r = if risk > 0.0 { trade.pnl_pct / 100.0 / risk } else { 0.0 }
+        if std.f64.is_finite(r) {
+            r_sum += r
+            r_count += 1.0
+        }
+        returns += trade.pnl_pct
+        if trade.pnl_pct < 0.0 {
+            downside += trade.pnl_pct * trade.pnl_pct
+            downside_count += 1.0
+        }
+        duration += trade.exit_ms - trade.entry_ms
+    }
+
+    let n = trades.len().to_f64()
+    let profit_factor = if gross_loss != 0.0 { gross_profit / std.f64.abs(gross_loss) }
+        else if gross_profit > 0.0 { std.f64.INFINITY } else { 0.0 }
+    let avg_win = if wins > 0.0 { win_pct / wins } else { 0.0 }
+    let avg_loss = if losses > 0.0 { std.f64.abs(loss_pct) / losses } else { 0.0 }
+    let downside_dev = if downside_count > 0.0 { std.f64.sqrt(downside / downside_count) } else { 0.0 }
+    let sortino = if downside_dev == 0.0 { 0.0 } else { (returns / n - input.risk_free_rate) / downside_dev }
+    let calmar = if input.max_drawdown_pct > 0.0 { input.total_return_pct / input.max_drawdown_pct }
+        else if input.total_return_pct > 0.0 { std.f64.INFINITY } else { 0.0 }
+    Metrics {
+        profit_factor: nan_to_zero(profit_factor)
+        expectancy: nan_to_zero(wins / n * avg_win - losses / n * avg_loss)
+        average_r_multiple: if r_count > 0.0 { nan_to_zero(r_sum / r_count) } else { 0.0 }
+        sortino_ratio: nan_to_zero(sortino)
+        calmar_ratio: nan_to_zero(calmar)
+        max_consecutive_losses: longest
+        average_trade_duration_hours: duration / n / 3600000.0
+        time_in_market_pct: if input.candle_span_ms > 0.0 { duration / input.candle_span_ms * 100.0 } else { 0.0 }
+    }
+}
+
+pub fn robustness_score(total_return_pct: f64, drawdown_pct: f64, sharpe_ratio: f64, trades: f64, metrics: Metrics) -> f64 {
+    let pf = metrics.profit_factor
+    let pf_term = if std.f64.is_finite(pf) && pf > 0.0 { 5.0 * (pf - 1.0) } else { 0.0 }
+    let penalty = if trades >= 30.0 { 0.0 } else { 20.0 * (1.0 - trades / 30.0) }
+    let raw = 0.35 * total_return_pct - 0.3 * drawdown_pct + 12.0 * sharpe_ratio + pf_term + 2.0 * metrics.expectancy - penalty
+    std.f64.clamp(nan_to_zero(raw), -100.0, 100.0)
+}

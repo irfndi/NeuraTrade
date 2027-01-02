@@ -1,0 +1,240 @@
+namespace neuratrade.indicators_parity
+
+priv struct InvalidFixture {}
+
+priv fn unsigned(s: str) -> u64 fails { InvalidFixture } {
+    std.num.parse_u64(s) ?? fail InvalidFixture {}
+}
+
+priv fn number(s: str) -> f64 fails { InvalidFixture } {
+    std.f64.from_bits(unsigned(s)?)
+}
+
+priv fn optional_number(s: str) -> Option<f64> fails { InvalidFixture } {
+    if s == "_" { .None } else { .Some(number(s)?) }
+}
+
+priv fn write_number(mut out: std.text.Builder, x: f64) {
+    out.push_u64(std.f64.to_bits(x))
+    out.push_byte(',')
+}
+
+priv fn write_option(mut out: std.text.Builder, value: Option<f64>, missing: str) {
+    match value {
+        .Some(x) => write_number(mut out, x)
+        .None => { out.push_str(missing); out.push_byte(',') }
+    }
+}
+
+priv fn write_series(mut out: std.text.Builder, values: Vec<f64>) {
+    write_number(mut out, values.len().to_f64())
+    for x in values { write_number(mut out, x) }
+}
+
+priv fn write_adx(mut out: std.text.Builder, value: neuratrade.indicators.AdxPoint) {
+    write_number(mut out, value.adx)
+    write_number(mut out, value.plus_di)
+    write_number(mut out, value.minus_di)
+}
+
+priv fn write_bands(mut out: std.text.Builder, value: Option<neuratrade.indicators.BollingerBands>) {
+    match value {
+        .Some(bands) => {
+            write_number(mut out, bands.upper)
+            write_number(mut out, bands.middle)
+            write_number(mut out, bands.lower)
+            write_number(mut out, bands.percent_b)
+        }
+        .None => out.push_str("null,")
+    }
+}
+
+priv fn read_prices(fields: Vec<str>, start: u64) -> neuratrade.indicators.PriceSeries fails { InvalidFixture } {
+    let closes = Vec.new<f64>()
+    let highs = Vec.new<f64>()
+    let lows = Vec.new<f64>()
+    let volumes = Vec.new<f64>()
+    if (fields.len() - start) % 4 != 0 { fail InvalidFixture {} }
+    let i = start
+    while i < fields.len() {
+        closes.push(number(fields[i])?)
+        highs.push(number(fields[i + 1])?)
+        lows.push(number(fields[i + 2])?)
+        volumes.push(number(fields[i + 3])?)
+        i += 4
+    }
+    neuratrade.indicators.PriceSeries { closes: closes, highs: highs, lows: lows, volumes: volumes }
+}
+
+priv fn evaluate_indicators(fields: Vec<str>, mut out: std.text.Builder) fails { InvalidFixture } {
+    if fields.len() < 7 { fail InvalidFixture {} }
+    let period = unsigned(fields[1])?
+    let lookback = unsigned(fields[2])?
+    let dev = number(fields[3])?
+    let end = unsigned(fields[4])?
+    let back = unsigned(fields[5])?
+    let prices = read_prices(fields, 7)?
+    let n = prices.closes.len()
+    let sma = neuratrade.indicators.sma_series(prices.closes, period)
+    let ema = neuratrade.indicators.ema_series(prices.closes, period)
+    let rsi = neuratrade.indicators.rsi_series(prices.closes, period)
+    let atr = neuratrade.indicators.atr_series(prices, period, 0)
+    let adx = neuratrade.indicators.adx_series(prices, period)
+    write_series(mut out, neuratrade.indicators.calculate_sma(prices.closes, period))
+    write_series(mut out, neuratrade.indicators.calculate_ema(prices.closes, period))
+    write_series(mut out, neuratrade.indicators.calculate_rsi_series(prices.closes, period))
+    write_option(mut out, neuratrade.indicators.calculate_rsi(prices.closes, period), "null")
+    write_option(mut out, neuratrade.indicators.calculate_volatility(prices.closes), "null")
+    write_option(mut out, neuratrade.indicators.calculate_atr(prices, period), "null")
+    match neuratrade.indicators.calculate_adx(prices, period) {
+        .Some(point) => write_adx(mut out, point)
+        .None => out.push_str("null,null,null,")
+    }
+    write_bands(mut out, neuratrade.indicators.calculate_bollinger_bands(prices.closes, period, dev))
+    write_option(mut out, neuratrade.indicators.calculate_volume_ratio(prices.volumes, lookback), "null")
+    write_number(mut out, neuratrade.indicators.calculate_annualized_volatility(prices.closes, lookback, fields[6]))
+    write_series(mut out, sma)
+    write_series(mut out, ema)
+    write_series(mut out, rsi)
+    write_series(mut out, atr)
+    write_number(mut out, n.to_f64())
+    for i in 0..n { write_adx(mut out, neuratrade.indicators.adx_at(adx, i, 0)) }
+    let index = if end == 0 { n + back } else { end - 1 }
+    write_number(mut out, neuratrade.indicators.series_at(sma, index, back))
+    write_number(mut out, neuratrade.indicators.series_at(ema, index, back))
+    write_number(mut out, neuratrade.indicators.series_at(rsi, index, back))
+    write_number(mut out, neuratrade.indicators.series_at(atr, index, back))
+    write_adx(mut out, neuratrade.indicators.adx_at(adx, index, back))
+    write_bands(mut out, neuratrade.indicators.bollinger_at(prices.closes, end, period, dev))
+    write_option(mut out, neuratrade.indicators.volume_ratio_at(prices.volumes, end, lookback), "null")
+}
+
+priv fn write_stats(mut out: std.text.Builder, s: neuratrade.symbol_stats.SymbolStatistics) {
+    write_option(mut out, s.atr_14_pct, "undefined")
+    write_option(mut out, s.atr_pct_median, "undefined")
+    write_option(mut out, s.atr_pct_20, "undefined")
+    write_option(mut out, s.atr_pct_80, "undefined")
+    write_number(mut out, s.annualized_volatility)
+    write_option(mut out, s.adx_14, "undefined")
+    out.push_bool(s.is_trending)
+    out.push_byte(',')
+    write_option(mut out, s.volume_ratio, "undefined")
+    write_number(mut out, s.sample_size.to_f64())
+}
+
+priv fn evaluate_stats(fields: Vec<str>, mut out: std.text.Builder) fails { InvalidFixture } {
+    if fields.len() < 3 { fail InvalidFixture {} }
+    let lookback = unsigned(fields[1])?
+    let indices = std.text.split(fields[2], ":")
+    let prices = read_prices(fields, 3)?
+    write_stats(mut out, neuratrade.symbol_stats.compute_symbol_stats(prices, lookback))
+    let causal = neuratrade.symbol_stats.make_causal_symbol_stats(prices, lookback)
+    for i in 0..indices.len() {
+        let index = std.num.parse_i64(indices[i]) ?? fail InvalidFixture {}
+        write_stats(mut out, neuratrade.symbol_stats.symbol_stats_at(causal, index))
+    }
+}
+
+priv fn write_sharpe_result(mut out: std.text.Builder, result: Result<f64, neuratrade.deflated_sharpe.RangeError>) {
+    match result {
+        .Ok(x) => write_number(mut out, x)
+        .Err(e) => out.push_str(match e {
+            .InvalidProbability => "invalid-probability,"
+            .InvalidEffectiveTrials => "invalid-effective-trials,"
+            .EffectiveTrialsExceedCount => "effective-trials-exceed-count,"
+        })
+    }
+}
+
+priv fn evaluate_sharpe(fields: Vec<str>, mut out: std.text.Builder) fails { InvalidFixture } {
+    if fields.len() < 11 { fail InvalidFixture {} }
+    let p = number(fields[1])?
+    let z = number(fields[2])?
+    let sr_std = number(fields[3])?
+    let trials = number(fields[4])?
+    let obs = neuratrade.deflated_sharpe.SharpeObservation {
+        observed_sharpe: number(fields[5])?
+        n_obs: number(fields[6])?
+        skewness: number(fields[7])?
+        kurtosis: number(fields[8])?
+        benchmark_sharpe: number(fields[9])?
+    }
+    let effective = optional_number(fields[10])?
+    let returns = Vec.new<f64>()
+    for i in 11..fields.len() { returns.push(number(fields[i])?) }
+    write_sharpe_result(mut out, neuratrade.deflated_sharpe.inverse_normal_cdf(p))
+    write_number(mut out, neuratrade.deflated_sharpe.normal_cdf(z))
+    write_option(mut out, neuratrade.deflated_sharpe.sharpe_from_returns(returns), "undefined")
+    let moments = neuratrade.deflated_sharpe.return_moments(returns)
+    write_number(mut out, moments.skewness)
+    write_number(mut out, moments.kurtosis)
+    write_number(mut out, neuratrade.deflated_sharpe.expected_max_sharpe(sr_std, trials))
+    write_sharpe_result(mut out, neuratrade.deflated_sharpe.deflated_sharpe(obs, returns, effective))
+    let psr = neuratrade.deflated_sharpe.probabilistic_sharpe(obs)
+    write_number(mut out, psr)
+    out.push_str(match neuratrade.deflated_sharpe.classify_deflated_sharpe(z) {
+        .Robust => "robust,"
+        .Marginal => "marginal,"
+        .LikelyFalsePositive => "likely-false-positive,"
+    })
+}
+
+priv fn evaluate_metrics(fields: Vec<str>, mut out: std.text.Builder) fails { InvalidFixture } {
+    if fields.len() < 7 || (fields.len() - 7) % 5 != 0 { fail InvalidFixture {} }
+    let input = neuratrade.performance_metrics.PerformanceInput {
+        initial_capital: number(fields[1])?
+        max_drawdown_pct: number(fields[2])?
+        total_return_pct: number(fields[3])?
+        candle_span_ms: number(fields[4])?
+        risk_free_rate: number(fields[5])?
+    }
+    let sharpe = number(fields[6])?
+    let trades = Vec.new<neuratrade.performance_metrics.TradeSample>()
+    let i: u64 = 7
+    while i < fields.len() {
+        trades.push(neuratrade.performance_metrics.TradeSample {
+            pnl: number(fields[i])?
+            pnl_pct: number(fields[i + 1])?
+            initial_risk_pct: optional_number(fields[i + 2])?
+            entry_ms: number(fields[i + 3])?
+            exit_ms: number(fields[i + 4])?
+        })
+        i += 5
+    }
+    let metrics = neuratrade.performance_metrics.compute_performance_metrics(trades, input)
+    write_number(mut out, metrics.profit_factor)
+    write_number(mut out, metrics.expectancy)
+    write_number(mut out, metrics.average_r_multiple)
+    write_number(mut out, metrics.sortino_ratio)
+    write_number(mut out, metrics.calmar_ratio)
+    write_number(mut out, metrics.max_consecutive_losses.to_f64())
+    write_number(mut out, metrics.average_trade_duration_hours)
+    write_number(mut out, metrics.time_in_market_pct)
+    write_number(mut out, neuratrade.performance_metrics.robustness_score(
+        input.total_return_pct, input.max_drawdown_pct, sharpe, trades.len().to_f64(), metrics))
+}
+
+pub fn main() -> u8 needs { std.sys.Stdio } {
+    let bytes = std.bytes.Bytes.new()
+    while true {
+        let count = std.sys.Stdio.read_in(mut bytes) ?? return 1
+        if count == 0 { break }
+    }
+    let input = bytes.to_str() ?? return 1
+    let out = std.text.Builder.new()
+    for line in std.text.lines(input) {
+        if !line.is_empty() {
+            let fields = std.text.split(line, ",")
+            match fields[0] {
+                "indicators" => evaluate_indicators(fields, mut out) ?? return 2
+                "stats" => evaluate_stats(fields, mut out) ?? return 2
+                "sharpe" => evaluate_sharpe(fields, mut out) ?? return 2
+                "metrics" => evaluate_metrics(fields, mut out) ?? return 2
+                _ => return 2
+            }
+            out.push_byte('\n')
+        }
+    }
+    std.sys.Stdio.write_out(out.to_str()) ?? return 1
+    0
+}

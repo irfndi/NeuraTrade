@@ -1,0 +1,301 @@
+namespace neuratrade.indicators
+
+pub struct PriceSeries {
+    closes: Vec<f64>
+    highs: Vec<f64>
+    lows: Vec<f64>
+    volumes: Vec<f64>
+}
+
+pub struct AdxPoint {
+    adx: f64
+    plus_di: f64
+    minus_di: f64
+}
+
+pub struct BollingerBands {
+    upper: f64
+    middle: f64
+    lower: f64
+    percent_b: f64
+}
+
+pub fn nan_series(n: u64) -> Vec<f64> {
+    let out = Vec.with_capacity<f64>(n)
+    for i in 0..n { out.push(std.f64.NAN) }
+    out
+}
+
+pub fn sma_series(values: Vec<f64>, period: u64) -> Vec<f64> {
+    let out = nan_series(values.len())
+    if period == 0 { return out }
+    let sum = 0.0
+    for i in 0..values.len() {
+        sum += values[i]
+        if i >= period { sum -= values[i - period] }
+        if i >= period - 1 { out[i] = sum / period.to_f64() }
+    }
+    out
+}
+
+pub fn ema_series(values: Vec<f64>, period: u64) -> Vec<f64> {
+    let out = nan_series(values.len())
+    if period == 0 || values.len() < period { return out }
+    let p = period.to_f64()
+    let multiplier = 2.0 / (p + 1.0)
+    let sum = 0.0
+    for i in 0..period { sum += values[i] }
+    out[period - 1] = sum / p
+    for i in period..values.len() {
+        let prev = out[i - 1]
+        out[i] = (values[i] - prev) * multiplier + prev
+    }
+    out
+}
+
+pub fn calculate_sma(values: Vec<f64>, period: u64) -> Vec<f64> {
+    if period == 0 { [] } else { sma_series(values, period) }
+}
+
+pub fn calculate_ema(values: Vec<f64>, period: u64) -> Vec<f64> {
+    if period == 0 { [] } else { ema_series(values, period) }
+}
+
+priv fn rsi(gain: f64, loss: f64) -> f64 {
+    if loss == 0.0 { 100.0 } else { 100.0 - 100.0 / (1.0 + gain / loss) }
+}
+
+pub fn calculate_rsi_series(closes: Vec<f64>, period: u64) -> Vec<f64> {
+    let out = Vec.new<f64>()
+    if closes.len() <= period { return out }
+    let p = period.to_f64()
+    let gain = 0.0
+    let loss = 0.0
+    for i in 1..(period + 1) {
+        let change = closes[i] - closes[i - 1]
+        gain += std.f64.maximum(0.0, change)
+        loss += std.f64.maximum(0.0, -change)
+    }
+    gain /= p
+    loss /= p
+    out.push(rsi(gain, loss))
+    for i in (period + 1)..closes.len() {
+        let change = closes[i] - closes[i - 1]
+        gain = (gain * (p - 1.0) + std.f64.maximum(0.0, change)) / p
+        loss = (loss * (p - 1.0) + std.f64.maximum(0.0, -change)) / p
+        out.push(rsi(gain, loss))
+    }
+    out
+}
+
+pub fn calculate_rsi(closes: Vec<f64>, period: u64) -> Option<f64> {
+    last(calculate_rsi_series(closes, period))
+}
+
+pub fn rsi_series(closes: Vec<f64>, period: u64) -> Vec<f64> {
+    let out = nan_series(closes.len())
+    if period == 0 { return out }
+    let values = calculate_rsi_series(closes, period)
+    for i in 0..values.len() { out[period + i] = values[i] }
+    out
+}
+
+priv fn last(values: Vec<f64>) -> Option<f64> {
+    if values.is_empty() { .None } else { .Some(values[values.len() - 1]) }
+}
+
+pub fn calculate_volatility(closes: Vec<f64>) -> Option<f64> {
+    let n = closes.len()
+    if n < 2 || closes[n - 2] == 0.0 { return .None }
+    .Some(std.f64.abs(closes[n - 1] - closes[n - 2]) / closes[n - 2])
+}
+
+priv fn true_range(prices: PriceSeries, i: u64) -> f64 {
+    let high = prices.highs[i]
+    let low = prices.lows[i]
+    let prev = prices.closes[i - 1]
+    std.f64.maximum(high - low, std.f64.maximum(std.f64.abs(high - prev), std.f64.abs(low - prev)))
+}
+
+pub fn atr_series(prices: PriceSeries, period: u64, start: u64) -> Vec<f64> {
+    let n = prices.closes.len()
+    let out = nan_series(n)
+    if start >= n || period == 0 || period >= n - start { return out }
+    let p = period.to_f64()
+    let first = start + period
+    let atr = 0.0
+    for i in (start + 1)..(first + 1) { atr += true_range(prices, i) }
+    atr /= p
+    out[first] = atr
+    for i in (first + 1)..n {
+        atr = (atr * (p - 1.0) + true_range(prices, i)) / p
+        out[i] = atr
+    }
+    out
+}
+
+pub fn calculate_atr(prices: PriceSeries, period: u64) -> Option<f64> {
+    if prices.closes.len() <= period { return .None }
+    last(atr_series(prices, period, 0))
+}
+
+priv fn movement(prices: PriceSeries, i: u64) -> (f64, f64) {
+    let up = prices.highs[i] - prices.highs[i - 1]
+    let down = prices.lows[i - 1] - prices.lows[i]
+    (if up > down && up > 0.0 { up } else { 0.0 },
+     if down > up && down > 0.0 { down } else { 0.0 })
+}
+
+priv fn no_adx() -> AdxPoint {
+    AdxPoint { adx: std.f64.NAN, plus_di: std.f64.NAN, minus_di: std.f64.NAN }
+}
+
+pub fn adx_series(prices: PriceSeries, period: u64) -> Vec<AdxPoint> {
+    let n = prices.closes.len()
+    let out = Vec.with_capacity<AdxPoint>(n)
+    if n == 0 || period == 0 || period > (n - 1) / 2 {
+        for i in 0..n { out.push(no_adx()) }
+        return out
+    }
+    let p = period.to_f64()
+    let plus = 0.0
+    let minus = 0.0
+    let tr = 0.0
+    out.push(no_adx())
+    for i in 1..(period + 1) {
+        let dm = movement(prices, i)
+        plus += dm.0
+        minus += dm.1
+        tr += true_range(prices, i)
+        out.push(no_adx())
+    }
+    let adx = 0.0
+    for i in (period + 1)..n {
+        let dm = movement(prices, i)
+        plus = plus * (p - 1.0) / p + dm.0
+        minus = minus * (p - 1.0) / p + dm.1
+        tr = tr * (p - 1.0) / p + true_range(prices, i)
+        let pdi = if tr == 0.0 { 0.0 } else { plus / tr * 100.0 }
+        let mdi = if tr == 0.0 { 0.0 } else { minus / tr * 100.0 }
+        let dx = if pdi + mdi == 0.0 { 0.0 } else { std.f64.abs(pdi - mdi) / (pdi + mdi) * 100.0 }
+        let count = i - period
+        if count < period {
+            adx += dx
+            out.push(no_adx())
+        } else {
+            adx = if count == period { (adx + dx) / p } else { (adx * (p - 1.0) + dx) / p }
+            out.push(AdxPoint { adx: adx, plus_di: pdi, minus_di: mdi })
+        }
+    }
+    out
+}
+
+pub fn calculate_adx(prices: PriceSeries, period: u64) -> Option<AdxPoint> {
+    let n = prices.closes.len()
+    if n == 0 || period > (n - 1) / 2 { return .None }
+    let values = adx_series(prices, period)
+    .Some(AdxPoint { adx: values[n - 1].adx, plus_di: values[n - 1].plus_di, minus_di: values[n - 1].minus_di })
+}
+
+pub fn series_at(values: Vec<f64>, index: u64, back: u64) -> f64 {
+    if back > index || index - back >= values.len() { std.f64.NAN } else { values[index - back] }
+}
+
+pub fn adx_at(values: Vec<AdxPoint>, index: u64, back: u64) -> AdxPoint {
+    if back > index || index - back >= values.len() { return no_adx() }
+    let i = index - back
+    AdxPoint { adx: values[i].adx, plus_di: values[i].plus_di, minus_di: values[i].minus_di }
+}
+
+pub fn bollinger_at(closes: Vec<f64>, end: u64, period: u64, deviations: f64) -> Option<BollingerBands> {
+    if period == 0 || end < period || end > closes.len() { return .None }
+    bollinger_window(closes, end - period, end, period.to_f64(), deviations)
+}
+
+pub fn calculate_bollinger_bands(closes: Vec<f64>, period: u64, deviations: f64) -> Option<BollingerBands> {
+    let end = closes.len()
+    if end < period || end == 0 { return .None }
+    let start = if period == 0 { 0 } else { end - period }
+    bollinger_window(closes, start, end, period.to_f64(), deviations)
+}
+
+priv fn bollinger_window(closes: Vec<f64>, start: u64, end: u64, period: f64, deviations: f64) -> Option<BollingerBands> {
+    let sum = 0.0
+    for i in start..end { sum += closes[i] }
+    let middle = sum / period
+    let variance = 0.0
+    for i in start..end {
+        let d = closes[i] - middle
+        variance += d * d
+    }
+    let deviation = std.f64.sqrt(variance / period)
+    let upper = middle + deviations * deviation
+    let lower = middle - deviations * deviation
+    let width = upper - lower
+    .Some(BollingerBands {
+        upper: upper
+        middle: middle
+        lower: lower
+        percent_b: if width == 0.0 { 0.5 } else { (closes[end - 1] - lower) / width }
+    })
+}
+
+pub fn volume_ratio_at(volumes: Vec<f64>, end: u64, lookback: u64) -> Option<f64> {
+    if lookback == 0 || end <= lookback || end > volumes.len() { return .None }
+    let i = end - 1
+    if volumes[i] == 0.0 { return .None }
+    let sum = 0.0
+    for j in (i - lookback)..i { sum += volumes[j] }
+    let average = sum / lookback.to_f64()
+    if average == 0.0 { .None } else { .Some(volumes[i] / average) }
+}
+
+pub fn calculate_volume_ratio(volumes: Vec<f64>, lookback: u64) -> Option<f64> {
+    volume_ratio_at(volumes, volumes.len(), lookback)
+}
+
+priv fn timeframe_minutes(tf: str) -> f64 {
+    let text = std.text.trim(tf)
+    let n = text.len()
+    if n < 2 { return 60.0 }
+    let unit = text.byte(n - 1)
+    let suffix: (str, f64) = match unit {
+        'm' => ("m", 1.0)
+        'h' => ("h", 60.0)
+        'd' => ("d", 1440.0)
+        'w' => ("w", 10080.0)
+        'M' => ("M", 43200.0)
+        _ => return 60.0
+    }
+    for i in 0..(n - 1) {
+        let byte = text.byte(i)
+        if byte < '0' || byte > '9' { return 60.0 }
+    }
+    let prefix = std.text.strip_suffix(text, suffix.0) ?? ""
+    (std.num.parse_f64(prefix) ?? 60.0 / suffix.1) * suffix.1
+}
+
+pub fn calculate_annualized_volatility(closes: Vec<f64>, lookback: u64, timeframe: str) -> f64 {
+    let n = closes.len()
+    if lookback == 0 || n <= lookback { return 0.0 }
+    let returns = Vec.with_capacity<f64>(lookback)
+    let sum = 0.0
+    for i in (n - lookback)..n {
+        let prev = closes[i - 1]
+        let curr = closes[i]
+        if prev > 0.0 && curr > 0.0 {
+            let value = std.f64.ln(curr / prev)
+            returns.push(value)
+            sum += value
+        }
+    }
+    if returns.len() < 2 { return 0.0 }
+    let count = returns.len().to_f64()
+    let mean = sum / count
+    let variance = 0.0
+    for value in returns {
+        let d = value - mean
+        variance += d * d
+    }
+    std.f64.sqrt(variance / (count - 1.0)) * std.f64.sqrt(525600.0 / timeframe_minutes(timeframe)) * 100.0
+}
