@@ -30,6 +30,7 @@ ALLOWED_RUNTIME_IMPORTS = {
     SERVICE / "index.ts": {"./src/blood/bridge.ts"},
     SERVICE / "src" / "scalping" / "deflated-sharpe.ts": {"../blood/research-math.js"},
     SERVICE / "src" / "scalping" / "performance-metrics.ts": {"../blood/research-math.js"},
+    SERVICE / "src" / "risk" / "guards.ts": {"../blood/risk-guard.js"},
 }
 STATIC_FROM_RE = re.compile(
     r"\b(?:import|export)\b(?:\s+type\b)?[^;\"']*?\bfrom\s*[\"']([^\"']+)[\"']"

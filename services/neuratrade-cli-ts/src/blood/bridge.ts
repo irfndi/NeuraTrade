@@ -3,6 +3,7 @@ import { dirname, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { types } from "node:util";
 import { dlopen, FFIType, ptr } from "bun:ffi";
+import { Option, Schema as S } from "effect";
 
 export const bloodLibraryFileName = "libneuratrade-blood.so";
 export const bloodAbiVersion = 1;
@@ -104,6 +105,10 @@ const bloodFfiSymbols = {
     ],
     returns: FFIType.i64,
   },
+  neuratrade_blood_evaluate_risk: {
+    args: [FFIType.ptr, FFIType.u64, FFIType.ptr, FFIType.u64],
+    returns: FFIType.i64,
+  },
   blood_thread_enter: { args: [], returns: FFIType.i32 },
   blood_last_trap_code: { args: [], returns: FFIType.i32 },
 } as const;
@@ -118,6 +123,15 @@ export interface BloodSharpeVerdictCodes {
   readonly robust: number;
   readonly marginal: number;
   readonly likelyFalsePositive: number;
+}
+
+export interface BloodRiskViolation {
+  readonly kind: string;
+  readonly value: number;
+  readonly limit: number;
+  readonly text: string;
+  readonly numerator: string;
+  readonly denominator: string;
 }
 
 export type BloodBridgeErrorCode =
@@ -179,6 +193,10 @@ function isFloat64Array<T extends object>(value: T): value is T & Float64Array {
   return types.isFloat64Array(value);
 }
 
+function isUint8Array<T extends object>(value: T): value is T & Uint8Array {
+  return types.isUint8Array(value);
+}
+
 function requireFloat64Array<T extends object>(
   value: T,
   label: string,
@@ -195,7 +213,9 @@ function f64Pointer(values: Float64Array) {
   return values.length === 0 ? null : ptr(values);
 }
 
-function usesSharedOrResizableStorage(values: Float64Array): boolean {
+function usesSharedOrResizableStorage(
+  values: Float64Array | Uint8Array,
+): boolean {
   const buffer = values.buffer;
   if (
     typeof SharedArrayBuffer !== "undefined" &&
@@ -208,8 +228,8 @@ function usesSharedOrResizableStorage(values: Float64Array): boolean {
 }
 
 function validateBufferContract(
-  input: Float64Array,
-  output: Float64Array,
+  input: Float64Array | Uint8Array,
+  output: Float64Array | Uint8Array,
 ): void {
   if (usesSharedOrResizableStorage(input)) {
     throw new BloodBridgeError(
@@ -232,7 +252,7 @@ function validateBufferContract(
 }
 
 function isDocumentedBloodError(code: bigint): boolean {
-  return code === -1n || (code <= -10n && code >= -13n);
+  return code === -1n || (code <= -10n && code >= -14n);
 }
 
 function bloodErrorName(code: bigint): string {
@@ -247,10 +267,39 @@ function bloodErrorName(code: bigint): string {
       return "effective trial count exceeds observed trials";
     case -13n:
       return "malformed flattened trade input";
+    case -14n:
+      return "malformed risk evaluation input";
     default:
       return `unknown error ${code}`;
   }
 }
+
+const bloodRiskViolationSchema = S.Struct({
+  kind: S.Literals([
+    "live-disabled",
+    "capital-below-min",
+    "drawdown-exceeds-max",
+    "start-of-day-not-positive",
+    "daily-loss-exceeds-max",
+    "trades-today-exceeds-max",
+    "position-size-exceeds-max",
+    "notional-size-exceeds-max",
+    "minimum-orderable-exceeds-max",
+    "throughput-trades-exceeds-max",
+    "fee-share-exceeds-max",
+    "symbol-not-allowed",
+    "product-type-unknown",
+    "product-type-not-allowed",
+    "leverage-exceeds-max",
+    "arithmetic-failed",
+  ]),
+  value: S.Number,
+  limit: S.Number,
+  text: S.String,
+  numerator: S.String,
+  denominator: S.String,
+});
+const bloodRiskViolationsSchema = S.Array(bloodRiskViolationSchema);
 
 export class BloodBridge {
   private readonly library: BloodLibrary;
@@ -640,6 +689,110 @@ export class BloodBridge {
         BigInt(output.length),
       ),
     );
+  }
+
+  evaluateRiskViolations(input: Uint8Array): readonly BloodRiskViolation[] {
+    if (this.failure) throw this.failure;
+    if (!isUint8Array(input)) {
+      throw new BloodBridgeError(
+        "invalid_request",
+        "Blood risk evaluation input must be a Uint8Array",
+      );
+    }
+    if (input.length === 0) {
+      throw new BloodBridgeError(
+        "invalid_request",
+        "Blood risk evaluation input must not be empty",
+      );
+    }
+    if (usesSharedOrResizableStorage(input)) {
+      throw new BloodBridgeError(
+        "invalid_request",
+        "Blood risk evaluation input must use fixed, non-shared backing storage",
+      );
+    }
+
+    const maxCapacity = 1024 * 1024;
+    let capacity = Math.min(
+      maxCapacity,
+      Math.max(4096, input.length * 4 + 1024),
+    );
+    for (;;) {
+      const output = new Uint8Array(capacity);
+      let written: bigint;
+      try {
+        written = this.library.symbols.neuratrade_blood_evaluate_risk(
+          ptr(input),
+          BigInt(input.length),
+          ptr(output),
+          BigInt(output.length),
+        );
+      } catch (cause) {
+        throw this.poison(
+          "ffi_call_failed",
+          "Blood risk evaluation failed at the C ABI boundary",
+          cause,
+        );
+      }
+      if (written === 0n) {
+        const trap = this.library.symbols.blood_last_trap_code();
+        if (trap !== 0) {
+          throw this.poison(
+            "blood_trap",
+            `Blood bridge trapped with code ${trap}`,
+          );
+        }
+        throw this.poison(
+          "invalid_response",
+          "Blood risk evaluation returned an empty response",
+        );
+      }
+      if (written === -1n) {
+        if (capacity >= maxCapacity) {
+          throw new BloodBridgeError(
+            "blood_error",
+            "Blood risk evaluation output exceeds the bridge safety bound",
+          );
+        }
+        capacity *= 4;
+        continue;
+      }
+      if (written < 0n) {
+        throw this.bloodInvocationError("risk evaluation", written);
+      }
+      if (written > BigInt(output.length)) {
+        throw this.poison(
+          "invalid_response",
+          `Blood bridge reported ${written} risk response bytes in a ${output.length}-byte buffer`,
+        );
+      }
+      if (written < 2n) {
+        throw this.poison(
+          "invalid_response",
+          `Blood risk evaluation returned ${written} bytes; expected a JSON array`,
+        );
+      }
+
+      const bytes = output.subarray(0, Number(written));
+      let decoded: unknown;
+      try {
+        decoded = JSON.parse(new TextDecoder().decode(bytes));
+      } catch (cause) {
+        throw this.poison(
+          "invalid_response",
+          "Blood risk evaluation returned malformed JSON",
+          cause,
+        );
+      }
+      const parsed = S.decodeUnknownOption(bloodRiskViolationsSchema)(decoded);
+      if (Option.isNone(parsed)) {
+        throw this.poison(
+          "invalid_response",
+          "Blood risk evaluation returned an invalid violation shape",
+        );
+      }
+      return parsed.value;
+    }
   }
 
   private poison(
