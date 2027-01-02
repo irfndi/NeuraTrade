@@ -139,6 +139,8 @@ def mutate_payload(case: dict[str, Any], mutation: str) -> tuple[Any, str | None
         container[bids_key][0][1] = None
     elif mutation == "volume-object":
         container[bids_key][0][1] = {}
+    elif mutation == "timestamp-empty":
+        container["ts"] = ""
     elif mutation == "timestamp-nonnumeric":
         container["ts"] = "not-a-timestamp"
     else:
@@ -168,6 +170,7 @@ MUTATIONS = [
     "volume-nonnumeric",
     "volume-null",
     "volume-object",
+    "timestamp-empty",
     "timestamp-nonnumeric",
 ]
 

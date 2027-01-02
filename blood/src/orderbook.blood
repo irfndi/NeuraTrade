@@ -87,7 +87,15 @@ priv fn parse_levels(mut node: std.json.Cursor) -> Vec<PriceLevel> fails { Order
 priv fn parse_timestamp(node: std.json.Cursor) -> Option<i64> fails { OrderbookError, std.json.Bad } {
     match node.get_field("ts")? {
         .Some(ts) => {
-            let value = number_from_cursor(ts)?
+            let value = match ts.kind()? {
+                .Number => ts.as_f64()?,
+                .Str => {
+                    let text = ts.as_str()?
+                    if text.trim().is_empty() { fail bad_shape() }
+                    number_from_string(text)
+                },
+                _ => fail bad_shape(),
+            }
             if !std.f64.is_finite(value) || value < 0.0 || value > 8_640_000_000_000_000.0 || value.trunc() != value {
                 fail bad_shape()
             }
