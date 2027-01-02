@@ -467,6 +467,42 @@ priv fn resolve_authority(home: str, profile_id: str) -> Result<neuratrade.hill_
     .Ok(neuratrade.hill_climb_runner.Authority { authorized: true, profile_exists: true })
 }
 
+/// Resolves the validated profile config into the search frame: mutable knob
+/// whitelist, keep/claim bars, readiness thresholds and game geometry come
+/// from the profile (template defaults only where fields are omitted).
+priv fn load_profile_settings(home: str, profile_id: str) -> Result<neuratrade.hill_climb_runner.DriveSettings, neuratrade.hill_climb_runner.HillClimbError> needs { neuratrade.hill_climb_runner.RunnerPorts } {
+    let extensions: [str; 3] = ["toml", "yaml", "yml"]
+    for extension in extensions {
+        let path = "${home}/profiles/${profile_id}.${extension}"
+        let text = match neuratrade.hill_climb_runner.RunnerPorts.read_text(path.clone()) {
+            .Ok(.Some(text)) => text,
+            .Ok(.None) => continue,
+            .Err(e) => return .Err(neuratrade.hill_climb_runner.storage_io_failure(e.message)),
+        }
+        let doc = if extension == "toml" {
+            match try neuratrade.config_schema.parse_toml(text) {
+                .Ok(value) => value,
+                .Err(e) => return .Err(neuratrade.hill_climb_runner.invalid_request("profile", "profile TOML is invalid: ${e.msg.clone()}")),
+            }
+        } else {
+            match try neuratrade.config_schema.parse_yaml(text) {
+                .Ok(value) => value,
+                .Err(e) => return .Err(neuratrade.hill_climb_runner.invalid_request("profile", "profile YAML is invalid: ${e.msg.clone()}")),
+            }
+        }
+        let profile = match try neuratrade.config_schema.validate_profile(doc) {
+            .Ok(value) => value,
+            .Err(e) => return .Err(neuratrade.hill_climb_runner.invalid_request("profile", "profile validation failed: ${e.msg.clone()}")),
+        }
+        let profile_path: Option<str> = if extension == "toml" { .Some(path) } else { .None }
+        match neuratrade.hill_climb_eval.settings_from_profile(profile, profile_path) {
+            .Ok(settings) => return .Ok(settings),
+            .Err(msg) => return .Err(neuratrade.hill_climb_runner.invalid_request("profile", msg.clone())),
+        }
+    }
+    .Err(neuratrade.hill_climb_runner.profile_not_found(profile_id))
+}
+
 priv fn snapshot_unavailable(message: str) -> neuratrade.hill_climb_runner.HillClimbError {
     neuratrade.hill_climb_runner.HillClimbError {
         code: .SnapshotUnavailable,
@@ -538,6 +574,10 @@ priv fn start_at(home: str, raw_args: str) -> HillClimbOutcome needs { neuratrad
         .Ok(value) => value,
         .Err(e) => return failure(OP_HILL_CLIMB_START, envelope_mode, e),
     }
+    let settings = match load_profile_settings(home, request.profile_id) {
+        .Ok(value) => value,
+        .Err(e) => return failure(OP_HILL_CLIMB_START, envelope_mode, e),
+    }
     let (dataset, panel) = match load_dataset(home, request.connection_id, request.profile_id) {
         .Ok(value) => value,
         .Err(e) => return failure(OP_HILL_CLIMB_START, envelope_mode, e),
@@ -560,7 +600,7 @@ priv fn start_at(home: str, raw_args: str) -> HillClimbOutcome needs { neuratrad
         return failure(OP_HILL_CLIMB_START, envelope_mode, neuratrade.hill_climb_runner.run_not_found(started.run.run_id.clone()))
     }
     let driven = provide { neuratrade.hill_climb_runner.HillClimbEvaluator.Live(panel, neuratrade.hill_climb_eval.EnginePinned {}) } {
-        neuratrade.hill_climb_runner.drive_run(root, record, neuratrade.hill_climb_eval.default_settings())
+        neuratrade.hill_climb_runner.drive_run(root, record, settings)
     }
     match driven {
         .Ok(outcome) => {

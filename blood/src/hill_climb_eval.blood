@@ -19,30 +19,32 @@ pub struct PhaseGeom {
     pub min_symbols: u64,
 }
 
-/// Screen 672-bar windows, confirm 2,880-bar windows, 96-bar stride. The
-/// holdout is one trailing window per symbol.
-pub fn phase_geom(phase: neuratrade.hill_climb_runner.Phase) -> PhaseGeom {
+/// Screen/confirm geometry from the validated profile (or its template
+/// defaults when omitted). The holdout is one trailing window per symbol.
+pub fn phase_geom(geometry: neuratrade.config_schema.HillClimbGeometry, phase: neuratrade.hill_climb_runner.Phase) -> PhaseGeom {
+    let min_symbols = geometry.min_symbols.to_u64()
+    let stride = geometry.stride_bars.to_u64()
     match phase {
         .Screen => PhaseGeom {
-            first_bar: 336u64,
-            forward_bars: 672u64,
-            stride_bars: 96u64,
-            min_windows: 4u64,
-            min_symbols: 3u64,
+            first_bar: geometry.screen_first_bar.to_u64(),
+            forward_bars: geometry.screen_forward_bars.to_u64(),
+            stride_bars: stride,
+            min_windows: geometry.screen_min_windows.to_u64(),
+            min_symbols: min_symbols,
         },
         .Confirm => PhaseGeom {
-            first_bar: 672u64,
-            forward_bars: 2880u64,
-            stride_bars: 96u64,
-            min_windows: 8u64,
-            min_symbols: 3u64,
+            first_bar: geometry.confirm_first_bar.to_u64(),
+            forward_bars: geometry.confirm_forward_bars.to_u64(),
+            stride_bars: stride,
+            min_windows: geometry.confirm_min_windows.to_u64(),
+            min_symbols: min_symbols,
         },
         _ => PhaseGeom {
             first_bar: 0u64,
-            forward_bars: 2880u64,
-            stride_bars: 96u64,
-            min_windows: 3u64,
-            min_symbols: 3u64,
+            forward_bars: geometry.holdout_bars.to_u64(),
+            stride_bars: stride,
+            min_windows: min_symbols,
+            min_symbols: min_symbols,
         },
     }
 }
@@ -445,34 +447,75 @@ priv fn summarize(move cohort: WindowCohort, geom: PhaseGeom, symbols: u64) -> P
     }
 }
 
-/// Evaluates a phase over the panel's selection prefix with the spec geometry.
-/// Missing or insufficient evidence yields no metrics and a non-finite score.
-pub fn evaluate_phase(panel: EvalPanel, phase: neuratrade.hill_climb_runner.Phase, knobs: neuratrade.hill_climb_core.LadderKnobs, pinned: EnginePinned, max_steps: u64) -> PhaseSample {
-    let geom = phase_geom(phase)
-    let symbols = panel.symbols.len()
-    if symbols < geom.min_symbols {
-        return empty_sample(symbols, "insufficient_symbols")
-    }
+/// Minimum per-symbol bar count across the panel.
+priv fn min_bars(panel: EvalPanel) -> u64 {
     let selection_bars = 0u64
     let first = true
     for symbol in panel.symbols {
         let count = symbol.bars.len()
         if first { selection_bars = count; first = false } else if count < selection_bars { selection_bars = count }
     }
-    if selection_bars < geom.first_bar + geom.forward_bars + 1u64 {
+    selection_bars
+}
+
+/// Selection prefix excludes the frozen trailing holdout range: screen,
+/// confirm and walk-forward never read the holdout bars.
+priv fn selection_bars(panel: EvalPanel, geometry: neuratrade.config_schema.HillClimbGeometry) -> u64 {
+    let total = min_bars(panel)
+    let holdout = geometry.holdout_bars.to_u64()
+    if total <= holdout { return 0u64 }
+    total - holdout
+}
+
+/// Evaluates a phase over the panel's selection prefix with the profile
+/// geometry. Missing or insufficient evidence yields no metrics and a
+/// non-finite score.
+pub fn evaluate_phase(panel: EvalPanel, phase: neuratrade.hill_climb_runner.Phase, knobs: neuratrade.hill_climb_core.LadderKnobs, pinned: EnginePinned, max_steps: u64, geometry: neuratrade.config_schema.HillClimbGeometry) -> PhaseSample {
+    let geom = phase_geom(geometry, phase)
+    let symbols = panel.symbols.len()
+    if symbols < geom.min_symbols {
+        return empty_sample(symbols, "insufficient_symbols")
+    }
+    let prefix = selection_bars(panel, geometry)
+    if prefix < geom.first_bar + geom.forward_bars + 1u64 {
         return empty_sample(symbols, "insufficient_bars")
     }
-    let last_start = selection_bars - geom.forward_bars - 1u64
+    let last_start = prefix - geom.forward_bars - 1u64
     let cohort = collect_cohort(panel, geom, geom.first_bar, last_start, knobs, pinned, max_steps)
+    summarize(cohort, geom, symbols)
+}
+
+/// Evaluates the exact finalist once on the frozen trailing holdout range
+/// (the last `holdout_bars` bars per symbol), never reading the selection
+/// prefix for scoring.
+pub fn evaluate_holdout(panel: EvalPanel, knobs: neuratrade.hill_climb_core.LadderKnobs, pinned: EnginePinned, geometry: neuratrade.config_schema.HillClimbGeometry) -> PhaseSample {
+    let symbols = panel.symbols.len()
+    let min_symbols = geometry.min_symbols.to_u64()
+    if symbols < min_symbols {
+        return empty_sample(symbols, "insufficient_symbols")
+    }
+    let prefix = selection_bars(panel, geometry)
+    if prefix == 0u64 {
+        return empty_sample(symbols, "insufficient_bars")
+    }
+    let holdout_bars = geometry.holdout_bars.to_u64()
+    let geom = PhaseGeom {
+        first_bar: prefix,
+        forward_bars: holdout_bars,
+        stride_bars: geometry.stride_bars.to_u64(),
+        min_windows: min_symbols,
+        min_symbols: min_symbols,
+    }
+    let cohort = collect_cohort(panel, geom, prefix, prefix, knobs, pinned, 0u64)
     summarize(cohort, geom, symbols)
 }
 
 /// Evaluates a candidate over one explicit bar range of the panel, used by
 /// the walk-forward folds to score a training or test slice.
-pub fn evaluate_slice(panel: EvalPanel, forward_bars: u64, min_windows: u64, first_bar: u64, last_start: u64, knobs: neuratrade.hill_climb_core.LadderKnobs, pinned: EnginePinned) -> PhaseSample {
+pub fn evaluate_slice(panel: EvalPanel, forward_bars: u64, min_windows: u64, first_bar: u64, last_start: u64, knobs: neuratrade.hill_climb_core.LadderKnobs, pinned: EnginePinned, stride_bars: u64) -> PhaseSample {
     let symbols = panel.symbols.len()
     if symbols == 0u64 { return empty_sample(0u64, "insufficient_symbols") }
-    let geom = PhaseGeom { first_bar: first_bar, forward_bars: forward_bars, stride_bars: phase_geom(.Screen).stride_bars, min_windows: min_windows, min_symbols: 1u64 }
+    let geom = PhaseGeom { first_bar: first_bar, forward_bars: forward_bars, stride_bars: stride_bars, min_windows: min_windows, min_symbols: 1u64 }
     let cohort = collect_cohort(panel, geom, first_bar, last_start, knobs, pinned, 0u64)
     summarize(cohort, geom, symbols)
 }
@@ -519,22 +562,22 @@ pub fn fold_bounds(selection_bars: u64, fold_count: u64) -> Vec<neuratrade.hill_
     out
 }
 
-/// Runs the pinned recipe per fold: the candidate list is generated once
-/// from the run seed and the recipe never reads the test slice. Each fold
-/// selects the best candidate on its training slice, freezes it and scores
-/// that exact candidate on the strictly later test bars.
-pub fn evaluate_walk_forward(panel: EvalPanel, fold_count: u64, min_folds: u64, recipe_seed: u64, trial_count: u64, seed_knobs: neuratrade.hill_climb_core.LadderKnobs, space: neuratrade.hill_climb_core.MutableKnobs, pinned: EnginePinned, forward_bars: u64) -> WalkForwardSample {
+/// Runs the pinned recipe per fold over the selection prefix (holdout bars
+/// excluded): the candidate list is generated once from the run seed and the
+/// recipe never reads the test slice. Each fold selects the best candidate on
+/// its training slice, freezes it and scores that exact candidate on the
+/// strictly later test bars.
+pub fn evaluate_walk_forward(panel: EvalPanel, recipe_seed: u64, trial_count: u64, seed_knobs: neuratrade.hill_climb_core.LadderKnobs, space: neuratrade.hill_climb_core.MutableKnobs, pinned: EnginePinned, geometry: neuratrade.config_schema.HillClimbGeometry) -> WalkForwardSample {
     let symbols = panel.symbols.len()
-    let selection_bars = 0u64
-    let first = true
-    for symbol in panel.symbols {
-        let count = symbol.bars.len()
-        if first { selection_bars = count; first = false } else if count < selection_bars { selection_bars = count }
-    }
-    let bounds = fold_bounds(selection_bars, fold_count)
+    let selection_bars_value = selection_bars(panel, geometry)
+    let fold_count = geometry.walk_forward_folds.to_u64()
+    let min_folds = geometry.walk_forward_min_folds.to_u64()
+    let forward_bars = geometry.screen_forward_bars.to_u64()
+    let stride = geometry.stride_bars.to_u64()
+    let bounds = fold_bounds(selection_bars_value, fold_count)
     let folds = Vec.with_capacity<FoldSelection>(bounds.len())
     if trial_count == 0u64 || symbols == 0u64 {
-        let verdict = neuratrade.hill_climb_evidence.walk_forward_verdict(selection_bars, min_folds, Vec.new<neuratrade.hill_climb_evidence.FoldResult>())
+        let verdict = neuratrade.hill_climb_evidence.walk_forward_verdict(selection_bars_value, min_folds, Vec.new<neuratrade.hill_climb_evidence.FoldResult>())
         return WalkForwardSample { verdict: verdict, folds: folds }
     }
     let candidates = Vec.with_capacity<neuratrade.hill_climb_core.LadderKnobs>(trial_count)
@@ -544,19 +587,19 @@ pub fn evaluate_walk_forward(panel: EvalPanel, fold_count: u64, min_folds: u64, 
     for bound in bounds {
         let train_scores = Vec.with_capacity<i64>(candidates.len())
         for candidate in candidates {
-            let sample = evaluate_slice(panel, forward_bars, 1u64, bound.train_start, if bound.train_end > forward_bars { bound.train_end - forward_bars } else { 0u64 }, candidate, pinned)
+            let sample = evaluate_slice(panel, forward_bars, 1u64, bound.train_start, if bound.train_end > forward_bars { bound.train_end - forward_bars } else { 0u64 }, candidate, pinned, stride)
             match sample.metrics {
                 .Some(m) => train_scores.push(m.median_log_return_bp),
                 .None => train_scores.push(std.i64.MIN),
             }
         }
         let .Some(selected) = neuratrade.hill_climb_evidence.select_fold_winner(train_scores.items.slice(0u64, train_scores.len())) else {
-            let verdict = neuratrade.hill_climb_evidence.walk_forward_verdict(selection_bars, min_folds, Vec.new<neuratrade.hill_climb_evidence.FoldResult>())
+            let verdict = neuratrade.hill_climb_evidence.walk_forward_verdict(selection_bars_value, min_folds, Vec.new<neuratrade.hill_climb_evidence.FoldResult>())
             return WalkForwardSample { verdict: verdict, folds: folds }
         }
         let chosen = candidates[selected]
         let test_last_start = if bound.test_end > forward_bars { bound.test_end - forward_bars } else { 0u64 }
-        let test_sample = evaluate_slice(panel, forward_bars, 1u64, bound.test_start, test_last_start, chosen, pinned)
+        let test_sample = evaluate_slice(panel, forward_bars, 1u64, bound.test_start, test_last_start, chosen, pinned, stride)
         let complete = test_sample.metrics is .Some(_)
         let test_profit_bp = match test_sample.metrics {
             .Some(m) => m.median_log_return_bp,
@@ -577,7 +620,7 @@ pub fn evaluate_walk_forward(panel: EvalPanel, fold_count: u64, min_folds: u64, 
             test_net_profit_bp: fold.test_net_profit_bp,
         })
     }
-    let verdict = neuratrade.hill_climb_evidence.walk_forward_verdict(selection_bars, min_folds, results.items.slice(0u64, results.len()))
+    let verdict = neuratrade.hill_climb_evidence.walk_forward_verdict(selection_bars_value, min_folds, results.items.slice(0u64, results.len()))
     WalkForwardSample { verdict: verdict, folds: folds }
 }
 
@@ -646,7 +689,40 @@ pub fn default_settings() -> neuratrade.hill_climb_runner.DriveSettings {
         space: default_mutable_knobs(),
         keep_bars: neuratrade.config_schema.HillClimbBars.keep_defaults(),
         claim_bars: neuratrade.config_schema.HillClimbBars.claim_defaults(),
+        geometry: neuratrade.config_schema.HillClimbGeometry {},
+        readiness: neuratrade.config_schema.HillClimbReadiness {},
+        profile_path: .None,
     }
+}
+
+/// Builds the runner search frame from the validated profile config: mutable
+/// knob whitelist, seed knobs, keep/claim bars, readiness thresholds and game
+/// geometry. Fields the profile omits fall back to the ladder template's
+/// portable defaults only where the validated profile leaves them unset.
+pub fn settings_from_profile(profile: neuratrade.config_schema.ProfileConfig, profile_path: Option<str>) -> Result<neuratrade.hill_climb_runner.DriveSettings, str> {
+    let seed_knobs = match profile.strategy.spec.get("params") {
+        .Some(_) => neuratrade.hill_climb_core.knobs_from_strategy(profile.strategy.spec),
+        .None => default_seed_knobs(),
+    }
+    let .Some(hc) = profile.hill_climb else {
+        return .Err("profile has no hill_climb section for the hill-climb harness")
+    }
+    let space = match hc.mutable_knobs {
+        .Null => default_mutable_knobs(),
+        other => match neuratrade.hill_climb_core.parse_mutable_knobs(other) {
+            .Ok(parsed) => parsed,
+            .Err(msg) => return .Err(msg),
+        },
+    }
+    .Ok(neuratrade.hill_climb_runner.DriveSettings {
+        seed_knobs: seed_knobs,
+        space: space,
+        keep_bars: hc.keep_guards,
+        claim_bars: hc.claim_bars,
+        geometry: hc.geometry,
+        readiness: hc.readiness,
+        profile_path: profile_path.clone(),
+    })
 }
 
 // ---------------------------------------------------------------------------
@@ -675,9 +751,14 @@ pub layer neuratrade.hill_climb_runner.HillClimbEvaluator.Live(panel: EvalPanel,
         match request.phase {
             // Bounded window counts match the TS evaluator budget (screen 12,
             // confirm 40 steps); the stride still follows the phase geometry.
-            .Screen => .Ok(trial_sample(evaluate_phase(panel, .Screen, request.knobs, pinned, 12u64))),
-            .Confirm => .Ok(trial_sample(evaluate_phase(panel, .Confirm, request.knobs, pinned, 40u64))),
-            _ => .Err("phase evaluation is not in the screen/confirm slice"),
+            .Screen => .Ok(trial_sample(evaluate_phase(panel, .Screen, request.knobs, pinned, 12u64, request.geometry))),
+            .Confirm => .Ok(trial_sample(evaluate_phase(panel, .Confirm, request.knobs, pinned, 40u64, request.geometry))),
+            .WalkForward => {
+                let wf = evaluate_walk_forward(panel, request.recipe_seed, request.trial_count, request.seed_knobs, request.space, pinned, request.geometry)
+                .Ok(neuratrade.hill_climb_runner.TrialSample { walk_forward: .Some(wf.verdict) })
+            },
+            .Holdout => .Ok(trial_sample(evaluate_holdout(panel, request.knobs, pinned, request.geometry))),
+            _ => .Err("phase evaluation is not in the screen/confirm/walk_forward/holdout slice"),
         }
     }
 }

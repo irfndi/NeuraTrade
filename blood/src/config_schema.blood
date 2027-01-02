@@ -409,6 +409,31 @@ fn parse_bars(v: Val, path: str, base: HillClimbBars) -> HillClimbBars fails { C
     }
 }
 
+fn parse_geometry(v: Val, path: str) -> HillClimbGeometry fails { ConfigError } {
+    let base = HillClimbGeometry {}
+    let out = HillClimbGeometry {
+        screen_first_bar: opt_int(v, path, "screen_first_bar", base.screen_first_bar)?,
+        screen_forward_bars: opt_int(v, path, "screen_forward_bars", base.screen_forward_bars)?,
+        screen_min_windows: opt_int(v, path, "screen_min_windows", base.screen_min_windows)?,
+        confirm_first_bar: opt_int(v, path, "confirm_first_bar", base.confirm_first_bar)?,
+        confirm_forward_bars: opt_int(v, path, "confirm_forward_bars", base.confirm_forward_bars)?,
+        confirm_min_windows: opt_int(v, path, "confirm_min_windows", base.confirm_min_windows)?,
+        holdout_bars: opt_int(v, path, "holdout_bars", base.holdout_bars)?,
+        stride_bars: opt_int(v, path, "stride_bars", base.stride_bars)?,
+        min_symbols: opt_int(v, path, "min_symbols", base.min_symbols)?,
+        walk_forward_folds: opt_int(v, path, "walk_forward_folds", base.walk_forward_folds)?,
+        walk_forward_min_folds: opt_int(v, path, "walk_forward_min_folds", base.walk_forward_min_folds)?,
+    }
+    if out.screen_first_bar < 0 || out.screen_forward_bars <= 0 || out.screen_min_windows <= 0
+        || out.confirm_first_bar < 0 || out.confirm_forward_bars <= 0 || out.confirm_min_windows <= 0
+        || out.holdout_bars <= 0 || out.stride_bars <= 0 || out.min_symbols <= 0
+        || out.walk_forward_folds <= 0 || out.walk_forward_min_folds <= 0
+        || out.walk_forward_min_folds > out.walk_forward_folds {
+        fail err(.BadValue, path, "geometry windows, stride, symbols and folds must be positive and min_folds <= folds")
+    }
+    out
+}
+
 fn parse_readiness(v: Val, path: str) -> HillClimbReadiness fails { ConfigError } {
     let base = HillClimbReadiness {}
     let out = HillClimbReadiness {
@@ -948,6 +973,23 @@ pub fn HillClimbBars.claim_defaults() -> HillClimbBars {
     }
 }
 
+/// Phase game geometry (spec section 3). Profile-overridable; omitted fields
+/// fall back to the ladder template's portable window/stride defaults.
+@derive(Copy, Eq, std.Json)
+pub struct HillClimbGeometry {
+    pub screen_first_bar: i64 = 336,
+    pub screen_forward_bars: i64 = 672,
+    pub screen_min_windows: i64 = 4,
+    pub confirm_first_bar: i64 = 672,
+    pub confirm_forward_bars: i64 = 2880,
+    pub confirm_min_windows: i64 = 8,
+    pub holdout_bars: i64 = 2880,
+    pub stride_bars: i64 = 96,
+    pub min_symbols: i64 = 3,
+    pub walk_forward_folds: i64 = 3,
+    pub walk_forward_min_folds: i64 = 2,
+}
+
 /// Deployment gate thresholds (G1-G4). `min_trades_per_month = 0` means the
 /// gate derives its floor from the timeframe (20 at 5m, 10 otherwise).
 @derive(Copy, std.Json)
@@ -977,6 +1019,7 @@ pub struct HillClimb {
     pub keep_guards: HillClimbBars,
     pub claim_bars: HillClimbBars,
     pub readiness: HillClimbReadiness,
+    pub geometry: HillClimbGeometry,
 }
 
 @derive(std.Json)
@@ -1215,6 +1258,10 @@ pub fn validate_profile(doc: Val) -> ProfileConfig fails { ConfigError } {
                 .Some(t) => parse_readiness(t, "hill_climb.readiness")?,
                 .None => HillClimbReadiness {},
             }
+            let geometry = match opt_tbl(hc, "hill_climb", "geometry")? {
+                .Some(t) => parse_geometry(t, "hill_climb.geometry")?,
+                .None => HillClimbGeometry {},
+            }
             let start_capital = opt_money(hc, "hill_climb", "start_capital_usdt")?
             let target_capital = opt_money(hc, "hill_climb", "target_capital_usdt")?
             match (start_capital, target_capital) {
@@ -1235,6 +1282,7 @@ pub fn validate_profile(doc: Val) -> ProfileConfig fails { ConfigError } {
                 keep_guards: keep_guards,
                 claim_bars: claim_bars,
                 readiness: readiness,
+                geometry: geometry,
             })
         },
         .None => Option.None,

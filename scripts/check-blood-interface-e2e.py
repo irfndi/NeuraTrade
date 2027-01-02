@@ -625,13 +625,156 @@ def main():
     hc_conn = "bitget-futures-default"
     os.makedirs(os.path.join(hc_home, "profiles"), exist_ok=True)
     os.makedirs(os.path.join(hc_home, "datasets", hc_conn), exist_ok=True)
-    with open(os.path.join(hc_home, "profiles", "aa.toml"), "w") as fh:
-        fh.write('id = "aa"\n')
-    with open(os.path.join(hc_home, "profiles", "bb.toml"), "w") as fh:
-        fh.write('id = "bb"\n')
-    for extra_profile in ("cc", "dd", "ee", "ff"):
-        with open(os.path.join(hc_home, "profiles", extra_profile + ".toml"), "w") as fh:
-            fh.write(f'id = "{extra_profile}"\n')
+    def hc_profile_toml(
+        profile_id,
+        *,
+        generation=0,
+        keep_log=1,
+        claim_log=800,
+        keep_win=5200,
+        claim_win=5500,
+        keep_dd=1200,
+        claim_dd=1100,
+        keep_trades=4,
+        claim_trades=4,
+        keep_exp=2,
+        claim_exp=10,
+        geometry=None,
+    ):
+        geom_block = geometry or (
+            "screen_first_bar = 336\n"
+            "screen_forward_bars = 672\n"
+            "screen_min_windows = 4\n"
+            "confirm_first_bar = 672\n"
+            "confirm_forward_bars = 2880\n"
+            "confirm_min_windows = 8\n"
+            "holdout_bars = 2880\n"
+            "stride_bars = 96\n"
+            "min_symbols = 3\n"
+            "walk_forward_folds = 3\n"
+            "walk_forward_min_folds = 2\n"
+        )
+        return (
+            "# keeper comment: stay\n"
+            "schema_version = 1\n"
+            f'id = "{profile_id}"\n'
+            'name = "Hill climb e2e profile"\n'
+            'profile_version = "0.1.0"\n'
+            'engine_version = ">=0.1.0 <1.0.0"\n'
+            'connection = "bitget-futures-default"\n'
+            'risk_policy = "default-local-risk"\n'
+            'mode = "paper"\n'
+            "[capital]\n"
+            'allocated_usdt = "100.00"\n'
+            "rebalance_hours = 24\n"
+            "compound_profits = true\n"
+            "[universe]\n"
+            'symbols = ["BTC/USDT:USDT", "ETH/USDT:USDT", "SOL/USDT:USDT"]\n'
+            'product_type = "USDT-FUTURES"\n'
+            'timeframe = "5m"\n'
+            "[strategy]\n"
+            'family = "ladder"\n'
+            'template = "gridScalp"\n'
+            "[strategy.params]\n"
+            "rungs = 1\n"
+            "grid_step_bp = 130\n"
+            "grid_max_grids = 3\n"
+            "grid_pause_after_loss_bars = 4\n"
+            "stop_ratio_x100 = 150\n"
+            "target_ratio_x100 = 195\n"
+            "max_hold_bars = 48\n"
+            "chop_gate_adx = 0\n"
+            "[hill_climb]\n"
+            "enabled = true\n"
+            'start_capital_usdt = "100.00"\n'
+            'target_capital_usdt = "100000.00"\n'
+            'promotion_stage = "paper"\n'
+            f"lineage_generation = {generation}\n"
+            "[hill_climb.mutable_knobs]\n"
+            "rungs = { min = 1, max = 5, step = 1 }\n"
+            "grid_step_bp = { min = 50, max = 300, step = 10 }\n"
+            "grid_max_grids = { min = 1, max = 8, step = 1 }\n"
+            "grid_pause_after_loss_bars = { min = 0, max = 24, step = 2 }\n"
+            "stop_ratio_x100 = { min = 100, max = 300, step = 25 }\n"
+            "target_ratio_x100 = { min = 125, max = 400, step = 25 }\n"
+            "max_hold_bars = { min = 12, max = 144, step = 12 }\n"
+            "chop_gate_adx = { min = 0, max = 35, step = 5 }\n"
+            "[hill_climb.keep_guards]\n"
+            f"min_median_log_return_bp = {keep_log}\n"
+            f"min_win_rate_bp = {keep_win}\n"
+            f"max_median_drawdown_bp = {keep_dd}\n"
+            f"min_trades_per_sym_month = {keep_trades}\n"
+            f"min_expectancy_bp = {keep_exp}\n"
+            "[hill_climb.claim_bars]\n"
+            f"min_median_log_return_bp = {claim_log}\n"
+            f"min_win_rate_bp = {claim_win}\n"
+            f"max_median_drawdown_bp = {claim_dd}\n"
+            f"min_trades_per_sym_month = {claim_trades}\n"
+            f"min_expectancy_bp = {claim_exp}\n"
+            "[hill_climb.readiness]\n"
+            "min_trades_per_month = 20\n"
+            "min_oos_trades = 10\n"
+            "min_win_rate_bp = 5000\n"
+            "min_profit_factor_x100 = 130\n"
+            "min_oos_return_bp = 0\n"
+            "max_oos_drawdown_bp = 1500\n"
+            "max_mc_p95_drawdown_bp = 2000\n"
+            "max_mc_ruin_bp = 500\n"
+            "max_avg_duration_hours = 4\n"
+            "[hill_climb.geometry]\n"
+            + geom_block
+        )
+
+    for profile_name in ("aa", "bb", "cc", "dd", "ee"):
+        with open(os.path.join(hc_home, "profiles", profile_name + ".toml"), "w") as fh:
+            fh.write(hc_profile_toml(profile_name))
+    # Fibonacci-style dataset for screen/confirm runs on the ladder engine.
+    ff_geometry = (
+        "screen_first_bar = 40\n"
+        "screen_forward_bars = 80\n"
+        "screen_min_windows = 3\n"
+        "confirm_first_bar = 40\n"
+        "confirm_forward_bars = 400\n"
+        "confirm_min_windows = 4\n"
+        "holdout_bars = 400\n"
+        "stride_bars = 20\n"
+        "min_symbols = 3\n"
+        "walk_forward_folds = 3\n"
+        "walk_forward_min_folds = 2\n"
+    )
+    with open(os.path.join(hc_home, "profiles", "ff.toml"), "w") as fh:
+        fh.write(hc_profile_toml("ff", geometry=ff_geometry))
+    claim_geometry = (
+        "screen_first_bar = 20\n"
+        "screen_forward_bars = 80\n"
+        "screen_min_windows = 3\n"
+        "confirm_first_bar = 20\n"
+        "confirm_forward_bars = 80\n"
+        "confirm_min_windows = 4\n"
+        "holdout_bars = 80\n"
+        "stride_bars = 10\n"
+        "min_symbols = 3\n"
+        "walk_forward_folds = 1\n"
+        "walk_forward_min_folds = 1\n"
+    )
+    for claim_profile in ("gg", "hh"):
+        with open(os.path.join(hc_home, "profiles", claim_profile + ".toml"), "w") as fh:
+            fh.write(
+                hc_profile_toml(
+                    claim_profile,
+                    keep_log=0,
+                    claim_log=0 if claim_profile == "gg" else 100000,
+                    keep_win=0,
+                    claim_win=0,
+                    keep_dd=100000,
+                    claim_dd=100000,
+                    keep_trades=0,
+                    claim_trades=0,
+                    keep_exp=0,
+                    claim_exp=0,
+                    geometry=claim_geometry,
+                )
+            )
 
     def hc_bars(count, base):
         return [
@@ -881,6 +1024,90 @@ def main():
         and '"verdict":"kept"' in confirm_ledger
         and '"phase":"confirm"' in confirm_ledger,
         f"exit={proc.returncode} shape={shape} ledger={confirm_ledger[:200]}",
+    )
+
+    # Profile-driven claim loop over real ladder replay: gg uses profile-loaded
+    # relaxed thresholds and must claim; hh raises the profile claim threshold so
+    # the same run cannot claim.
+    def hc_calm_bars(count, level):
+        out = []
+        for i in range(count):
+            phase = i * 0.10
+            open_p = level * (1.0 + 0.01 * math.sin(phase))
+            close_p = level * (1.0 + 0.01 * math.sin(phase + 0.10))
+            high = max(open_p, close_p) * 1.0015
+            low = min(open_p, close_p) * 0.9985
+            out.append({
+                "ts_ms": 1_000_000 + i * 900000,
+                "open": f"{open_p:.6f}",
+                "high": f"{high:.6f}",
+                "low": f"{low:.6f}",
+                "close": f"{close_p:.6f}",
+                "volume": "10.0",
+            })
+        return out
+
+    claim_doc = hc_dataset([
+        {"symbol": "BTC/USDT:USDT", "bars": hc_calm_bars(700, 100.0)},
+        {"symbol": "ETH/USDT:USDT", "bars": hc_calm_bars(700, 110.0)},
+        {"symbol": "SOL/USDT:USDT", "bars": hc_calm_bars(700, 120.0)},
+    ])
+    for claim_profile in ("gg", "hh"):
+        with open(os.path.join(hc_home, "datasets", hc_conn, claim_profile + ".json"), "w") as fh:
+            fh.write(json.dumps(claim_doc))
+    proc = hc_cli([
+        "strategy", "hill-climb", "start", "--connection", hc_conn, "--profile", "gg",
+        "--mode", "backtest", "--max-trials", "4", "--max-compute-ms", "60000", "--seed", "5", "--json",
+    ])
+    gg_env = envelope_of(proc)
+    gg_run = ((gg_env.get("result") or {}).get("run") or {})
+    gg_root = os.path.join(hc_home, "hill-climb", hc_conn, "gg")
+    gg_claimed = os.path.join(gg_root, "claimed.json")
+    gg_ledger_path = os.path.join(gg_root, "ledger.jsonl")
+    gg_ledger = ""
+    if os.path.exists(gg_ledger_path):
+        with open(gg_ledger_path) as fh:
+            gg_ledger = fh.read()
+    gg_profile_text = ""
+    gg_profile_path = os.path.join(hc_home, "profiles", "gg.toml")
+    if os.path.exists(gg_profile_path):
+        with open(gg_profile_path) as fh:
+            gg_profile_text = fh.read()
+    record(
+        "cli hill-climb seeded profile run reaches holdout and claims with profile champion write",
+        proc.returncode == 0
+        and gg_env.get("ok") is True
+        and gg_run.get("state") == "completed"
+        and gg_run.get("stop_reason") == "claimed"
+        and gg_run.get("claim_ref") is not None
+        and os.path.exists(gg_claimed)
+        and '"phase":"holdout"' in gg_ledger
+        and '"phase":"walk_forward"' in gg_ledger
+        and "lineage_generation = 1" in gg_profile_text
+        and "# hill_climb.champion" in gg_profile_text
+        and "# keeper comment: stay" in gg_profile_text,
+        f"exit={proc.returncode} run={json.dumps(gg_run)[:200]} claimed={os.path.exists(gg_claimed)} ledger={gg_ledger[:160]}",
+    )
+    proc = hc_cli([
+        "strategy", "hill-climb", "start", "--connection", hc_conn, "--profile", "hh",
+        "--mode", "backtest", "--max-trials", "4", "--max-compute-ms", "60000", "--seed", "5", "--json",
+    ])
+    hh_env = envelope_of(proc)
+    hh_run = ((hh_env.get("result") or {}).get("run") or {})
+    hh_root = os.path.join(hc_home, "hill-climb", hc_conn, "hh")
+    hh_profile_path = os.path.join(hc_home, "profiles", "hh.toml")
+    hh_profile_text = ""
+    if os.path.exists(hh_profile_path):
+        with open(hh_profile_path) as fh:
+            hh_profile_text = fh.read()
+    record(
+        "cli hill-climb profile-loaded claim threshold is honored",
+        proc.returncode == 0
+        and hh_env.get("ok") is True
+        and hh_run.get("claim_ref") is None
+        and not os.path.exists(os.path.join(hh_root, "claimed.json"))
+        and "lineage_generation = 0" in hh_profile_text,
+        f"exit={proc.returncode} run={json.dumps(hh_run)[:200]}",
     )
 
     proc = hc_cli(["strategy", "hill-climb", "status", "--connection", hc_conn, "--profile", "aa", "--run-id", "run-missing", "--json"])
