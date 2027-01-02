@@ -601,7 +601,7 @@ priv fn apply_risk_exit(mut book: Book, mut rungs: Vec<Rung>, filled: [Rung], ex
             }
         }
         replace_rungs(mut rungs, survivors.items.slice(0u64, survivors.len()))
-        if exit.pause_after_loss && config.grid_pause_after_loss_bars > 0u64 && any_loss {
+        if exit.pause_after_loss && config.grid_pause_after_loss_bars > 0u64 && any_loss && !has_filled(rungs.items.slice(0u64, rungs.len())) {
             book.paused = config.grid_pause_after_loss_bars
         }
         return

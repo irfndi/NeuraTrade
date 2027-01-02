@@ -1957,7 +1957,7 @@
       "config": {
         "step_bp": 100,
         "grid_max_grids": 5,
-        "grid_pause_after_loss_bars": 0,
+        "grid_pause_after_loss_bars": 2,
         "rungs": 2,
         "target_ratio_x100": 100,
         "only_with_trend": false,
