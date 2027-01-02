@@ -196,7 +196,7 @@ native-ship: ## Print the box deploy recipe (set BOX_HOST; prints only)
 	@echo "scp crates/target/x86_64-unknown-linux-gnu/release/nt-cli $${BOX_HOST:?set BOX_HOST}:/opt/neuratrade/bin/nt-cli"
 	@echo "ssh $${BOX_HOST:?set BOX_HOST} 'pm2 restart nt-cli'"
 
-.PHONY: blood-check blood-test blood-build blood-bridge-build blood-bridge-subprocess-build blood-bridge-check-binary blood-bridge-import-boundary blood-bridge-parity blood-bridge-bench blood-bridge-package blood-grid-parity blood-parity blood-indicators-parity migration-status parity-typecheck scalping-signal-fixtures
+.PHONY: blood-check blood-test blood-build blood-bridge-build blood-bridge-subprocess-build blood-bridge-check-binary blood-bridge-import-boundary blood-bridge-parity blood-bridge-bench blood-bridge-package blood-grid-parity blood-parity blood-indicators-parity blood-ladder-parity migration-status parity-typecheck scalping-signal-fixtures zig-toolchain
 
 PARITY_FIXTURES_DIR ?= fixtures/money-risk-parity
 
@@ -217,22 +217,30 @@ cd blood; \
 export BLOOD_CC="$$root/scripts/zig/blood-cc-zig.sh";
 endef
 
-blood-check: ## Check the isolated Blood package with the pinned toolchain
+zig-toolchain: ## Prewarm the pinned Zig compiler driver used by Blood builds
+	@./scripts/zig/ensure-zig.sh >/dev/null
+
+blood-check: zig-toolchain ## Check the isolated Blood package with the pinned toolchain
 	@$(pinned-blood) "$$tool" check
 
-blood-test: ## Run the isolated Blood smoke test and seeded properties
+blood-test: zig-toolchain ## Run the isolated Blood smoke test and seeded properties
 	@$(pinned-blood) "$$tool" test
 
-blood-build: ## Build and smoke-run the isolated Blood scaffold
+blood-build: zig-toolchain ## Build and smoke-run the isolated Blood scaffold
 	@$(pinned-blood) "$$tool" build neuratrade.main -o ./neuratrade-blood && ./neuratrade-blood
 
-blood-grid-parity: ## Check isolated Blood grid replay against TypeScript grid fixtures
+blood-grid-parity: zig-toolchain ## Check isolated Blood grid replay against TypeScript grid fixtures
 	@$(pinned-blood) tmp=$$(mktemp -d); trap 'rm -rf "$$tmp"' EXIT; \
 		"$$tool" build neuratrade.grid_parity.main -o "$$tmp/replay"; \
 		cd ..; python3 scripts/check-blood-grid-parity.py --replay-dir "$$tmp" $(GRID_PARITY_ARGS)
 
+blood-ladder-parity: zig-toolchain ## Check isolated Blood ladder replay against TypeScript ladder fixtures
+	@$(pinned-blood) tmp=$$(mktemp -d); trap 'rm -rf "$$tmp"' EXIT; \
+		"$$tool" build neuratrade.ladder_parity.main -o "$$tmp/replay"; \
+		cd ..; python3 scripts/check-blood-ladder-parity.py --replay-dir "$$tmp" $(LADDER_PARITY_ARGS)
+
 blood-parity: override export PARITY_FIXTURES_DIR := $(value PARITY_FIXTURES_DIR)
-blood-parity: ## Compare the isolated Blood port to the frozen TS parity fixtures
+blood-parity: zig-toolchain ## Compare the isolated Blood port to the frozen TS parity fixtures
 	@$(pinned-blood) tmp=$$(mktemp -d); trap 'rm -rf "$$tmp"' EXIT; \
 		"$$tool" build neuratrade.parity.main -o "$$tmp/blood-parity"; \
 		cd ..; \
@@ -240,11 +248,11 @@ blood-parity: ## Compare the isolated Blood port to the frozen TS parity fixture
 		"$$tmp/blood-parity" < "$$tmp/inputs" > "$$tmp/observed"; \
 		python3 scripts/check-blood-money-risk-parity.py --observed "$$tmp/observed" -- "$$PARITY_FIXTURES_DIR"
 
-blood-bridge-build: ## Build the Blood shared library used by bun:ffi
+blood-bridge-build: zig-toolchain ## Build the Blood shared library used by bun:ffi
 	@$(pinned-blood) ../scripts/build-blood-cdylib.sh "$$tool"; \
 		cd ..; python3 scripts/check-blood-bridge-abi.py
 
-blood-bridge-subprocess-build: ## Build the benchmark-only Blood subprocess candidate
+blood-bridge-subprocess-build: zig-toolchain ## Build the benchmark-only Blood subprocess candidate
 	@$(pinned-blood) BLOOD_CC="$$(cd .. && pwd)/scripts/zig/blood-cc-zig.sh" "$$tool" build neuratrade.bridge_subprocess.main -o ./neuratrade-blood-subprocess
 
 blood-bridge-check-binary: ## Compile the standalone Blood bridge parity checker
@@ -271,11 +279,11 @@ blood-bridge-package: blood-bridge-build build-ts blood-bridge-check-binary ## B
 migration-status: ## Measure progress against the frozen Blood migration baseline
 	@python3 scripts/blood-migration-counter.py
 
-blood-indicators-parity: ## Check isolated Blood indicator/statistic arithmetic against TypeScript
+blood-indicators-parity: zig-toolchain ## Check isolated Blood indicator/statistic arithmetic against TypeScript
 	@bun scripts/blood-indicators-parity.ts
 
 parity-typecheck: ## Strictly typecheck the root Blood parity harnesses
 	@cd services/neuratrade-cli-ts && ./node_modules/.bin/tsc --ignoreConfig --noEmit --strict --skipLibCheck --target ES2024 --module ESNext --moduleResolution bundler --allowImportingTsExtensions --types bun ../../scripts/check-scalping-signal-parity.ts ../../scripts/blood-indicators-parity.ts
 
-scalping-signal-fixtures: parity-typecheck ## Verify frozen TypeScript scalping signal-flow golden fixtures
+scalping-signal-fixtures: parity-typecheck zig-toolchain ## Verify frozen TypeScript scalping signal-flow golden fixtures
 	@bun scripts/check-scalping-signal-parity.ts
