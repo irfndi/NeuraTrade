@@ -2,6 +2,9 @@ import { getBloodBridge, type BloodRiskViolation } from "./bridge.js";
 import type { RiskContext, RiskLimits } from "../risk/guards.js";
 import type { Money } from "../utils/money.js";
 
+export { BloodBridgeError } from "./bridge.js";
+export type { BloodRiskViolation } from "./bridge.js";
+
 function exactInput(value: number, decimal?: Money): string {
   return decimal?.toString() ?? String(value);
 }
@@ -24,8 +27,8 @@ function optionalStrings(
  * Evaluate the pre-trade risk decision through the authoritative Blood native
  * implementation. Monetary percent-boundary inputs are transported as exact
  * decimal strings; ordinary f64 rule inputs keep the legacy JavaScript numeric
- * semantics. Returned violations are structured decision facts, not formatted
- * user-facing messages.
+ * semantics. Returned violations are internally tagged per-kind decision facts
+ * with no sentinel payload fields, not formatted user-facing messages.
  */
 export function evaluateRiskThroughBlood(
   limits: RiskLimits,

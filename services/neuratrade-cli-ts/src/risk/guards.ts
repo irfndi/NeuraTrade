@@ -5,11 +5,16 @@
  * the service contract, mode defaults, and JavaScript/Decimal.js presentation
  * formatting while `src/blood/risk-guard.ts` marshals exact decimal inputs to
  * the native implementation. Bridge load/ABI/trap failures are raised as
- * `BloodBridgeError` and never converted into approval.
+ * a typed `BloodBridgeError` failure, distinct from ordinary `RiskError` denials,
+ * and never converted into approval.
  */
 import { Context, Effect, Layer } from "effect";
 import { Decimal, type Money } from "../utils/money.js";
-import { evaluateRiskThroughBlood } from "../blood/risk-guard.js";
+import {
+  BloodBridgeError,
+  evaluateRiskThroughBlood,
+  type BloodRiskViolation,
+} from "../blood/risk-guard.js";
 
 /**
  * Error raised when a pre-trade risk guard blocks an order.
@@ -21,6 +26,8 @@ export class RiskError {
     readonly violations: readonly string[],
   ) {}
 }
+
+export type RiskGuardFailure = RiskError | BloodBridgeError;
 
 /**
  * Hard risk limits for the deterministic scalping engine.
@@ -95,7 +102,7 @@ export interface RiskContext {
 export interface RiskGuardService {
   readonly check: (
     context: RiskContext,
-  ) => Effect.Effect<void, RiskError, never>;
+  ) => Effect.Effect<void, RiskGuardFailure, never>;
 }
 
 export const RiskGuard = Context.Service<RiskGuardService>("RiskGuard");
@@ -135,51 +142,47 @@ function exactPercentage(numerator: string, denominator: string): string {
     .toFixed(2);
 }
 
-function formatBloodViolation(violation: {
-  readonly kind: string;
-  readonly value: number;
-  readonly limit: number;
-  readonly text: string;
-  readonly numerator: string;
-  readonly denominator: string;
-}): string {
+function unknownViolationMessage(violation: never): string {
+  void violation;
+  return "risk rule violated";
+}
+
+function formatBloodViolation(violation: BloodRiskViolation): string {
   switch (violation.kind) {
-    case "live-disabled":
+    case "live_disabled":
       return "live trading is disabled";
-    case "capital-below-min":
+    case "capital_below_min":
       return `capital ${violation.value.toFixed(2)} is below minimum ${violation.limit}`;
-    case "drawdown-exceeds-max":
+    case "drawdown_exceeds_max":
       return `drawdown ${exactPercentage(violation.numerator, violation.denominator)}% exceeds max ${violation.limit}%`;
-    case "start-of-day-not-positive":
+    case "start_of_day_not_positive":
       return `start-of-day capital ${violation.value.toFixed(2)} is not positive`;
-    case "daily-loss-exceeds-max":
+    case "daily_loss_exceeds_max":
       return `daily loss ${exactPercentage(violation.numerator, violation.denominator)}% reaches or exceeds max ${violation.limit}%`;
-    case "trades-today-exceeds-max":
+    case "trades_today_exceeds_max":
       return `trades today ${violation.value} meets or exceeds max ${violation.limit}`;
-    case "position-size-exceeds-max":
+    case "position_size_exceeds_max":
       return `position size ${violation.value.toFixed(2)}% exceeds max ${violation.limit}%`;
-    case "notional-size-exceeds-max":
+    case "notional_size_exceeds_max":
       return `notional size ${violation.value.toFixed(2)}% exceeds max ${violation.limit}%`;
-    case "minimum-orderable-exceeds-max":
+    case "minimum_orderable_exceeds_max":
       return `minimum orderable position ${violation.value.toFixed(2)}% exceeds max ${violation.limit}%`;
-    case "throughput-trades-exceeds-max":
+    case "throughput_trades_exceeds_max":
       return `throughput ${violation.value} trades exceeds max ${violation.limit} per window`;
-    case "fee-share-exceeds-max":
+    case "fee_share_exceeds_max":
       return `fee share ${violation.value}bp exceeds max ${violation.limit}bp`;
-    case "symbol-not-allowed":
-      return `symbol ${violation.text} is not in the allowed list`;
-    case "product-type-unknown":
+    case "symbol_not_allowed":
+      return `symbol ${violation.symbol} is not in the allowed list`;
+    case "product_type_unknown":
       return "product type unknown is not allowed";
-    case "product-type-not-allowed":
-      return `product type ${violation.text} is not allowed`;
-    case "leverage-exceeds-max":
+    case "product_type_not_allowed":
+      return `product type ${violation.product_type} is not allowed`;
+    case "leverage_exceeds_max":
       return `leverage ${violation.value}x exceeds max ${violation.limit}x`;
-    case "arithmetic-failed":
+    case "arithmetic_failed":
       return "risk arithmetic failed";
     default:
-      throw new Error(
-        `unsupported Blood risk violation kind: ${violation.kind}`,
-      );
+      return unknownViolationMessage(violation);
   }
 }
 
@@ -187,9 +190,16 @@ export function makeRiskGuard(limits: RiskLimits): RiskGuardService {
   return {
     check: (context) =>
       Effect.gen(function* () {
-        const violations = evaluateRiskThroughBlood(limits, context).map(
-          formatBloodViolation,
-        );
+        let riskViolations: readonly BloodRiskViolation[];
+        try {
+          riskViolations = evaluateRiskThroughBlood(limits, context);
+        } catch (error) {
+          if (error instanceof BloodBridgeError) {
+            return yield* Effect.fail(error);
+          }
+          throw error;
+        }
+        const violations = riskViolations.map(formatBloodViolation);
         if (violations.length > 0) {
           return yield* Effect.fail(
             new RiskError("pre-trade risk check failed", violations),

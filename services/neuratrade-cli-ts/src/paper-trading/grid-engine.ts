@@ -25,7 +25,11 @@ import {
 } from "../exchange/futures-adapter.js";
 import { ExchangeError } from "../exchange/adapter.js";
 import { Decimal, money, toNumber } from "../utils/money.js";
-import { RiskError, RiskGuard, type RiskGuardService } from "../risk/guards.js";
+import {
+  RiskGuard,
+  type RiskGuardFailure,
+  type RiskGuardService,
+} from "../risk/guards.js";
 import {
   KillSwitch,
   KillSwitchError,
@@ -465,7 +469,7 @@ type GridPaperIterationError =
   | MarketDataError
   | PaperTradingRepositoryError
   | ExchangeError
-  | RiskError
+  | RiskGuardFailure
   | KillSwitchError
   | CircuitBreakerError;
 
@@ -2220,6 +2224,9 @@ function openGridEntry(
         })
         .pipe(Effect.result);
       if (riskCheck._tag === "Failure") {
+        if (riskCheck.failure._tag === "BloodBridgeError") {
+          return yield* Effect.fail(riskCheck.failure);
+        }
         return {
           state,
           note: `RISK BLOCKED ${setup.side}: ${riskCheck.failure.violations.join("; ")}`,
@@ -3097,7 +3104,7 @@ export function runGridPaperTradingIteration(
   | MarketDataError
   | PaperTradingRepositoryError
   | ExchangeError
-  | RiskError
+  | RiskGuardFailure
   | KillSwitchError
   | CircuitBreakerError,
   | MarketDataGatewayService

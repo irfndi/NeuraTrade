@@ -292,14 +292,14 @@ function expectRiskBridgeSmoke(): void {
   const kinds = violations.map((violation) => violation.kind);
   if (
     kinds.join(",") !==
-    "capital-below-min,drawdown-exceeds-max,daily-loss-exceeds-max"
+    "capital_below_min,drawdown_exceeds_max,daily_loss_exceeds_max"
   ) {
     throw new Error(
       `Blood risk smoke returned unexpected violations: ${kinds.join(",")}`,
     );
   }
   const dailyLoss = violations.find(
-    (violation) => violation.kind === "daily-loss-exceeds-max",
+    (violation) => violation.kind === "daily_loss_exceeds_max",
   );
   if (
     dailyLoss === undefined ||

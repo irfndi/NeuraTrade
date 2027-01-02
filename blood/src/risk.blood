@@ -288,6 +288,9 @@ pub struct RiskLimitsWire {
     pub max_leverage: Option<f64>,
     pub allowed_symbols: Option<Vec<str>>,
     pub allowed_product_types: Option<Vec<str>>,
+    // Exact decimal strings are authoritative for percent-boundary comparisons.
+    // The f64 fields above remain only because limits are ordinary f64 config in
+    // TypeScript; exact violation facts are derived from these parsed decimals.
     pub max_daily_loss_pct_exact: str,
     pub max_drawdown_pct_exact: str,
 }
@@ -302,6 +305,11 @@ pub struct RiskContextWire {
     pub window_fees_paid: Option<f64>,
     pub start_of_day_capital: f64,
     pub daily_realized_pnl: f64,
+    // Exact decimal strings are authoritative for drawdown/start-of-day/daily-loss
+    // percent boundaries. The f64 mirrors intentionally remain the legacy
+    // JavaScript inputs for non-percent arithmetic and display, so they may differ
+    // from the exact ledger values beyond float precision; that divergence is not
+    // a consistency violation.
     pub capital_exact: str,
     pub peak_capital_exact: str,
     pub start_of_day_capital_exact: str,
@@ -322,21 +330,30 @@ pub struct RiskCheckRequest {
 }
 
 @derive(std.Json)
-pub struct RiskViolationWire {
-    pub kind: str,
-    pub value: f64 = 0.0,
-    pub limit: f64 = 0.0,
-    pub text: str = "",
-    pub numerator: str = "",
-    pub denominator: str = "",
-}
-
-priv fn wire_violation(kind: str) -> RiskViolationWire {
-    RiskViolationWire { kind: kind.clone() }
+@std.Json(tag: "kind", rename_all: "snake_case")
+pub enum RiskViolationWire {
+    LiveDisabled,
+    CapitalBelowMin { value: f64, limit: f64 },
+    DrawdownExceedsMax { numerator: str, denominator: str, limit: f64 },
+    StartOfDayNotPositive { value: f64 },
+    DailyLossExceedsMax { numerator: str, denominator: str, limit: f64 },
+    TradesTodayExceedsMax { value: f64, limit: f64 },
+    PositionSizeExceedsMax { value: f64, limit: f64 },
+    NotionalSizeExceedsMax { value: f64, limit: f64 },
+    MinimumOrderableExceedsMax { value: f64, limit: f64 },
+    ThroughputTradesExceedsMax { value: f64, limit: f64 },
+    FeeShareExceedsMax { value: f64, limit: f64 },
+    SymbolNotAllowed { symbol: str },
+    ProductTypeUnknown,
+    ProductTypeNotAllowed { product_type: str },
+    LeverageExceedsMax { value: f64, limit: f64 },
+    ArithmeticFailed,
 }
 
 priv fn arithmetic_wire_violations() -> Vec<RiskViolationWire> {
-    [wire_violation("arithmetic-failed")]
+    let out = Vec.new<RiskViolationWire>()
+    out.push(.ArithmeticFailed)
+    out
 }
 
 priv fn exact_decimal(text: str) -> decimal.Decimal fails { std.Malformed, std.Overflow, decimal.Inexact } {
@@ -362,17 +379,15 @@ priv fn exact_equity_violations(
         let scaled_drawdown = drawdown.checked_mul(decimal.Decimal.ONE_HUNDRED)?
         let allowed_drawdown = max_drawdown.checked_mul(peak)?
         if scaled_drawdown.cmp(allowed_drawdown) == .Greater {
-            let violation = wire_violation("drawdown-exceeds-max")
-            violation.numerator = drawdown.normalize().to_str()
-            violation.denominator = peak.normalize().to_str()
-            violation.limit = max_drawdown_f64
-            out.push(move violation)
+            out.push(.DrawdownExceedsMax {
+                numerator: drawdown.normalize().to_str(),
+                denominator: peak.normalize().to_str(),
+                limit: max_drawdown_f64,
+            })
         }
     }
     if day_start.cmp(decimal.Decimal.ZERO) != .Greater {
-        let violation = wire_violation("start-of-day-not-positive")
-        violation.value = start_of_day_f64
-        out.push(move violation)
+        out.push(.StartOfDayNotPositive { value: start_of_day_f64 })
     } else if daily.cmp(decimal.Decimal.ZERO) == .Less {
         // The realized-loss boundary is inclusive, matching the circuit breaker:
         // exactly reaching the cap is already a halted day.
@@ -380,11 +395,11 @@ priv fn exact_equity_violations(
         let scaled_loss = loss.checked_mul(decimal.Decimal.ONE_HUNDRED)?
         let allowed_loss = max_daily_loss.checked_mul(day_start)?
         if scaled_loss.cmp(allowed_loss) != .Less {
-            let violation = wire_violation("daily-loss-exceeds-max")
-            violation.numerator = loss.normalize().to_str()
-            violation.denominator = day_start.normalize().to_str()
-            violation.limit = max_daily_loss_f64
-            out.push(move violation)
+            out.push(.DailyLossExceedsMax {
+                numerator: loss.normalize().to_str(),
+                denominator: day_start.normalize().to_str(),
+                limit: max_daily_loss_f64,
+            })
         }
     }
     out
@@ -403,13 +418,13 @@ pub fn evaluate_risk_wire(request: RiskCheckRequest) -> Vec<RiskViolationWire> {
     let context = request.context
 
     if context.is_live && !limits.live_trading_enabled {
-        out.push(wire_violation("live-disabled"))
+        out.push(.LiveDisabled)
     }
     if context.capital < limits.min_capital {
-        let violation = wire_violation("capital-below-min")
-        violation.value = context.capital
-        violation.limit = limits.min_capital
-        out.push(move violation)
+        out.push(.CapitalBelowMin {
+            value: context.capital,
+            limit: limits.min_capital,
+        })
     }
 
     let exact_details = try {
@@ -428,10 +443,10 @@ pub fn evaluate_risk_wire(request: RiskCheckRequest) -> Vec<RiskViolationWire> {
     }
 
     if context.trades_today_count >= limits.max_trades_per_day {
-        let violation = wire_violation("trades-today-exceeds-max")
-        violation.value = context.trades_today_count
-        violation.limit = limits.max_trades_per_day
-        out.push(move violation)
+        out.push(.TradesTodayExceedsMax {
+            value: context.trades_today_count,
+            limit: limits.max_trades_per_day,
+        })
     }
 
     // Non-percent ordinary rule arithmetic intentionally keeps the frozen
@@ -443,20 +458,20 @@ pub fn evaluate_risk_wire(request: RiskCheckRequest) -> Vec<RiskViolationWire> {
         0.0
     }
     if position_size_pct > limits.max_position_size_pct {
-        let violation = wire_violation("position-size-exceeds-max")
-        violation.value = position_size_pct
-        violation.limit = limits.max_position_size_pct
-        out.push(move violation)
+        out.push(.PositionSizeExceedsMax {
+            value: position_size_pct,
+            limit: limits.max_position_size_pct,
+        })
     }
     match (limits.max_notional_pct, context.notional_value) {
         (.Some(cap), .Some(notional)) => {
             if context.capital > 0.0 {
                 let notional_pct = notional / context.capital * 100.0
                 if notional_pct > cap {
-                    let violation = wire_violation("notional-size-exceeds-max")
-                    violation.value = notional_pct
-                    violation.limit = cap
-                    out.push(move violation)
+                    out.push(.NotionalSizeExceedsMax {
+                        value: notional_pct,
+                        limit: cap,
+                    })
                 }
             }
         },
@@ -467,10 +482,10 @@ pub fn evaluate_risk_wire(request: RiskCheckRequest) -> Vec<RiskViolationWire> {
             if minimum > 0.0 && context.capital > 0.0 {
                 let minimum_pct = minimum / position_leverage / context.capital * 100.0
                 if minimum_pct > limits.max_position_size_pct {
-                    let violation = wire_violation("minimum-orderable-exceeds-max")
-                    violation.value = minimum_pct
-                    violation.limit = limits.max_position_size_pct
-                    out.push(move violation)
+                    out.push(.MinimumOrderableExceedsMax {
+                        value: minimum_pct,
+                        limit: limits.max_position_size_pct,
+                    })
                 }
             }
         },
@@ -480,10 +495,10 @@ pub fn evaluate_risk_wire(request: RiskCheckRequest) -> Vec<RiskViolationWire> {
     match (limits.max_trades_per_window, context.trades_in_window_count) {
         (.Some(cap), .Some(count)) => {
             if count > cap {
-                let violation = wire_violation("throughput-trades-exceeds-max")
-                violation.value = count
-                violation.limit = cap
-                out.push(move violation)
+                out.push(.ThroughputTradesExceedsMax {
+                    value: count,
+                    limit: cap,
+                })
             }
         },
         _ => (),
@@ -495,10 +510,10 @@ pub fn evaluate_risk_wire(request: RiskCheckRequest) -> Vec<RiskViolationWire> {
             if activity > 0.0 {
                 let share_bp = (fees * 10_000.0 / activity).floor()
                 if share_bp > cap {
-                    let violation = wire_violation("fee-share-exceeds-max")
-                    violation.value = share_bp
-                    violation.limit = cap
-                    out.push(move violation)
+                    out.push(.FeeShareExceedsMax {
+                        value: share_bp,
+                        limit: cap,
+                    })
                 }
             }
         },
@@ -506,21 +521,17 @@ pub fn evaluate_risk_wire(request: RiskCheckRequest) -> Vec<RiskViolationWire> {
     }
 
     if !optional_list_empty_or_contains(limits.allowed_symbols, context.symbol.clone()) {
-        let violation = wire_violation("symbol-not-allowed")
-        violation.text = context.symbol.clone()
-        out.push(move violation)
+        out.push(.SymbolNotAllowed { symbol: context.symbol.clone() })
     }
     if limits.allowed_product_types is .Some(product_types) {
         if !product_types.is_empty() {
             match context.product_type {
                 .Some(product) => {
                     if !product_types.contains(product.clone()) {
-                        let violation = wire_violation("product-type-not-allowed")
-                        violation.text = product.clone()
-                        out.push(move violation)
+                        out.push(.ProductTypeNotAllowed { product_type: product.clone() })
                     }
                 },
-                .None => out.push(wire_violation("product-type-unknown")),
+                .None => out.push(.ProductTypeUnknown),
             }
         }
     }
@@ -528,10 +539,10 @@ pub fn evaluate_risk_wire(request: RiskCheckRequest) -> Vec<RiskViolationWire> {
     match limits.max_leverage {
         .Some(cap) => {
             if leverage > cap {
-                let violation = wire_violation("leverage-exceeds-max")
-                violation.value = leverage
-                violation.limit = cap
-                out.push(move violation)
+                out.push(.LeverageExceedsMax {
+                    value: leverage,
+                    limit: cap,
+                })
             }
         },
         .None => (),

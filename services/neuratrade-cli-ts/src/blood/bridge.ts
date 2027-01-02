@@ -125,15 +125,6 @@ export interface BloodSharpeVerdictCodes {
   readonly likelyFalsePositive: number;
 }
 
-export interface BloodRiskViolation {
-  readonly kind: string;
-  readonly value: number;
-  readonly limit: number;
-  readonly text: string;
-  readonly numerator: string;
-  readonly denominator: string;
-}
-
 export type BloodBridgeErrorCode =
   | "load_failed"
   | "runtime_registration_failed"
@@ -145,6 +136,7 @@ export type BloodBridgeErrorCode =
   | "invalid_response";
 
 export class BloodBridgeError extends Error {
+  readonly _tag = "BloodBridgeError" as const;
   readonly code: BloodBridgeErrorCode;
 
   constructor(
@@ -274,31 +266,79 @@ function bloodErrorName(code: bigint): string {
   }
 }
 
-const bloodRiskViolationSchema = S.Struct({
-  kind: S.Literals([
-    "live-disabled",
-    "capital-below-min",
-    "drawdown-exceeds-max",
-    "start-of-day-not-positive",
-    "daily-loss-exceeds-max",
-    "trades-today-exceeds-max",
-    "position-size-exceeds-max",
-    "notional-size-exceeds-max",
-    "minimum-orderable-exceeds-max",
-    "throughput-trades-exceeds-max",
-    "fee-share-exceeds-max",
-    "symbol-not-allowed",
-    "product-type-unknown",
-    "product-type-not-allowed",
-    "leverage-exceeds-max",
-    "arithmetic-failed",
-  ]),
-  value: S.Number,
-  limit: S.Number,
-  text: S.String,
-  numerator: S.String,
-  denominator: S.String,
-});
+export const bloodRiskViolationSchema = S.Union([
+  S.Struct({ kind: S.Literal("live_disabled") }),
+  S.Struct({
+    kind: S.Literal("capital_below_min"),
+    value: S.Number,
+    limit: S.Number,
+  }),
+  S.Struct({
+    kind: S.Literal("drawdown_exceeds_max"),
+    numerator: S.String,
+    denominator: S.String,
+    limit: S.Number,
+  }),
+  S.Struct({
+    kind: S.Literal("start_of_day_not_positive"),
+    value: S.Number,
+  }),
+  S.Struct({
+    kind: S.Literal("daily_loss_exceeds_max"),
+    numerator: S.String,
+    denominator: S.String,
+    limit: S.Number,
+  }),
+  S.Struct({
+    kind: S.Literal("trades_today_exceeds_max"),
+    value: S.Number,
+    limit: S.Number,
+  }),
+  S.Struct({
+    kind: S.Literal("position_size_exceeds_max"),
+    value: S.Number,
+    limit: S.Number,
+  }),
+  S.Struct({
+    kind: S.Literal("notional_size_exceeds_max"),
+    value: S.Number,
+    limit: S.Number,
+  }),
+  S.Struct({
+    kind: S.Literal("minimum_orderable_exceeds_max"),
+    value: S.Number,
+    limit: S.Number,
+  }),
+  S.Struct({
+    kind: S.Literal("throughput_trades_exceeds_max"),
+    value: S.Number,
+    limit: S.Number,
+  }),
+  S.Struct({
+    kind: S.Literal("fee_share_exceeds_max"),
+    value: S.Number,
+    limit: S.Number,
+  }),
+  S.Struct({
+    kind: S.Literal("symbol_not_allowed"),
+    symbol: S.String,
+  }),
+  S.Struct({ kind: S.Literal("product_type_unknown") }),
+  S.Struct({
+    kind: S.Literal("product_type_not_allowed"),
+    product_type: S.String,
+  }),
+  S.Struct({
+    kind: S.Literal("leverage_exceeds_max"),
+    value: S.Number,
+    limit: S.Number,
+  }),
+  S.Struct({ kind: S.Literal("arithmetic_failed") }),
+]);
+
+export type BloodRiskViolation = typeof bloodRiskViolationSchema.Type;
+export type BloodRiskViolationKind = BloodRiskViolation["kind"];
+
 const bloodRiskViolationsSchema = S.Array(bloodRiskViolationSchema);
 
 export class BloodBridge {
@@ -754,7 +794,7 @@ export class BloodBridge {
             "Blood risk evaluation output exceeds the bridge safety bound",
           );
         }
-        capacity *= 4;
+        capacity = Math.min(maxCapacity, capacity * 4);
         continue;
       }
       if (written < 0n) {
@@ -784,7 +824,9 @@ export class BloodBridge {
           cause,
         );
       }
-      const parsed = S.decodeUnknownOption(bloodRiskViolationsSchema)(decoded);
+      const parsed = S.decodeUnknownOption(bloodRiskViolationsSchema)(decoded, {
+        onExcessProperty: "error",
+      });
       if (Option.isNone(parsed)) {
         throw this.poison(
           "invalid_response",

@@ -4,8 +4,14 @@ import {
   defaultRiskLimits,
   makeRiskGuard,
   type RiskContext,
+  type RiskGuardFailure,
 } from "./guards.js";
 import { money } from "../utils/money.js";
+
+function riskViolations(error: RiskGuardFailure): readonly string[] {
+  if (error._tag === "RiskError") return error.violations;
+  throw error;
+}
 
 function baseContext(overrides: Partial<RiskContext> = {}): RiskContext {
   return {
@@ -37,7 +43,7 @@ describe("makeRiskGuard", () => {
       guard.check(baseContext({ isLive: true })).pipe(Effect.flip),
     );
     expect(
-      error.violations.some((v) => v.includes("live trading is disabled")),
+      riskViolations(error).some((v) => v.includes("live trading is disabled")),
     ).toBe(true);
   });
 
@@ -46,7 +52,7 @@ describe("makeRiskGuard", () => {
     const error = await Effect.runPromise(
       guard.check(baseContext({ isLive: true, capital: 50 })).pipe(Effect.flip),
     );
-    expect(error.violations.some((v) => v.includes("capital"))).toBe(true);
+    expect(riskViolations(error).some((v) => v.includes("capital"))).toBe(true);
   });
 
   it("blocks when drawdown exceeds the max", async () => {
@@ -58,7 +64,9 @@ describe("makeRiskGuard", () => {
         )
         .pipe(Effect.flip),
     );
-    expect(error.violations.some((v) => v.includes("drawdown"))).toBe(true);
+    expect(riskViolations(error).some((v) => v.includes("drawdown"))).toBe(
+      true,
+    );
   });
 
   it("blocks when daily loss exceeds the max", async () => {
@@ -74,7 +82,9 @@ describe("makeRiskGuard", () => {
         )
         .pipe(Effect.flip),
     );
-    expect(error.violations.some((v) => v.includes("daily loss"))).toBe(true);
+    expect(riskViolations(error).some((v) => v.includes("daily loss"))).toBe(
+      true,
+    );
   });
 
   // PR #490 re-review finding 13: the inclusive 2% boundary in exact
@@ -97,7 +107,9 @@ describe("makeRiskGuard", () => {
       const error = await Effect.runPromise(
         guard.check(at113(pnl)).pipe(Effect.flip),
       );
-      expect(error.violations.some((v) => v.includes("daily loss"))).toBe(true);
+      expect(riskViolations(error).some((v) => v.includes("daily loss"))).toBe(
+        true,
+      );
     }
     // Same boundary via the Decimal ledger fields the flow engine passes.
     const error = await Effect.runPromise(
@@ -109,7 +121,9 @@ describe("makeRiskGuard", () => {
         })
         .pipe(Effect.flip),
     );
-    expect(error.violations.some((v) => v.includes("daily loss"))).toBe(true);
+    expect(riskViolations(error).some((v) => v.includes("daily loss"))).toBe(
+      true,
+    );
   });
 
   // Zero-limit tolerance: a clean account (0 PnL) at limit 0 passes; any
@@ -139,7 +153,9 @@ describe("makeRiskGuard", () => {
         )
         .pipe(Effect.flip),
     );
-    expect(error.violations.some((v) => v.includes("daily loss"))).toBe(true);
+    expect(riskViolations(error).some((v) => v.includes("daily loss"))).toBe(
+      true,
+    );
   });
 
   it("blocks when position size exceeds the max", async () => {
@@ -149,7 +165,7 @@ describe("makeRiskGuard", () => {
         .check(baseContext({ isLive: true, positionValue: 2_000 }))
         .pipe(Effect.flip),
     );
-    expect(error.violations.some((v) => v.includes("position size"))).toBe(
+    expect(riskViolations(error).some((v) => v.includes("position size"))).toBe(
       true,
     );
   });
@@ -161,7 +177,9 @@ describe("makeRiskGuard", () => {
         .check(baseContext({ isLive: true, tradesTodayCount: 10 }))
         .pipe(Effect.flip),
     );
-    expect(error.violations.some((v) => v.includes("trades today"))).toBe(true);
+    expect(riskViolations(error).some((v) => v.includes("trades today"))).toBe(
+      true,
+    );
   });
 
   it("blocks symbols not in the allowed list", async () => {
@@ -172,7 +190,9 @@ describe("makeRiskGuard", () => {
     const error = await Effect.runPromise(
       guard.check(baseContext({ isLive: true })).pipe(Effect.flip),
     );
-    expect(error.violations.some((v) => v.includes("allowed list"))).toBe(true);
+    expect(riskViolations(error).some((v) => v.includes("allowed list"))).toBe(
+      true,
+    );
   });
 
   it("aggregates multiple violations", async () => {
@@ -189,7 +209,7 @@ describe("makeRiskGuard", () => {
         )
         .pipe(Effect.flip),
     );
-    expect(error.violations.length).toBeGreaterThanOrEqual(3);
+    expect(riskViolations(error).length).toBeGreaterThanOrEqual(3);
   });
 
   it("blocks leverage above the maximum", async () => {
@@ -202,7 +222,9 @@ describe("makeRiskGuard", () => {
         .check(baseContext({ isLive: true, leverage: 10 }))
         .pipe(Effect.flip),
     );
-    expect(error.violations.some((v) => v.includes("leverage"))).toBe(true);
+    expect(riskViolations(error).some((v) => v.includes("leverage"))).toBe(
+      true,
+    );
   });
 
   it("blocks disallowed futures product types", async () => {
@@ -220,7 +242,9 @@ describe("makeRiskGuard", () => {
         )
         .pipe(Effect.flip),
     );
-    expect(error.violations.some((v) => v.includes("product type"))).toBe(true);
+    expect(riskViolations(error).some((v) => v.includes("product type"))).toBe(
+      true,
+    );
   });
 
   it("blocks when the minimum orderable position exceeds the cap even at leverage", async () => {
@@ -240,7 +264,9 @@ describe("makeRiskGuard", () => {
         .pipe(Effect.flip),
     );
     expect(
-      error.violations.some((v) => v.includes("minimum orderable position")),
+      riskViolations(error).some((v) =>
+        v.includes("minimum orderable position"),
+      ),
     ).toBe(true);
   });
 
@@ -297,7 +323,7 @@ describe("makeRiskGuard", () => {
         )
         .pipe(Effect.flip),
     );
-    expect(error.violations.some((v) => v.includes("notional size"))).toBe(
+    expect(riskViolations(error).some((v) => v.includes("notional size"))).toBe(
       true,
     );
   });
@@ -329,7 +355,9 @@ describe("makeRiskGuard", () => {
         )
         .pipe(Effect.flip),
     );
-    expect(overLimit.violations.some((v) => v.includes("drawdown"))).toBe(true);
+    expect(riskViolations(overLimit).some((v) => v.includes("drawdown"))).toBe(
+      true,
+    );
   });
 
   // Daily loss uses `>=` (unlike drawdown/position-size above): the circuit
@@ -349,7 +377,9 @@ describe("makeRiskGuard", () => {
         )
         .pipe(Effect.flip),
     );
-    expect(atLimit.violations.some((v) => v.includes("daily loss"))).toBe(true);
+    expect(riskViolations(atLimit).some((v) => v.includes("daily loss"))).toBe(
+      true,
+    );
     const overLimit = await Effect.runPromise(
       guard
         .check(
@@ -362,9 +392,9 @@ describe("makeRiskGuard", () => {
         )
         .pipe(Effect.flip),
     );
-    expect(overLimit.violations.some((v) => v.includes("daily loss"))).toBe(
-      true,
-    );
+    expect(
+      riskViolations(overLimit).some((v) => v.includes("daily loss")),
+    ).toBe(true);
   });
 
   it("allows position size exactly at the cap and blocks just over", async () => {
@@ -390,9 +420,9 @@ describe("makeRiskGuard", () => {
         )
         .pipe(Effect.flip),
     );
-    expect(overLimit.violations.some((v) => v.includes("position size"))).toBe(
-      true,
-    );
+    expect(
+      riskViolations(overLimit).some((v) => v.includes("position size")),
+    ).toBe(true);
   });
 
   it("allows a minimum orderable floor exactly at the cap and blocks just over", async () => {
@@ -419,7 +449,7 @@ describe("makeRiskGuard", () => {
         .pipe(Effect.flip),
     );
     expect(
-      overLimit.violations.some((v) =>
+      riskViolations(overLimit).some((v) =>
         v.includes("minimum orderable position"),
       ),
     ).toBe(true);
@@ -433,7 +463,7 @@ describe("makeRiskGuard", () => {
         .pipe(Effect.flip),
     );
     expect(
-      error.violations.some((v) => v.includes("product type unknown")),
+      riskViolations(error).some((v) => v.includes("product type unknown")),
     ).toBe(true);
   });
 
@@ -452,7 +482,7 @@ describe("makeRiskGuard", () => {
           .pipe(Effect.flip),
       );
       expect(
-        error.violations.some((v) => v.includes("start-of-day capital")),
+        riskViolations(error).some((v) => v.includes("start-of-day capital")),
       ).toBe(true);
     }
   });
@@ -466,7 +496,7 @@ describe("makeRiskGuard", () => {
       guard.check(baseContext({ tradesInWindowCount: 99 })).pipe(Effect.flip),
     );
     expect(
-      error.violations.some((v) => v.includes("throughput 99 trades")),
+      riskViolations(error).some((v) => v.includes("throughput 99 trades")),
     ).toBe(true);
   });
 
@@ -480,7 +510,9 @@ describe("makeRiskGuard", () => {
         .check(baseContext({ windowGrossPnl: 40, windowFeesPaid: 60 }))
         .pipe(Effect.flip),
     );
-    expect(error.violations.some((v) => v.includes("fee share"))).toBe(true);
+    expect(riskViolations(error).some((v) => v.includes("fee share"))).toBe(
+      true,
+    );
   });
 
   it("passes healthy flow and leaves the gate off when unset", async () => {

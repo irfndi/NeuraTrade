@@ -1,6 +1,10 @@
 import { describe, expect, it } from "bun:test";
-import { Effect } from "effect";
-import { BloodBridge, BloodBridgeError } from "../../src/blood/bridge.js";
+import { Effect, Option, Schema as S } from "effect";
+import {
+  BloodBridge,
+  BloodBridgeError,
+  bloodRiskViolationSchema,
+} from "../../src/blood/bridge.js";
 import { calculateSmaThroughBlood } from "../../src/blood/indicators.js";
 import { evaluateRiskThroughBlood } from "../../src/blood/risk-guard.js";
 import {
@@ -255,24 +259,64 @@ describe("Blood bridge integration", () => {
     );
 
     expect(violations.map((violation) => violation.kind)).toEqual([
-      "live-disabled",
-      "capital-below-min",
-      "drawdown-exceeds-max",
-      "daily-loss-exceeds-max",
-      "trades-today-exceeds-max",
-      "position-size-exceeds-max",
-      "notional-size-exceeds-max",
-      "minimum-orderable-exceeds-max",
-      "throughput-trades-exceeds-max",
-      "fee-share-exceeds-max",
-      "product-type-not-allowed",
-      "leverage-exceeds-max",
+      "live_disabled",
+      "capital_below_min",
+      "drawdown_exceeds_max",
+      "daily_loss_exceeds_max",
+      "trades_today_exceeds_max",
+      "position_size_exceeds_max",
+      "notional_size_exceeds_max",
+      "minimum_orderable_exceeds_max",
+      "throughput_trades_exceeds_max",
+      "fee_share_exceeds_max",
+      "product_type_not_allowed",
+      "leverage_exceeds_max",
     ]);
     expect(violations[3]).toMatchObject({
-      kind: "daily-loss-exceeds-max",
+      kind: "daily_loss_exceeds_max",
       numerator: "2.26",
       denominator: "113",
     });
+    expect(
+      violations.map((violation) => Object.keys(violation).sort()),
+    ).toEqual([
+      ["kind"],
+      ["kind", "limit", "value"],
+      ["denominator", "kind", "limit", "numerator"],
+      ["denominator", "kind", "limit", "numerator"],
+      ["kind", "limit", "value"],
+      ["kind", "limit", "value"],
+      ["kind", "limit", "value"],
+      ["kind", "limit", "value"],
+      ["kind", "limit", "value"],
+      ["kind", "limit", "value"],
+      ["kind", "product_type"],
+      ["kind", "limit", "value"],
+    ]);
+    expect(
+      Option.isSome(
+        S.decodeUnknownOption(bloodRiskViolationSchema)(
+          { kind: "live_disabled" },
+          { onExcessProperty: "error" },
+        ),
+      ),
+    ).toBe(true);
+    expect(
+      Option.isSome(
+        S.decodeUnknownOption(bloodRiskViolationSchema)(
+          { kind: "live_disabled", value: 0 },
+          { onExcessProperty: "error" },
+        ),
+      ),
+    ).toBe(false);
+    expect(
+      Option.isSome(
+        S.decodeUnknownOption(bloodRiskViolationSchema)(
+          { kind: "capital_below_min", value: 1 },
+          { onExcessProperty: "error" },
+        ),
+      ),
+    ).toBe(false);
   });
 
   it("does not approve a guard check when risk input cannot cross the bridge", async () => {
@@ -291,14 +335,14 @@ describe("Blood bridge integration", () => {
       productType: "USDT-FUTURES",
     };
 
-    await expect(
-      Effect.runPromise(
-        Effect.gen(function* () {
-          yield* guard.check(context);
-          approved = true;
-        }),
-      ),
-    ).rejects.toBeInstanceOf(BloodBridgeError);
+    const failure = await Effect.runPromise(
+      Effect.gen(function* () {
+        yield* guard.check(context);
+        approved = true;
+      }).pipe(Effect.flip),
+    );
+    expect(failure).toBeInstanceOf(BloodBridgeError);
+    expect(failure._tag).toBe("BloodBridgeError");
     expect(approved).toBe(false);
   });
 
