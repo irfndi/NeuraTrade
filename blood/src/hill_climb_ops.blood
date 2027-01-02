@@ -477,20 +477,41 @@ priv fn snapshot_unavailable(message: str) -> neuratrade.hill_climb_runner.HillC
     }
 }
 
-/// Pins the run's dataset from the local, read-only dataset manifest the
-/// operator placed under the home directory. A missing or malformed manifest
-/// fails closed as `snapshot_unavailable`.
+/// Pins the run's dataset from the local, read-only bar data the operator
+/// placed under the home directory: symbols and bars are canonically ordered,
+/// timestamps validated and the exact normalized inputs (including historical
+/// funding) hashed into the persisted provenance. Missing, malformed or short
+/// data fails closed as `snapshot_unavailable`; conflicting duplicate data
+/// fails as `provenance_mismatch`.
 priv fn load_dataset(home: str, connection_id: str, profile_id: str) -> Result<neuratrade.hill_climb_runner.DatasetProvenance, neuratrade.hill_climb_runner.HillClimbError> needs { neuratrade.hill_climb_runner.RunnerPorts } {
     let path = dataset_path(home, connection_id, profile_id)
     let text = match neuratrade.hill_climb_runner.RunnerPorts.read_text(path.clone()) {
         .Ok(.Some(text)) => text,
-        .Ok(.None) => return .Err(snapshot_unavailable("pinned dataset manifest $path is unavailable")),
+        .Ok(.None) => return .Err(snapshot_unavailable("pinned dataset $path is unavailable")),
         .Err(e) => return .Err(neuratrade.hill_climb_runner.storage_io_failure(e.message)),
     }
-    match try std.json.decode<neuratrade.hill_climb_runner.DatasetProvenance>(text) {
-        .Ok(dataset) => .Ok(dataset),
-        .Err(_) => .Err(snapshot_unavailable("pinned dataset manifest $path is malformed")),
+    let pin = match neuratrade.hill_climb_evidence.pin_dataset(text) {
+        .Ok(pin) => pin,
+        .Err(.SnapshotUnavailable { message }) => return .Err(snapshot_unavailable(message)),
+        .Err(.ProvenanceMismatch { message }) => return .Err(neuratrade.hill_climb_runner.provenance_mismatch(message)),
     }
+    let counts: Vec<neuratrade.hill_climb_runner.SymbolBarCount> = Vec.new()
+    for entry in pin.bar_counts {
+        counts.push(neuratrade.hill_climb_runner.SymbolBarCount {
+            symbol: entry.symbol.clone(),
+            bars: entry.bars,
+        })
+    }
+    .Ok(neuratrade.hill_climb_runner.DatasetProvenance {
+        venue: pin.venue,
+        source_timeframe: pin.source_timeframe,
+        panel_timeframe: pin.panel_timeframe,
+        symbols: pin.symbols,
+        first_bar_ms: pin.first_bar_ms,
+        last_bar_ms: pin.last_bar_ms,
+        bar_count_by_symbol: counts,
+        content_hash: pin.content_hash,
+    })
 }
 
 // ---------------------------------------------------------------------------

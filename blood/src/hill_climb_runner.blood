@@ -525,6 +525,33 @@ pub fn validate_provenance(p: DatasetProvenance) -> Result<(), HillClimbError> {
     .Ok(())
 }
 
+priv fn provenance_to_pin(p: DatasetProvenance) -> neuratrade.hill_climb_evidence.DatasetPin {
+    let counts: Vec<neuratrade.hill_climb_evidence.SymbolBars> = Vec.new()
+    for entry in p.bar_count_by_symbol {
+        counts.push(neuratrade.hill_climb_evidence.SymbolBars {
+            symbol: entry.symbol.clone(),
+            bars: entry.bars,
+        })
+    }
+    neuratrade.hill_climb_evidence.DatasetPin {
+        venue: p.venue.clone(),
+        source_timeframe: p.source_timeframe.clone(),
+        panel_timeframe: p.panel_timeframe.clone(),
+        symbols: p.symbols.clone(),
+        first_bar_ms: p.first_bar_ms,
+        last_bar_ms: p.last_bar_ms,
+        bar_counts: counts,
+        content_hash: p.content_hash.clone(),
+    }
+}
+
+/// Two dataset pins are compatible only when every provenance field and the
+/// content hash match. An incompatible pin cannot reuse an incumbent score or
+/// resume a run.
+pub fn dataset_pins_compatible(left: DatasetProvenance, right: DatasetProvenance) -> bool {
+    neuratrade.hill_climb_evidence.pins_compatible(provenance_to_pin(left), provenance_to_pin(right))
+}
+
 pub fn validate_start_request(req: HillClimbStartRequest, limits: OperatorLimits, profile_exists: bool) -> Result<(), HillClimbError> {
     if req.connection_id.is_empty() {
         return .Err(invalid_request("connection_id", "connection_id must be nonempty"))
@@ -907,6 +934,15 @@ pub fn start_run(root: str, request: HillClimbStartRequest, dataset: DatasetProv
         },
         .None => (),
     }
+    match load_champion(root)? {
+        .Some(champion) => {
+            if champion.connection_id == request.connection_id && champion.profile_id == request.profile_id
+                && champion.pins_hash != dataset.content_hash {
+                return .Err(provenance_mismatch("pinned dataset is incompatible with the retained incumbent"))
+            }
+        },
+        .None => (),
+    }
     let seed = match request.seed {
         .Some(value) => value,
         .None => match RunnerPorts.random_u64() {
@@ -925,6 +961,24 @@ pub fn start_run(root: str, request: HillClimbStartRequest, dataset: DatasetProv
     write_index_cas(root, next_index, raw_index)?
     let now = RunnerPorts.now_ms()
     .Ok(HillClimbStartResult { run: snapshot(run, now), seed: seed, dataset: dataset.clone() })
+}
+
+/// Resumes a paused run only when the supplied pin matches the run's pinned
+/// dataset. An incompatible pin is a provenance mismatch and cannot resume.
+pub fn resume_run(root: str, run_id: str, dataset: DatasetProvenance, authority: Authority, now_ms: u64) -> Result<HillClimbStatusResult, HillClimbError> needs { RunnerPorts } {
+    if !authority.authorized {
+        return .Err(unauthorized("caller is not authorized for this profile"))
+    }
+    let .Some(loaded) = load_run(root, run_id)? else {
+        return .Err(run_not_found(run_id))
+    }
+    let run = loaded
+    if !dataset_pins_compatible(run.dataset, dataset) {
+        return .Err(provenance_mismatch("pinned dataset does not match the suspended run"))
+    }
+    resume_run_state(mut run, now_ms)?
+    save_run(root, run)?
+    .Ok(snapshot(run, now_ms))
 }
 
 pub fn status_run(root: str, request: HillClimbStatusRequest, authority: Authority) -> Result<HillClimbStatusResult, HillClimbError> needs { RunnerPorts } {
@@ -1173,4 +1227,175 @@ pub fn commit_claim(root: str, before: neuratrade.config_schema.ProfileConfig, a
         .Ok(.Conflict) => .Err(revision_conflict("claimed.json changed concurrently; retry with the current claim")),
         .Err(e) => .Err(storage_io_failure(e.message)),
     }
+}
+
+// ---------------------------------------------------------------------------
+// Holdout attempt persistence (atomic, keyed by strategy content + snapshot)
+// ---------------------------------------------------------------------------
+
+@derive(std.Json)
+pub struct HoldoutAttempt {
+    pub key: str,
+    pub strategy_hash: str,
+    pub snapshot_hash: str,
+    pub verdict: Option<neuratrade.hill_climb_evidence.HoldoutVerdict> = .None,
+}
+
+pub fn holdout_store_path(root: str, key: str) -> str {
+    "${root}/holdout/${key}.json"
+}
+
+pub fn load_holdout_attempt(root: str, key: str) -> Result<Option<HoldoutAttempt>, HillClimbError> needs { RunnerPorts } {
+    let path = holdout_store_path(root, key)
+    let text = match RunnerPorts.read_text(path) {
+        .Ok(.Some(text)) => text,
+        .Ok(.None) => return .Ok(.None),
+        .Err(e) => return .Err(storage_io_failure(e.message)),
+    }
+    let record = decode_json<HoldoutAttempt>(text)?
+    .Ok(.Some(record))
+}
+
+/// Atomically consumes the single holdout attempt for this strategy content
+/// and snapshot identity. The first caller gets `Evaluate`; any later caller
+/// (including after a resume) reads a committed verdict or gets `Inconclusive`
+/// for an attempt consumed without a committed verdict.
+pub fn consume_holdout_attempt(root: str, strategy_hash: str, snapshot_hash: str) -> Result<neuratrade.hill_climb_evidence.HoldoutStep, HillClimbError> needs { RunnerPorts } {
+    let key = neuratrade.hill_climb_evidence.holdout_attempt_key(strategy_hash.clone(), snapshot_hash.clone())
+    let path = holdout_store_path(root, key.clone())
+    match RunnerPorts.ensure_dir("${root}/holdout") {
+        .Ok(()) => (),
+        .Err(e) => return .Err(storage_io_failure(e.message)),
+    }
+    match load_holdout_attempt(root, key.clone())? {
+        .Some(attempt) => {
+            let state: neuratrade.hill_climb_evidence.HoldoutState = match attempt.verdict {
+                .Some(verdict) => .Committed { verdict: verdict },
+                .None => .Consumed,
+            }
+            .Ok(neuratrade.hill_climb_evidence.holdout_step(state))
+        },
+        .None => {
+            let record = HoldoutAttempt {
+                key: key.clone(),
+                strategy_hash: strategy_hash.clone(),
+                snapshot_hash: snapshot_hash.clone(),
+                verdict: .None,
+            }
+            match RunnerPorts.compare_replace(path, .None, std.json.encode(record)) {
+                .Ok(.Applied) => .Ok(neuratrade.hill_climb_evidence.HoldoutStep.Evaluate),
+                .Ok(.Conflict) => {
+                    let .Some(attempt) = load_holdout_attempt(root, key)? else {
+                        return .Err(revision_conflict("holdout attempt changed concurrently"))
+                    }
+                    let state: neuratrade.hill_climb_evidence.HoldoutState = match attempt.verdict {
+                        .Some(verdict) => .Committed { verdict: verdict },
+                        .None => .Consumed,
+                    }
+                    .Ok(neuratrade.hill_climb_evidence.holdout_step(state))
+                },
+                .Err(e) => .Err(storage_io_failure(e.message)),
+            }
+        },
+    }
+}
+
+/// Commits the single holdout verdict for a consumed attempt. A second
+/// committed verdict for the same key is rejected.
+pub fn commit_holdout_verdict(root: str, strategy_hash: str, snapshot_hash: str, verdict: neuratrade.hill_climb_evidence.HoldoutVerdict) -> Result<(), HillClimbError> needs { RunnerPorts } {
+    let key = neuratrade.hill_climb_evidence.holdout_attempt_key(strategy_hash.clone(), snapshot_hash.clone())
+    let path = holdout_store_path(root, key.clone())
+    let raw = match RunnerPorts.read_text(path.clone()) {
+        .Ok(.Some(text)) => text,
+        .Ok(.None) => return .Err(invalid_request("holdout", "holdout attempt was not consumed")),
+        .Err(e) => return .Err(storage_io_failure(e.message)),
+    }
+    let attempt = decode_json<HoldoutAttempt>(raw.clone())?
+    if attempt.verdict is .Some(_) {
+        return .Err(run_conflict(.None, "holdout verdict is already committed"))
+    }
+    let next = HoldoutAttempt {
+        key: key.clone(),
+        strategy_hash: attempt.strategy_hash.clone(),
+        snapshot_hash: attempt.snapshot_hash.clone(),
+        verdict: .Some(verdict),
+    }
+    match RunnerPorts.compare_replace(path, .Some(raw), std.json.encode(next)) {
+        .Ok(.Applied) => .Ok(()),
+        .Ok(.Conflict) => .Err(revision_conflict("holdout attempt changed concurrently")),
+        .Err(e) => .Err(storage_io_failure(e.message)),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Phase progression and claim gating (ledger.jsonl)
+// ---------------------------------------------------------------------------
+
+@derive(Copy, Eq, std.Json)
+@std.Json(rename_all: "snake_case")
+pub enum PhaseOutcome {
+    Passed,
+    Failed,
+    Inconclusive,
+}
+
+/// Appends one phase verdict for a candidate to ledger.jsonl and moves the
+/// run's current phase. A failed phase rejects the candidate.
+pub fn record_phase_verdict(root: str, run: RunRecord, candidate_id: str, phase: Phase, outcome: PhaseOutcome, cost_compute_ms: u64, now_ms: u64) -> Result<RunRecord, HillClimbError> needs { RunnerPorts } {
+    if run.state.is_terminal() {
+        return .Err(invalid_request("state", "terminal run cannot record phase verdicts"))
+    }
+    let verdict = match outcome {
+        .Passed => CandidateVerdict.Kept,
+        .Failed => CandidateVerdict.Rejected,
+        .Inconclusive => CandidateVerdict.Inconclusive,
+    }
+    append_ledger(root, LedgerRecord {
+        run_id: run.run_id.clone(),
+        connection_id: run.connection_id.clone(),
+        profile_id: run.profile_id.clone(),
+        candidate_id: candidate_id.clone(),
+        phase: phase,
+        verdict: verdict,
+        pins_hash: run.dataset.content_hash.clone(),
+        cost_compute_ms: cost_compute_ms,
+        stop_reason: .None,
+    })?
+    let next = run.clone()
+    settle(mut next, now_ms)
+    next.phase = .Some(phase)
+    if outcome == .Failed {
+        next.stop_reason = .Some(.EvidenceRejected)
+    }
+    save_run(root, next)?
+    .Ok(next)
+}
+
+/// Records the pinned phase verdicts for a candidate and completes the run.
+/// A claim requires every `ClaimEvidence` witness derived from the phase
+/// outcomes; an incomplete witness set blocks the claim and budget exhaustion
+/// never becomes an implicit claim.
+pub fn publish_with_phases(root: str, run: RunRecord, now_ms: u64, candidate_id: str, incumbent_ref: str, claim_ref: Option<str>, outcomes: neuratrade.hill_climb_evidence.PhaseOutcomes, cost_compute_ms: u64) -> Result<PublishOutcome, HillClimbError> needs { RunnerPorts } {
+    let evidence = neuratrade.hill_climb_evidence.claim_evidence_from_phases(outcomes)
+    let walk_forward_outcome = match outcomes.walk_forward {
+        .Qualified => PhaseOutcome.Passed,
+        .InsufficientFolds => PhaseOutcome.Inconclusive,
+        .Empty => PhaseOutcome.Inconclusive,
+        _ => PhaseOutcome.Failed,
+    }
+    let holdout_outcome = match outcomes.holdout {
+        .Committed { verdict } => if verdict == .Passed { PhaseOutcome.Passed } else { PhaseOutcome.Failed },
+        _ => PhaseOutcome.Inconclusive,
+    }
+    let deflated_outcome = match outcomes.deflated_sharpe {
+        .Robust => PhaseOutcome.Passed,
+        .NotRobust => PhaseOutcome.Failed,
+        .Invalid => PhaseOutcome.Inconclusive,
+    }
+    let state = record_phase_verdict(root, run, candidate_id.clone(), .WalkForward, walk_forward_outcome, cost_compute_ms, now_ms)?
+    let state = record_phase_verdict(root, state, candidate_id.clone(), .Holdout, holdout_outcome, cost_compute_ms, now_ms)?
+    let state = record_phase_verdict(root, state, candidate_id.clone(), .DeflatedSharpe, deflated_outcome, cost_compute_ms, now_ms)?
+    let outcome = publish_complete(mut state, now_ms, incumbent_ref, .Some(evidence), claim_ref)?
+    save_run(root, state)?
+    .Ok(outcome)
 }

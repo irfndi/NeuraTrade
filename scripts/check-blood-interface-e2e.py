@@ -628,18 +628,52 @@ def main():
         fh.write('id = "aa"\n')
     with open(os.path.join(hc_home, "profiles", "bb.toml"), "w") as fh:
         fh.write('id = "bb"\n')
-    dataset_doc = {
-        "venue": "bitget",
-        "source_timeframe": "15m",
-        "panel_timeframe": "15m",
-        "symbols": ["BTC/USDT:USDT"],
-        "first_bar_ms": 1000,
-        "last_bar_ms": 2000,
-        "bar_count_by_symbol": [{"symbol": "BTC/USDT:USDT", "bars": 10}],
-        "content_hash": "sha256:fixture",
-    }
-    with open(os.path.join(hc_home, "datasets", hc_conn, "aa.json"), "w") as fh:
-        fh.write(json.dumps(dataset_doc))
+    for extra_profile in ("cc", "dd", "ee"):
+        with open(os.path.join(hc_home, "profiles", extra_profile + ".toml"), "w") as fh:
+            fh.write(f'id = "{extra_profile}"\n')
+
+    def hc_bars(count, base):
+        return [
+            {"ts_ms": base + i * 900000, "open": "100.0", "high": "101.0", "low": "99.0", "close": "100.5", "volume": "10.0"}
+            for i in range(count)
+        ]
+
+    def hc_dataset(symbols):
+        return {
+            "venue": "bitget",
+            "source_timeframe": "15m",
+            "panel_timeframe": "15m",
+            "symbols": symbols,
+        }
+
+    # Deliberately unordered symbols and bars: the pin canonicalizes both.
+    dataset_doc = hc_dataset([
+        {"symbol": "ETH/USDT:USDT", "bars": list(reversed(hc_bars(2, 2000)))},
+        {
+            "symbol": "BTC/USDT:USDT",
+            "bars": list(reversed(hc_bars(3, 1000))),
+            "funding": [{"ts_ms": 1500, "rate": "0.0001"}],
+        },
+    ])
+    canonical_doc = hc_dataset([
+        {
+            "symbol": "BTC/USDT:USDT",
+            "bars": hc_bars(3, 1000),
+            "funding": [{"ts_ms": 1500, "rate": "0.0001"}],
+        },
+        {"symbol": "ETH/USDT:USDT", "bars": hc_bars(2, 2000)},
+    ])
+    for profile_name, doc in (("aa", dataset_doc), ("ee", canonical_doc)):
+        with open(os.path.join(hc_home, "datasets", hc_conn, profile_name + ".json"), "w") as fh:
+            fh.write(json.dumps(doc))
+    short_doc = hc_dataset([{"symbol": "BTC/USDT:USDT", "bars": []}])
+    with open(os.path.join(hc_home, "datasets", hc_conn, "cc.json"), "w") as fh:
+        fh.write(json.dumps(short_doc))
+    duplicate_bars = hc_bars(2, 1000)
+    duplicate_bars[1]["ts_ms"] = duplicate_bars[0]["ts_ms"]
+    duplicate_doc = hc_dataset([{"symbol": "BTC/USDT:USDT", "bars": duplicate_bars}])
+    with open(os.path.join(hc_home, "datasets", hc_conn, "dd.json"), "w") as fh:
+        fh.write(json.dumps(duplicate_doc))
     hc_env = dict(os.environ, NEURATRADE_HOME=hc_home)
 
     def hc_cli(cli_args):
@@ -666,8 +700,61 @@ def main():
         and start_run.get("state") == "queued"
         and start_result.get("seed") == 7
         and run_id.startswith("run-")
-        and (start_result.get("dataset") or {}).get("venue") == "bitget",
+        and (start_result.get("dataset") or {}).get("venue") == "bitget"
+        and str((start_result.get("dataset") or {}).get("content_hash", "")).startswith("fnv1a128:")
+        and (start_result.get("dataset") or {}).get("symbols") == ["BTC/USDT:USDT", "ETH/USDT:USDT"]
+        and ((start_result.get("dataset") or {}).get("bar_count_by_symbol") or [{}])[0].get("bars") == 3
+        and ((start_result.get("dataset") or {}).get("bar_count_by_symbol") or [{}, {}])[1].get("bars") == 2,
         f"exit={proc.returncode} shape={shape} result={json.dumps(start_result)[:160]}",
+    )
+
+    # Canonical re-ordering of the same pinned data yields the same content hash.
+    ee_start_args = [
+        "strategy", "hill-climb", "start", "--connection", hc_conn, "--profile", "ee",
+        "--mode", "backtest", "--max-trials", "2", "--max-compute-ms", "100", "--seed", "7", "--json",
+    ]
+    proc = hc_cli(ee_start_args)
+    ee_env = envelope_of(proc)
+    ee_result = ee_env.get("result") or {}
+    ee_run_id = ((ee_result.get("run") or {}).get("run_id")) or ""
+    record(
+        "cli hill-climb canonical ordering pins the same content hash",
+        proc.returncode == 0
+        and ee_env.get("ok") is True
+        and (ee_result.get("dataset") or {}).get("content_hash") == (start_result.get("dataset") or {}).get("content_hash"),
+        f"exit={proc.returncode} hash={(ee_result.get('dataset') or {}).get('content_hash')}",
+    )
+    if ee_run_id:
+        hc_cli(["strategy", "hill-climb", "stop", "--connection", hc_conn, "--profile", "ee", "--run-id", ee_run_id, "--json"])
+
+    # Missing, short or invalid pinned data fails typed before any run is created.
+    proc = hc_cli([
+        "strategy", "hill-climb", "start", "--connection", hc_conn, "--profile", "cc",
+        "--mode", "backtest", "--max-trials", "1", "--max-compute-ms", "100", "--json",
+    ])
+    short_env = envelope_of(proc)
+    short_err = short_env.get("error") or {}
+    record(
+        "cli hill-climb start with short pinned data is typed snapshot_unavailable",
+        proc.returncode == 2
+        and short_env.get("ok") is False
+        and short_err.get("code") == "snapshot_unavailable"
+        and short_err.get("category") == "state",
+        f"exit={proc.returncode} err={json.dumps(short_err)[:160]}",
+    )
+    proc = hc_cli([
+        "strategy", "hill-climb", "start", "--connection", hc_conn, "--profile", "dd",
+        "--mode", "backtest", "--max-trials", "1", "--max-compute-ms", "100", "--json",
+    ])
+    dup_env = envelope_of(proc)
+    dup_err = dup_env.get("error") or {}
+    record(
+        "cli hill-climb start with non-increasing timestamps is typed provenance_mismatch",
+        proc.returncode == 2
+        and dup_env.get("ok") is False
+        and dup_err.get("code") == "provenance_mismatch"
+        and dup_err.get("category") == "state",
+        f"exit={proc.returncode} err={json.dumps(dup_err)[:160]}",
     )
 
     proc = hc_cli(["strategy", "hill-climb", "status", "--connection", hc_conn, "--profile", "aa", "--run-id", run_id, "--json"])

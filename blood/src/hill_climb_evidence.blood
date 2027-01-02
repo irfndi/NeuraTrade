@@ -1,0 +1,470 @@
+/// nt_hill_climb_evidence: pure pinned-evidence decisions for the strategy
+/// hill-climbing harness (docs/specs/strategy-hill-climbing.md section 3).
+/// Canonical dataset pinning and content hashing, chronological walk-forward
+/// folds, at-most-once holdout attempts and deflated-Sharpe diagnostics.
+/// No IO, clocks, randomness or order authority; the runner supplies pinned
+/// data and persists the resulting verdicts.
+namespace neuratrade.hill_climb_evidence
+
+// ---------------------------------------------------------------------------
+// Canonical dataset pin: order symbols and bars, validate timestamps, hash
+// ---------------------------------------------------------------------------
+
+pub enum PinError {
+    SnapshotUnavailable { message: str },
+    ProvenanceMismatch { message: str },
+}
+
+@derive(std.Json)
+pub struct DatasetBar {
+    pub ts_ms: i64,
+    pub open: str,
+    pub high: str,
+    pub low: str,
+    pub close: str,
+    pub volume: str,
+}
+
+@derive(std.Json)
+pub struct DatasetFunding {
+    pub ts_ms: i64,
+    pub rate: str,
+}
+
+@derive(std.Json)
+pub struct DatasetSymbol {
+    pub symbol: str,
+    pub bars: Vec<DatasetBar>,
+    pub funding: Option<Vec<DatasetFunding>> = .None,
+}
+
+@derive(std.Json)
+pub struct DatasetDocument {
+    pub venue: str,
+    pub source_timeframe: str,
+    pub panel_timeframe: str,
+    pub symbols: Vec<DatasetSymbol>,
+}
+
+@derive(std.Json)
+pub struct SymbolBars {
+    pub symbol: str,
+    pub bars: u64,
+}
+
+pub struct DatasetPin {
+    pub venue: str,
+    pub source_timeframe: str,
+    pub panel_timeframe: str,
+    pub symbols: Vec<str>,
+    pub first_bar_ms: i64,
+    pub last_bar_ms: i64,
+    pub bar_counts: Vec<SymbolBars>,
+    pub content_hash: str,
+}
+
+priv fn hex_digit(nibble: u64) -> str {
+    match nibble {
+        0u64 => "0",
+        1u64 => "1",
+        2u64 => "2",
+        3u64 => "3",
+        4u64 => "4",
+        5u64 => "5",
+        6u64 => "6",
+        7u64 => "7",
+        8u64 => "8",
+        9u64 => "9",
+        10u64 => "a",
+        11u64 => "b",
+        12u64 => "c",
+        13u64 => "d",
+        14u64 => "e",
+        _ => "f",
+    }
+}
+
+priv fn hex_u64(value: u64) -> str {
+    let out = ""
+    let i = 16u64
+    while i > 0u64 {
+        i -= 1u64
+        out.push(hex_digit((value >> (i * 4u64)) & 15u64))
+    }
+    out
+}
+
+priv fn fnv1a64(text: str, offset: u64, prime: u64) -> u64 {
+    let h = offset
+    for byte in std.bytes.of_str(text) {
+        h = (h ^ byte.to_u64()).wrapping_mul(prime)
+    }
+    h
+}
+
+/// Deterministic 128-bit content digest (two independent FNV-1a lanes) over
+/// the exact canonical input text. Pure, stable across runs and hosts.
+pub fn hash_content(text: str) -> str {
+    let first = fnv1a64(text, 0xcbf29ce484222325u64, 0x100000001b3u64)
+    let second = fnv1a64(text, 0x84222325cbf29ce4u64, 0x100000001b3u64)
+    "fnv1a128:${hex_u64(first)}${hex_u64(second)}"
+}
+
+priv fn compare_i64(a: i64, b: i64) -> std.Ordering {
+    if a < b { .Less } else if a > b { .Greater } else { .Equal }
+}
+
+priv fn compare_str(a: str, b: str) -> std.Ordering {
+    if a < b { .Less } else if a > b { .Greater } else { .Equal }
+}
+
+/// Parses and pins a raw dataset document: symbols and bars are canonically
+/// ordered, timestamps must be strictly increasing per symbol and every bar
+/// and optional historical funding row enters the content hash. Missing,
+/// malformed or short data fails `SnapshotUnavailable`; duplicate timestamps,
+/// duplicate symbols or unpinned fields fail `ProvenanceMismatch`.
+pub fn pin_dataset(raw: str) -> Result<DatasetPin, PinError> {
+    let doc: DatasetDocument = match try std.json.decode<DatasetDocument>(raw) {
+        .Ok(value) => value,
+        .Err(_) => return .Err(.SnapshotUnavailable { message: "pinned dataset JSON is malformed" }),
+    }
+    if doc.venue.is_empty() || doc.source_timeframe.is_empty() || doc.panel_timeframe.is_empty() {
+        return .Err(.SnapshotUnavailable { message: "pinned dataset requires venue and timeframes" })
+    }
+    if doc.symbols.is_empty() {
+        return .Err(.SnapshotUnavailable { message: "pinned dataset requires at least one symbol" })
+    }
+    let symbols = doc.symbols
+    symbols.sort_by { a, b => compare_str(a.symbol, b.symbol) }
+    let canonical = "hill-climb-dataset/v1\nvenue=${doc.venue}\nsource_timeframe=${doc.source_timeframe}\npanel_timeframe=${doc.panel_timeframe}\n"
+    let out_symbols: Vec<str> = Vec.new()
+    let out_counts: Vec<SymbolBars> = Vec.new()
+    let first_ms: Option<i64> = .None
+    let last_ms: Option<i64> = .None
+    let previous_symbol = ""
+    for item in symbols {
+        let entry = item.clone()
+        let symbol = entry.symbol.clone()
+        if symbol.is_empty() {
+            return .Err(.ProvenanceMismatch { message: "dataset symbol must be nonempty" })
+        }
+        if previous_symbol == symbol {
+            return .Err(.ProvenanceMismatch { message: "dataset symbols must be unique" })
+        }
+        previous_symbol = symbol.clone()
+        if entry.bars.is_empty() {
+            return .Err(.SnapshotUnavailable { message: "dataset symbol $symbol has no bars" })
+        }
+        entry.bars.sort_by { a, b => compare_i64(a.ts_ms, b.ts_ms) }
+        canonical.push("symbol=$symbol\n")
+        let previous_ts = 0i64
+        for i in 0..entry.bars.len() {
+            let bar = entry.bars[i]
+            if i > 0u64 && bar.ts_ms <= previous_ts {
+                return .Err(.ProvenanceMismatch { message: "dataset timestamps must be strictly increasing for $symbol" })
+            }
+            previous_ts = bar.ts_ms
+            if bar.open.is_empty() || bar.high.is_empty() || bar.low.is_empty()
+                || bar.close.is_empty() || bar.volume.is_empty() {
+                return .Err(.ProvenanceMismatch { message: "dataset bar fields must be pinned for $symbol" })
+            }
+            canonical.push("bar=${bar.ts_ms}|${bar.open}|${bar.high}|${bar.low}|${bar.close}|${bar.volume}\n")
+            first_ms = match first_ms {
+                .Some(v) => .Some(if bar.ts_ms < v { bar.ts_ms } else { v }),
+                .None => .Some(bar.ts_ms),
+            }
+            last_ms = match last_ms {
+                .Some(v) => .Some(if bar.ts_ms > v { bar.ts_ms } else { v }),
+                .None => .Some(bar.ts_ms),
+            }
+        }
+        match entry.funding {
+            .Some(entries) => {
+                let rows = entries.clone()
+                rows.sort_by { a, b => compare_i64(a.ts_ms, b.ts_ms) }
+                let previous_funding_ts = 0i64
+                for j in 0..rows.len() {
+                    let row = rows[j]
+                    if j > 0u64 && row.ts_ms <= previous_funding_ts {
+                        return .Err(.ProvenanceMismatch { message: "funding timestamps must be strictly increasing for $symbol" })
+                    }
+                    previous_funding_ts = row.ts_ms
+                    if row.rate.is_empty() {
+                        return .Err(.ProvenanceMismatch { message: "funding rate must be pinned for $symbol" })
+                    }
+                    canonical.push("funding=${row.ts_ms}|${row.rate}\n")
+                }
+            },
+            .None => (),
+        }
+        out_symbols.push(symbol.clone())
+        out_counts.push(SymbolBars { symbol: symbol.clone(), bars: entry.bars.len() })
+    }
+    let .Some(first) = first_ms else {
+        return .Err(.SnapshotUnavailable { message: "pinned dataset has no bars" })
+    }
+    let .Some(last) = last_ms else {
+        return .Err(.SnapshotUnavailable { message: "pinned dataset has no bars" })
+    }
+    .Ok(DatasetPin {
+        venue: doc.venue,
+        source_timeframe: doc.source_timeframe,
+        panel_timeframe: doc.panel_timeframe,
+        symbols: out_symbols,
+        first_bar_ms: first,
+        last_bar_ms: last,
+        bar_counts: out_counts,
+        content_hash: hash_content(canonical),
+    })
+}
+
+/// Two pins are compatible only when every provenance field and the content
+/// hash match. An incompatible pin can reuse neither an incumbent score nor a
+/// suspended run.
+pub fn pins_compatible(a: DatasetPin, b: DatasetPin) -> bool {
+    a.venue == b.venue
+        && a.source_timeframe == b.source_timeframe
+        && a.panel_timeframe == b.panel_timeframe
+        && a.first_bar_ms == b.first_bar_ms
+        && a.last_bar_ms == b.last_bar_ms
+        && a.content_hash == b.content_hash
+        && std.json.encode(a.symbols) == std.json.encode(b.symbols)
+        && std.json.encode(a.bar_counts) == std.json.encode(b.bar_counts)
+}
+
+// ---------------------------------------------------------------------------
+// Walk-forward: chronological folds inside the selection prefix
+// ---------------------------------------------------------------------------
+
+/// Half-open bar ranges `[start, end)` of one chronological fold.
+@derive(Copy, Eq, std.Json)
+pub struct FoldBounds {
+    pub train_start: u64,
+    pub train_end: u64,
+    pub test_start: u64,
+    pub test_end: u64,
+}
+
+@derive(Copy, Eq, std.Json)
+pub struct FoldResult {
+    pub bounds: FoldBounds,
+    pub complete: bool,
+    pub test_net_profit_bp: i64,
+}
+
+@derive(Copy, Eq, std.Json)
+@std.Json(rename_all: "snake_case")
+pub enum WalkForwardVerdict {
+    Qualified,
+    Empty,
+    InvalidFold,
+    InsufficientFolds,
+    NotProfitable,
+}
+
+@derive(Copy, Eq)
+pub struct FoldPick {
+    pub selected: u64,
+    pub test_net_profit_bp: i64,
+}
+
+/// Selects the fold's candidate using training-slice scores only
+/// (equal-distance ties go to the lower index). The test slice is never read
+/// here, so changing test data cannot change the in-fold selection.
+pub fn select_fold_winner(train_scores: [i64]) -> Option<u64> {
+    if train_scores.is_empty() { return .None }
+    let best = 0u64
+    let best_score = train_scores[0]
+    for i in 1u64..train_scores.len() {
+        if train_scores[i] > best_score {
+            best = i
+            best_score = train_scores[i]
+        }
+    }
+    .Some(best)
+}
+
+/// Runs one fold: freeze the candidate selected on its training slice, then
+/// score that exact candidate on the strictly later test slice.
+pub fn run_fold(train_scores: [i64], test_scores: [i64]) -> Option<FoldPick> {
+    if train_scores.len() != test_scores.len() || train_scores.is_empty() { return .None }
+    let .Some(selected) = select_fold_winner(train_scores) else { return .None }
+    .Some(FoldPick { selected: selected, test_net_profit_bp: test_scores[selected] })
+}
+
+/// A complete fold has a nonempty training slice, a strictly later nonempty
+/// test slice and both inside the pinned selection prefix.
+pub fn fold_complete(f: FoldBounds, selection_prefix_bars: u64) -> bool {
+    f.train_end > f.train_start
+        && f.test_start >= f.train_end
+        && f.test_end > f.test_start
+        && f.test_start < selection_prefix_bars
+        && f.test_end <= selection_prefix_bars
+}
+
+/// Requires a pinned positive minimum of complete chronological folds and
+/// strictly more than half of the complete folds' test windows profitable net
+/// of costs. Empty or insufficient folds never qualify.
+pub fn walk_forward_verdict(selection_prefix_bars: u64, min_folds: u64, folds: [FoldResult]) -> WalkForwardVerdict {
+    if min_folds == 0u64 { return .InsufficientFolds }
+    if folds.is_empty() { return .Empty }
+    let complete = 0u64
+    let profitable = 0u64
+    let previous_start = 0u64
+    for i in 0..folds.len() {
+        let fold = folds[i]
+        if !fold_complete(fold.bounds, selection_prefix_bars) { return .InvalidFold }
+        if i > 0u64 && fold.bounds.train_start < previous_start { return .InvalidFold }
+        previous_start = fold.bounds.test_end
+        if fold.complete {
+            complete += 1u64
+            if fold.test_net_profit_bp > 0i64 { profitable += 1u64 }
+        }
+    }
+    if complete < min_folds { return .InsufficientFolds }
+    if profitable * 2u64 > complete { return .Qualified }
+    .NotProfitable
+}
+
+// ---------------------------------------------------------------------------
+// Holdout: atomic single-attempt consumption keyed by strategy + snapshot
+// ---------------------------------------------------------------------------
+
+@derive(Copy, Eq, std.Json)
+@std.Json(rename_all: "snake_case")
+pub enum HoldoutVerdict {
+    Passed,
+    Failed,
+}
+
+@derive(Copy, Eq, std.Json)
+@std.Json(rename_all: "snake_case")
+pub enum HoldoutStep {
+    /// No attempt consumed yet: evaluate the exact finalist once.
+    Evaluate,
+    /// A committed verdict is readable on resume; never re-run.
+    Committed { verdict: HoldoutVerdict },
+    /// Consumed without a committed verdict: inconclusive, cannot re-run.
+    Inconclusive,
+}
+
+@derive(Copy, Eq)
+pub enum HoldoutState {
+    Unconsumed,
+    Consumed,
+    Committed { verdict: HoldoutVerdict },
+}
+
+pub fn holdout_step(state: HoldoutState) -> HoldoutStep {
+    match state {
+        .Unconsumed => .Evaluate,
+        .Consumed => .Inconclusive,
+        .Committed { verdict } => .Committed { verdict: verdict },
+    }
+}
+
+/// Attempt identity: effective strategy content plus holdout snapshot identity,
+/// never a worker or run id, so a resumed run sees the same consumed attempt.
+pub fn holdout_attempt_key(strategy_content_hash: str, snapshot_hash: str) -> str {
+    "holdout-${hash_content("holdout|${strategy_content_hash}|${snapshot_hash}")}"
+}
+
+/// Holdout verdict for the exact finalist: keep guards and claim thresholds
+/// both apply on the holdout range.
+pub fn holdout_verdict(m: neuratrade.hill_climb_core.PhaseMetrics, keep: neuratrade.config_schema.HillClimbBars, claim: neuratrade.config_schema.HillClimbBars) -> HoldoutVerdict {
+    if neuratrade.hill_climb_core.keep_guards_pass(m, keep)
+        && neuratrade.hill_climb_core.claim_bars_pass(m, claim) {
+        return .Passed
+    }
+    .Failed
+}
+
+// ---------------------------------------------------------------------------
+// Deflated Sharpe: pinned confirm cohort over the numerical oracle
+// ---------------------------------------------------------------------------
+
+@derive(std.Json)
+pub struct SharpeDiagnostics {
+    pub observed_sharpe: f64,
+    pub skewness: f64,
+    pub kurtosis: f64,
+    pub n_obs: u64,
+    /// Comparable trial Sharpes for the same pinned confirm cohort, including
+    /// discarded confirms. Effective trials default to this raw count.
+    pub trial_sharpes: Vec<f64>,
+    pub effective_trials: Option<f64> = .None,
+}
+
+@derive(Copy, Eq, std.Json)
+@std.Json(rename_all: "snake_case")
+pub enum DeflatedSharpeVerdict {
+    /// DSR >= 0.95 robust classification.
+    Robust,
+    /// Computed but below the robust bar.
+    NotRobust,
+    /// Missing or invalid diagnostics block a claim.
+    Invalid,
+}
+
+pub fn deflated_sharpe_verdict(diag: Option<SharpeDiagnostics>) -> DeflatedSharpeVerdict {
+    let .Some(d) = diag else { return .Invalid }
+    if d.n_obs < 2u64 { return .Invalid }
+    if !std.f64.is_finite(d.observed_sharpe) || !std.f64.is_finite(d.skewness)
+        || !std.f64.is_finite(d.kurtosis) || d.kurtosis <= 0.0 {
+        return .Invalid
+    }
+    if d.trial_sharpes.is_empty() { return .Invalid }
+    for i in 0..d.trial_sharpes.len() {
+        if !std.f64.is_finite(d.trial_sharpes[i]) { return .Invalid }
+    }
+    let effective: Option<f64> = match d.effective_trials {
+        .Some(v) => .Some(v),
+        .None => .Some(d.trial_sharpes.len().to_f64()),
+    }
+    let observation = neuratrade.deflated_sharpe.SharpeObservation {
+        observed_sharpe: d.observed_sharpe,
+        n_obs: d.n_obs.to_f64(),
+        skewness: d.skewness,
+        kurtosis: d.kurtosis,
+    }
+    match neuratrade.deflated_sharpe.deflated_sharpe(observation, d.trial_sharpes, effective) {
+        .Ok(dsr) => {
+            match neuratrade.deflated_sharpe.classify_deflated_sharpe(dsr) {
+                .Robust => return .Robust,
+                _ => .NotRobust,
+            }
+        },
+        .Err(_) => .Invalid,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Claim evidence assembled from the pinned phase outcomes
+// ---------------------------------------------------------------------------
+
+/// Every phase verdict for one candidate. Only a complete set of true
+/// witnesses yields a claimable `ClaimEvidence`; missing or inconclusive
+/// evidence stays false.
+@derive(Copy, Eq, std.Json)
+@std.Json(rename_all: "snake_case")
+pub struct PhaseOutcomes {
+    pub keep_guards: bool,
+    pub claim_bars: bool,
+    pub walk_forward: WalkForwardVerdict,
+    pub holdout: HoldoutStep,
+    pub deflated_sharpe: DeflatedSharpeVerdict,
+}
+
+pub fn claim_evidence_from_phases(phases: PhaseOutcomes) -> neuratrade.hill_climb_core.ClaimEvidence {
+    let holdout_passed = match phases.holdout {
+        .Committed { verdict } => verdict == .Passed,
+        _ => false,
+    }
+    neuratrade.hill_climb_core.ClaimEvidence {
+        keep_guards: phases.keep_guards,
+        claim_bars: phases.claim_bars,
+        walk_forward: phases.walk_forward == .Qualified,
+        holdout: holdout_passed,
+        deflated_sharpe_robust: phases.deflated_sharpe == .Robust,
+    }
+}

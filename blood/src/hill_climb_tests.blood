@@ -732,6 +732,10 @@ fn runner_provenance() -> neuratrade.hill_climb_runner.DatasetProvenance {
     }
 }
 
+fn runner_dataset_json() -> str {
+    "{\"venue\":\"bitget\",\"source_timeframe\":\"15m\",\"panel_timeframe\":\"15m\",\"symbols\":[{\"symbol\":\"BTC/USDT:USDT\",\"bars\":[{\"ts_ms\":1000,\"open\":\"100.0\",\"high\":\"101.0\",\"low\":\"99.0\",\"close\":\"100.5\",\"volume\":\"10.0\"},{\"ts_ms\":2000,\"open\":\"100.5\",\"high\":\"102.0\",\"low\":\"100.0\",\"close\":\"101.5\",\"volume\":\"11.0\"}],\"funding\":[{\"ts_ms\":1000,\"rate\":\"0.0001\"}]}]}"
+}
+
 fn runner_request(max_trials: u32, max_compute_ms: u64) -> neuratrade.hill_climb_runner.HillClimbStartRequest {
     neuratrade.hill_climb_runner.HillClimbStartRequest {
         connection_id: "bitget-futures-default",
@@ -1229,7 +1233,7 @@ test "hill-climb ops: start, status, stop round-trip, single writer, idempotent 
         std.sys.Fs.make_dir_all("${home}/datasets/${conn}")?
         std.sys.write_text("${home}/profiles/aa.toml", "id = \"aa\"\n")?
         std.sys.write_text("${home}/profiles/bb.toml", "id = \"bb\"\n")?
-        std.sys.write_text(neuratrade.hill_climb_ops.dataset_path(home, conn, profile), std.json.encode(runner_provenance()))?
+        std.sys.write_text(neuratrade.hill_climb_ops.dataset_path(home, conn, profile), runner_dataset_json())?
 
         let start_args = "{\"connection_id\":\"bitget-futures-default\",\"profile_id\":\"aa\",\"mode\":\"backtest\",\"budget\":{\"max_trials\":5,\"max_compute_ms\":1000},\"seed\":7}"
         let started_outcome = neuratrade.hill_climb_ops.execute_ports(home, neuratrade.hill_climb_ops.OP_HILL_CLIMB_START, start_args)
@@ -1389,7 +1393,7 @@ test "hill-climb CLI: parsed start/status/stop drive the runner round-trip" {
         std.sys.Fs.make_dir_all("${home}/profiles")?
         std.sys.Fs.make_dir_all("${home}/datasets/${conn}")?
         std.sys.write_text("${home}/profiles/aa.toml", "id = \"aa\"\n")?
-        std.sys.write_text(neuratrade.hill_climb_ops.dataset_path(home, conn, "aa"), std.json.encode(runner_provenance()))?
+        std.sys.write_text(neuratrade.hill_climb_ops.dataset_path(home, conn, "aa"), runner_dataset_json())?
         let start_args = ["strategy", "hill-climb", "start", "--connection", conn.clone(), "--profile", "aa", "--mode", "backtest", "--max-trials", "3", "--max-compute-ms", "500", "--json"].to_vec()
         let start_raw = cli_raw_args(neuratrade.cli.parse(move start_args)) ?? ""
         let started_outcome = neuratrade.hill_climb_ops.execute_ports(home, neuratrade.hill_climb_ops.OP_HILL_CLIMB_START, start_raw)
@@ -1409,5 +1413,299 @@ test "hill-climb CLI: parsed start/status/stop drive the runner round-trip" {
         let .Some(stop_result) = stopped.result else { assert false; return () }
         assert stop_result.run.state == .Stopped
         assert stop_result.run.stop_reason == .Some(.OperatorStop)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// nt_hill_climb_evidence: pinned dataset, walk-forward, holdout, deflated Sharpe
+// ---------------------------------------------------------------------------
+
+fn two_symbol_dataset(reversed: bool) -> str {
+    let btc = "{\"symbol\":\"BTC/USDT:USDT\",\"bars\":[{\"ts_ms\":1000,\"open\":\"100.0\",\"high\":\"101.0\",\"low\":\"99.0\",\"close\":\"100.5\",\"volume\":\"10.0\"},{\"ts_ms\":2000,\"open\":\"100.5\",\"high\":\"102.0\",\"low\":\"100.0\",\"close\":\"101.5\",\"volume\":\"11.0\"}],\"funding\":[{\"ts_ms\":1500,\"rate\":\"0.0001\"}]}"
+    let eth = "{\"symbol\":\"ETH/USDT:USDT\",\"bars\":[{\"ts_ms\":2000,\"open\":\"2.0\",\"high\":\"2.1\",\"low\":\"1.9\",\"close\":\"2.05\",\"volume\":\"5.0\"},{\"ts_ms\":1000,\"open\":\"1.9\",\"high\":\"2.0\",\"low\":\"1.8\",\"close\":\"2.0\",\"volume\":\"4.0\"}]}"
+    if reversed {
+        "{\"venue\":\"bitget\",\"source_timeframe\":\"15m\",\"panel_timeframe\":\"15m\",\"symbols\":[${eth},${btc}]}"
+    } else {
+        "{\"venue\":\"bitget\",\"source_timeframe\":\"15m\",\"panel_timeframe\":\"15m\",\"symbols\":[${btc},${eth}]}"
+    }
+}
+
+test "evidence: dataset pin canonically orders symbols/bars, hashes funding and fails typed" {
+    let first_decoded = neuratrade.hill_climb_evidence.pin_dataset(two_symbol_dataset(false))
+    assert first_decoded.is_ok()
+    let .Ok(first) = first_decoded else { return () }
+    let .Ok(second) = neuratrade.hill_climb_evidence.pin_dataset(two_symbol_dataset(true)) else { assert false; return () }
+    // Symbols sorted ascending, bars sorted by timestamp, counts and bounds pinned.
+    assert first.symbols.len() == 2u64
+    assert first.symbols[0] == "BTC/USDT:USDT"
+    assert first.symbols[1] == "ETH/USDT:USDT"
+    assert first.bar_counts[0].symbol == "BTC/USDT:USDT"
+    assert first.bar_counts[0].bars == 2u64
+    assert first.first_bar_ms == 1000i64
+    assert first.last_bar_ms == 2000i64
+    assert first.content_hash.starts_with("fnv1a128:")
+    assert first.content_hash == second.content_hash
+    assert neuratrade.hill_climb_evidence.pins_compatible(first, second)
+
+    // Funding used in the pin is part of the content hash.
+    let changed = two_symbol_dataset(false).replace("0.0001", "0.0002")
+    let .Ok(third) = neuratrade.hill_climb_evidence.pin_dataset(changed) else { assert false; return () }
+    assert third.content_hash != first.content_hash
+    assert !neuratrade.hill_climb_evidence.pins_compatible(first, third)
+
+    // Duplicate timestamps fail as provenance mismatch.
+    let duplicate = two_symbol_dataset(false).replace("\"ts_ms\":2000,\"open\":\"100.5\"", "\"ts_ms\":1000,\"open\":\"100.5\"")
+    let dup_result = neuratrade.hill_climb_evidence.pin_dataset(duplicate)
+    assert dup_result is .Err(neuratrade.hill_climb_evidence.PinError.ProvenanceMismatch { .. })
+
+    // Empty bars and malformed data fail as snapshot unavailable.
+    let empty = two_symbol_dataset(false).replace("[{\"ts_ms\":1000,\"open\":\"100.0\",\"high\":\"101.0\",\"low\":\"99.0\",\"close\":\"100.5\",\"volume\":\"10.0\"},{\"ts_ms\":2000,\"open\":\"100.5\",\"high\":\"102.0\",\"low\":\"100.0\",\"close\":\"101.5\",\"volume\":\"11.0\"}]", "[]")
+    let empty_result = neuratrade.hill_climb_evidence.pin_dataset(empty)
+    assert empty_result is .Err(neuratrade.hill_climb_evidence.PinError.SnapshotUnavailable { .. })
+    let malformed_result = neuratrade.hill_climb_evidence.pin_dataset("{ not json")
+    assert malformed_result is .Err(neuratrade.hill_climb_evidence.PinError.SnapshotUnavailable { .. })
+}
+
+fn walk_folds(profit0: i64, profit1: i64, profit2: i64, complete2: bool) -> Vec<neuratrade.hill_climb_evidence.FoldResult> {
+    let out: Vec<neuratrade.hill_climb_evidence.FoldResult> = Vec.new()
+    out.push(neuratrade.hill_climb_evidence.FoldResult { bounds: neuratrade.hill_climb_evidence.FoldBounds { train_start: 0u64, train_end: 10u64, test_start: 10u64, test_end: 20u64 }, complete: true, test_net_profit_bp: profit0 })
+    out.push(neuratrade.hill_climb_evidence.FoldResult { bounds: neuratrade.hill_climb_evidence.FoldBounds { train_start: 20u64, train_end: 30u64, test_start: 30u64, test_end: 40u64 }, complete: true, test_net_profit_bp: profit1 })
+    out.push(neuratrade.hill_climb_evidence.FoldResult { bounds: neuratrade.hill_climb_evidence.FoldBounds { train_start: 40u64, train_end: 50u64, test_start: 50u64, test_end: 60u64 }, complete: complete2, test_net_profit_bp: profit2 })
+    out
+}
+
+test "evidence: walk-forward selects on training only and requires complete, profitable majority folds" {
+    // Changing test-slice scores never changes the selected candidate.
+    let train = [5i64, 9i64, 2i64]
+    let test_a = [3i64, 4i64, 5i64]
+    let test_b = [100i64, -50i64, 7i64]
+    let .Some(pick_a) = neuratrade.hill_climb_evidence.run_fold(train, test_a) else { assert false; return () }
+    let .Some(pick_b) = neuratrade.hill_climb_evidence.run_fold(train, test_b) else { assert false; return () }
+    assert pick_a.selected == 1u64
+    assert pick_b.selected == 1u64
+    assert pick_a.test_net_profit_bp == 4i64
+    assert pick_b.test_net_profit_bp == -50i64
+    // Ties select the lower index.
+    assert neuratrade.hill_climb_evidence.select_fold_winner([7i64, 7i64]) == .Some(0u64)
+    assert neuratrade.hill_climb_evidence.select_fold_winner([1i64, 2i64, 2i64, 1i64]) == .Some(1u64)
+    assert neuratrade.hill_climb_evidence.run_fold([], []) is .None
+
+    let prefix = 60u64
+    // Empty and zero-minimum fold sets never qualify.
+    let empty: Vec<neuratrade.hill_climb_evidence.FoldResult> = Vec.new()
+    assert neuratrade.hill_climb_evidence.walk_forward_verdict(prefix, 3u64, empty) == .Empty
+    assert neuratrade.hill_climb_evidence.walk_forward_verdict(prefix, 0u64, walk_folds(1i64, 1i64, 1i64, true)) == .InsufficientFolds
+    // Fewer complete folds than the pinned minimum.
+    assert neuratrade.hill_climb_evidence.walk_forward_verdict(prefix, 3u64, walk_folds(1i64, 1i64, 1i64, false)) == .InsufficientFolds
+    // Exactly half profitable is not strictly more than half.
+    assert neuratrade.hill_climb_evidence.walk_forward_verdict(prefix, 2u64, walk_folds(1i64, -1i64, 0i64, true)) == .NotProfitable
+    // Two of three profitable windows qualifies for a pinned minimum of two folds.
+    assert neuratrade.hill_climb_evidence.walk_forward_verdict(prefix, 2u64, walk_folds(1i64, -1i64, 2i64, true)) == .Qualified
+    // Test slice overlapping or preceding the training slice is invalid.
+    let overlapping: Vec<neuratrade.hill_climb_evidence.FoldResult> = Vec.new()
+    overlapping.push(neuratrade.hill_climb_evidence.FoldResult { bounds: neuratrade.hill_climb_evidence.FoldBounds { train_start: 0u64, train_end: 10u64, test_start: 9u64, test_end: 20u64 }, complete: true, test_net_profit_bp: 4i64 })
+    assert neuratrade.hill_climb_evidence.walk_forward_verdict(prefix, 1u64, overlapping) == .InvalidFold
+}
+
+test "evidence: holdout consumes one attempt per strategy+snapshot and treats consumed-without-verdict as inconclusive" {
+    let key_a = neuratrade.hill_climb_evidence.holdout_attempt_key("strategy-a", "snapshot-1")
+    let key_b = neuratrade.hill_climb_evidence.holdout_attempt_key("strategy-a", "snapshot-1")
+    let key_other_snapshot = neuratrade.hill_climb_evidence.holdout_attempt_key("strategy-a", "snapshot-2")
+    let key_other_strategy = neuratrade.hill_climb_evidence.holdout_attempt_key("strategy-b", "snapshot-1")
+    assert key_a == key_b
+    assert key_a != key_other_snapshot
+    assert key_a != key_other_strategy
+
+    assert neuratrade.hill_climb_evidence.holdout_step(.Unconsumed) == .Evaluate
+    assert neuratrade.hill_climb_evidence.holdout_step(.Consumed) == .Inconclusive
+    assert neuratrade.hill_climb_evidence.holdout_step(.Committed { verdict: .Passed }) == .Committed { verdict: .Passed }
+
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Random.Fixed, neuratrade.hill_climb_runner.RunnerPorts.Live } {
+        // First writer consumes the single attempt.
+        let first = neuratrade.hill_climb_runner.consume_holdout_attempt("/hold", "strategy-a", "snapshot-1")?
+        assert first == .Evaluate
+        // A resumed run (same strategy content + snapshot, no verdict yet) cannot re-run it.
+        let resumed = neuratrade.hill_climb_runner.consume_holdout_attempt("/hold", "strategy-a", "snapshot-1")?
+        assert resumed == .Inconclusive
+        // A committed verdict is readable on later resumes.
+        neuratrade.hill_climb_runner.commit_holdout_verdict("/hold", "strategy-a", "snapshot-1", .Passed)?
+        let after = neuratrade.hill_climb_runner.consume_holdout_attempt("/hold", "strategy-a", "snapshot-1")?
+        assert after == .Committed { verdict: .Passed }
+        let duplicate_commit = neuratrade.hill_climb_runner.commit_holdout_verdict("/hold", "strategy-a", "snapshot-1", .Failed)
+        assert duplicate_commit.is_err()
+        // A different snapshot has its own independent attempt.
+        let other = neuratrade.hill_climb_runner.consume_holdout_attempt("/hold", "strategy-a", "snapshot-2")?
+        assert other == .Evaluate
+    }
+}
+
+test "evidence: deflated Sharpe requires robust diagnostics and blocks invalid or missing evidence" {
+    let missing: Option<neuratrade.hill_climb_evidence.SharpeDiagnostics> = .None
+    assert neuratrade.hill_climb_evidence.deflated_sharpe_verdict(missing) == .Invalid
+
+    let strong_trials: Vec<f64> = [0.10f64, 0.12, 0.08, 0.15, 0.05, 0.11, 0.09, 0.13, 0.07, 0.14].to_vec()
+    let robust = neuratrade.hill_climb_evidence.deflated_sharpe_verdict(.Some(neuratrade.hill_climb_evidence.SharpeDiagnostics {
+        observed_sharpe: 2.0,
+        skewness: 0.0,
+        kurtosis: 3.0,
+        n_obs: 1_000u64,
+        trial_sharpes: strong_trials.clone(),
+    }))
+    assert robust == .Robust
+
+    let weak = neuratrade.hill_climb_evidence.deflated_sharpe_verdict(.Some(neuratrade.hill_climb_evidence.SharpeDiagnostics {
+        observed_sharpe: 0.05,
+        skewness: 0.0,
+        kurtosis: 3.0,
+        n_obs: 20u64,
+        trial_sharpes: strong_trials.clone(),
+    }))
+    assert weak == .NotRobust
+
+    // Too few observations, non-finite moments, empty or non-finite trial set block the claim.
+    assert neuratrade.hill_climb_evidence.deflated_sharpe_verdict(.Some(neuratrade.hill_climb_evidence.SharpeDiagnostics {
+        observed_sharpe: 2.0, skewness: 0.0, kurtosis: 3.0, n_obs: 1u64, trial_sharpes: strong_trials.clone(),
+    })) == .Invalid
+    let no_trials: Vec<f64> = Vec.new()
+    assert neuratrade.hill_climb_evidence.deflated_sharpe_verdict(.Some(neuratrade.hill_climb_evidence.SharpeDiagnostics {
+        observed_sharpe: 2.0, skewness: 0.0, kurtosis: 3.0, n_obs: 100u64, trial_sharpes: no_trials,
+    })) == .Invalid
+    let bad_obs = 0.0 / 0.0
+    assert neuratrade.hill_climb_evidence.deflated_sharpe_verdict(.Some(neuratrade.hill_climb_evidence.SharpeDiagnostics {
+        observed_sharpe: bad_obs, skewness: 0.0, kurtosis: 3.0, n_obs: 100u64, trial_sharpes: strong_trials.clone(),
+    })) == .Invalid
+}
+
+test "evidence: phase outcomes assemble complete claim evidence and gate claims" {
+    let full = neuratrade.hill_climb_evidence.PhaseOutcomes {
+        keep_guards: true,
+        claim_bars: true,
+        walk_forward: .Qualified,
+        holdout: .Committed { verdict: .Passed },
+        deflated_sharpe: .Robust,
+    }
+    let evidence = neuratrade.hill_climb_evidence.claim_evidence_from_phases(full)
+    assert neuratrade.hill_climb_core.may_claim(evidence)
+    let incomplete = neuratrade.hill_climb_evidence.PhaseOutcomes {
+        keep_guards: true,
+        claim_bars: true,
+        walk_forward: .Qualified,
+        holdout: .Inconclusive,
+        deflated_sharpe: .Robust,
+    }
+    let incomplete_evidence = neuratrade.hill_climb_evidence.claim_evidence_from_phases(incomplete)
+    assert !neuratrade.hill_climb_core.may_claim(incomplete_evidence)
+    let no_wf = neuratrade.hill_climb_evidence.PhaseOutcomes {
+        keep_guards: true,
+        claim_bars: true,
+        walk_forward: .InsufficientFolds,
+        holdout: .Committed { verdict: .Passed },
+        deflated_sharpe: .Robust,
+    }
+    assert !neuratrade.hill_climb_core.may_claim(neuratrade.hill_climb_evidence.claim_evidence_from_phases(no_wf))
+}
+
+test "evidence: incompatible pins cannot reuse an incumbent score or resume a run" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Random.Fixed, neuratrade.hill_climb_runner.RunnerPorts.Live } {
+        let limits = neuratrade.hill_climb_runner.OperatorLimits.default()
+        let started = neuratrade.hill_climb_runner.start_run(
+            "/pins", runner_request(10u32, 1_000u64), runner_provenance(), limits, authority(true, true), "run-1",
+        )?
+        assert started.run.state == .Queued
+
+        // Champion pinned to a different dataset cannot be reused by a new start.
+        let champion = neuratrade.hill_climb_runner.ChampionRecord {
+            connection_id: "bitget-futures-default",
+            profile_id: "aa",
+            incumbent_ref: "artifact://inc",
+            score: 0.5,
+            guards_pass: true,
+            pins_hash: "fnv1a128:other",
+            revision: 0u64,
+        }
+        let _ = neuratrade.hill_climb_runner.save_champion("/pin-champ", champion)?
+        let blocked = neuratrade.hill_climb_runner.start_run(
+            "/pin-champ", runner_request(10u32, 1_000u64), runner_provenance(), limits, authority(true, true), "run-2",
+        )
+        match blocked {
+            .Err(e) => assert e.code == neuratrade.hill_climb_runner.ErrorCode.ProvenanceMismatch,
+            .Ok(_) => assert false,
+        }
+
+        // Resume with an incompatible pin is rejected; the matching pin resumes.
+        let run = neuratrade.hill_climb_runner.new_run(runner_request(10u32, 10_000u64), "resume-pin", 1u64, runner_provenance())
+        assert neuratrade.hill_climb_runner.admit_trial(mut run, 1_000u64)? == .Admitted
+        let _ = neuratrade.hill_climb_runner.pause_run_state(mut run, 1_100u64)?
+        neuratrade.hill_climb_runner.save_run("/pins", run)?
+        let other_pin = runner_provenance()
+        other_pin.content_hash = "fnv1a128:other"
+        let mismatch = neuratrade.hill_climb_runner.resume_run("/pins", "resume-pin", other_pin, authority(true, true), 2_000u64)
+        match mismatch {
+            .Err(e) => assert e.code == neuratrade.hill_climb_runner.ErrorCode.ProvenanceMismatch,
+            .Ok(_) => assert false,
+        }
+        let resumed = neuratrade.hill_climb_runner.resume_run("/pins", "resume-pin", runner_provenance(), authority(true, true), 2_000u64)?
+        assert resumed.state == .Running
+    }
+}
+
+test "evidence: completed runs record phase verdicts in ledger.jsonl and block incomplete claims" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Random.Fixed, neuratrade.hill_climb_runner.RunnerPorts.Live } {
+        let root = "/phases"
+        let run = neuratrade.hill_climb_runner.new_run(runner_request(5u32, 10_000u64), "phase-1", 1u64, runner_provenance())
+        assert neuratrade.hill_climb_runner.admit_trial(mut run, 0u64)? == .Admitted
+        let _ = neuratrade.hill_climb_runner.finish_trial(mut run, 1u64)?
+        let outcomes = neuratrade.hill_climb_evidence.PhaseOutcomes {
+            keep_guards: true,
+            claim_bars: true,
+            walk_forward: .Qualified,
+            holdout: .Committed { verdict: .Passed },
+            deflated_sharpe: .Robust,
+        }
+        match neuratrade.hill_climb_runner.publish_with_phases(root, run, 2u64, "cand-1", "artifact://inc", .Some("artifact://claim"), outcomes, 1u64)? {
+            .Published => (),
+            _ => assert false,
+        }
+        let .Some(saved) = neuratrade.hill_climb_runner.load_run(root, "phase-1")? else { assert false; return () }
+        assert saved.state == .Completed
+        assert saved.stop_reason == .Some(.Claimed)
+        assert saved.claim_ref == .Some("artifact://claim")
+        let ledger = std.sys.Fs.read_text(neuratrade.hill_climb_runner.ledger_path(root))?
+        assert ledger.contains("\"phase\":\"walk_forward\"")
+        assert ledger.contains("\"phase\":\"holdout\"")
+        assert ledger.contains("\"phase\":\"deflated_sharpe\"")
+        assert ledger.contains("\"verdict\":\"kept\"")
+
+        // Incomplete witnesses block the claim: the run is not completed or claimed.
+        let incomplete_run = neuratrade.hill_climb_runner.new_run(runner_request(5u32, 10_000u64), "phase-2", 1u64, runner_provenance())
+        assert neuratrade.hill_climb_runner.admit_trial(mut incomplete_run, 0u64)? == .Admitted
+        let _ = neuratrade.hill_climb_runner.finish_trial(mut incomplete_run, 1u64)?
+        let incomplete = neuratrade.hill_climb_evidence.PhaseOutcomes {
+            keep_guards: true,
+            claim_bars: true,
+            walk_forward: .Qualified,
+            holdout: .Inconclusive,
+            deflated_sharpe: .Robust,
+        }
+        match neuratrade.hill_climb_runner.publish_with_phases(root, incomplete_run, 2u64, "cand-2", "artifact://inc", .Some("artifact://claim"), incomplete, 1u64) {
+            .Err(e) => assert e.code == neuratrade.hill_climb_runner.ErrorCode.PromotionBlocked,
+            .Ok(_) => assert false,
+        }
+        let .Some(saved_incomplete) = neuratrade.hill_climb_runner.load_run(root, "phase-2")? else { assert false; return () }
+        assert saved_incomplete.state == .Running
+        assert saved_incomplete.claim_ref is .None
+
+        // Budget exhaustion is terminal and never an implicit claim.
+        let late = neuratrade.hill_climb_runner.new_run(runner_request(5u32, 10u64), "phase-3", 1u64, runner_provenance())
+        assert neuratrade.hill_climb_runner.admit_trial(mut late, 0u64)? == .Admitted
+        let _ = neuratrade.hill_climb_runner.finish_trial(mut late, 1u64)?
+        match neuratrade.hill_climb_runner.publish_with_phases(root, late, 500u64, "cand-3", "artifact://inc", .None, outcomes, 1u64)? {
+            .BudgetExhausted => (),
+            _ => assert false,
+        }
+        let .Some(saved_late) = neuratrade.hill_climb_runner.load_run(root, "phase-3")? else { assert false; return () }
+        assert saved_late.state == .Stopped
+        assert saved_late.stop_reason == .Some(.BudgetExhausted)
+        assert saved_late.claim_ref is .None
     }
 }
