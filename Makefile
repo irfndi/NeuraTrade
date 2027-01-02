@@ -262,6 +262,7 @@ blood-bridge-bench: blood-bridge-build blood-bridge-subprocess-build ## Measure 
 blood-bridge-package: blood-bridge-build build-ts blood-bridge-check-binary ## Build the CLI Docker image and run the bridge smoke image
 	@docker build -f packaging/neuratrade-cli.Dockerfile --target runtime -t neuratrade-cli:local .
 	@docker run --rm --entrypoint /bin/sh neuratrade-cli:local -c 'test ! -e /opt/neuratrade/libneuratrade-blood.so && test -z "$$NEURATRADE_BLOOD_LIBRARY" && test -z "$$NEURATRADE_BLOOD_BRIDGE_ENABLE"'
+	@echo "production runtime image: no Blood library or bridge environment"
 	@docker build -f packaging/neuratrade-cli.Dockerfile --target bridge-smoke -t neuratrade-cli:bridge-smoke .
 	@docker run --rm neuratrade-cli:bridge-smoke
 
