@@ -24,8 +24,19 @@ pub fn Money.decimal(value: Money) -> decimal.Decimal {
     decimal.Decimal.from_i64_scale(value.micros, 6u8) ?? decimal.Decimal.ZERO
 }
 
-pub fn money(value: str) -> decimal.Decimal fails { std.Malformed, std.Overflow, decimal.Inexact } {
+pub fn exact_decimal(value: str) -> decimal.Decimal fails { std.Malformed, std.Overflow, decimal.Inexact } {
     decimal.Decimal.parse_exact(value)?
+}
+
+pub fn money(value: str) -> decimal.Decimal fails { std.Malformed, std.Overflow, decimal.Inexact } {
+    exact_decimal(value)?
+}
+
+pub fn mul_exact(a: decimal.Decimal, b: decimal.Decimal) -> decimal.Decimal fails { std.DivByZero, std.Overflow, decimal.Inexact } {
+    if a.is_zero() || b.is_zero() { return decimal.Decimal.ZERO }
+    let product = a.checked_mul(b, .TowardZero)?
+    let witness = product.div_exact(a)?
+    if witness.cmp(b) == .Equal { product } else { fail decimal.Inexact {} }
 }
 
 pub fn money_or_zero(value: Option<str>) -> decimal.Decimal fails { std.Malformed, std.Overflow, decimal.Inexact } {

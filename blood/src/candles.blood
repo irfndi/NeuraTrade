@@ -3,11 +3,11 @@ namespace neuratrade.candles
 @derive(Copy)
 pub struct Candle {
     open_ts_ms: i64,
-    open: neuratrade.money.Money,
-    high: neuratrade.money.Money,
-    low: neuratrade.money.Money,
-    close: neuratrade.money.Money,
-    volume_base_micros: i64,
+    open: decimal.Decimal,
+    high: decimal.Decimal,
+    low: decimal.Decimal,
+    close: decimal.Decimal,
+    volume_base: decimal.Decimal,
 }
 
 pub struct Panel { priv candles: Vec<Candle> }
@@ -24,18 +24,18 @@ pub fn Panel.candles_view(panel: Panel) -> [neuratrade.candles.Candle] {
     panel.candles.view_of()
 }
 
-pub fn Panel.latest_close(panel: Panel) -> Option<neuratrade.money.Money> {
+pub fn Panel.latest_close(panel: Panel) -> Option<decimal.Decimal> {
     if panel.is_empty() { .None } else { .Some(panel.candles[panel.len() - 1u64].close) }
 }
 
-pub fn Panel.closes(panel: Panel) -> Vec<neuratrade.money.Money> {
-    let closes = Vec.new<neuratrade.money.Money>()
+pub fn Panel.closes(panel: Panel) -> Vec<decimal.Decimal> {
+    let closes = Vec.new<decimal.Decimal>()
     for candle in panel.candles { closes.push(candle.close) }
     closes
 }
 
-pub fn ts_roundtrip_micros(value: neuratrade.money.Money) -> Option<decimal.Decimal> {
-    let price = value.micros.to_f64() / 1_000_000.0
+pub fn ts_roundtrip_micros(value: decimal.Decimal) -> Option<decimal.Decimal> {
+    let price = value.to_f64()
     let rounded = (price * 1_000_000.0).round()
     let limit = 9_223_372_036_854_775_808.0
     if rounded < -limit || rounded >= limit { return .None }

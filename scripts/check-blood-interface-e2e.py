@@ -100,13 +100,21 @@ def main():
             '["1798851000000","46700.0","46850.0","46650.0","46800.0","100.5","4700000.0"],'
             '["1798851300000","46785.8","46839.5","46746","46803.1","123.6565","5787327.37809"]]}'
         )
+    pepe_candles_file = os.path.join(fixtures, "pepe-candles.json")
+    with open(pepe_candles_file, "w") as fh:
+        fh.write(
+            '{"code":"00000","msg":"success","data":['
+            '["1798851300000","0.0000034406","0.0000034512","0.0000034399","0.0000034451",'
+            '"123456789.123456789","425.318"]]}'
+        )
     state_file = os.path.join(fixtures, "state.json")
     with open(state_file, "w") as fh:
         fh.write(
             '{"connection_id":"paper-main","equity":{"current":"250.5","peak":"300",'
             '"day_start":"260","daily_realized_pnl":"-1.25"},"limits":{"min_capital":"50"},'
             '"positions":[{"symbol":"BTCUSDT","quantity":"0.001","avg_entry":"46000","mark":"47000"},'
-            '{"symbol":"ETHUSDT","quantity":"0.25","avg_entry":"3000"}]}'
+            '{"symbol":"ETHUSDT","quantity":"0.25","avg_entry":"3000"},'
+            '{"symbol":"PEPEUSDT","quantity":"123456.123456789","avg_entry":"0.0000034406","mark":"0.0000034451"}]}'
         )
     halted_file = os.path.join(fixtures, "halted.json")
     with open(halted_file, "w") as fh:
@@ -143,15 +151,44 @@ def main():
     rows = (((env or {}).get("result") or {}).get("candles")) or []
     record(
         "cli candles exact decimal strings",
-        len(rows) == 2 and rows[1].get("close") == "46803.100000" and rows[0].get("volume_base") == "100.500000",
+        len(rows) == 2 and rows[1].get("close") == "46803.1" and rows[0].get("volume_base") == "100.5",
         json.dumps(rows[:1]),
+    )
+
+    proc = cli(["market", "candles", "--symbol", "PEPEUSDT", "--input", pepe_candles_file, "--json"])
+    env = envelope_of(proc)
+    pepe_rows = ((env.get("result") or {}).get("candles")) or []
+    record(
+        "cli candles preserve PEPE venue precision",
+        proc.returncode == 0
+        and len(pepe_rows) == 1
+        and pepe_rows[0].get("open") == "0.0000034406"
+        and pepe_rows[0].get("close") == "0.0000034451"
+        and pepe_rows[0].get("volume_base") == "123456789.123456789",
+        json.dumps(pepe_rows),
+    )
+    proc = cli(["market", "snapshot", "--symbol", "PEPEUSDT", "--input", pepe_candles_file, "--json"])
+    env = envelope_of(proc)
+    snapshot = env.get("result") or {}
+    record(
+        "cli snapshot preserves PEPE venue precision",
+        proc.returncode == 0
+        and snapshot.get("first_open") == "0.0000034406"
+        and snapshot.get("latest_close") == "0.0000034451"
+        and snapshot.get("high") == "0.0000034512"
+        and snapshot.get("low") == "0.0000034399",
+        json.dumps(snapshot),
     )
     port = (cli_envelopes.get("trade.portfolio.summary", {}).get("result") or {})
     record(
         "cli portfolio fixed-point value",
         port.get("positions_value") == "47.000000"
-        and port.get("positions", [{}, {}])[1].get("value") is None,
-        json.dumps(port.get("positions_value")),
+        and port.get("positions", [{}, {}])[1].get("value") is None
+        and port.get("positions", [{}, {}, {}])[2].get("quantity") == "123456.123456789"
+        and port.get("positions", [{}, {}, {}])[2].get("avg_entry") == "0.0000034406"
+        and port.get("positions", [{}, {}, {}])[2].get("mark") == "0.0000034451"
+        and port.get("positions", [{}, {}, {}])[2].get("value") is None,
+        json.dumps(port.get("positions")),
     )
     risk = (cli_envelopes.get("risk.guards.status", {}).get("result") or {})
     record(
@@ -207,7 +244,7 @@ def main():
     rows = ((env.get("result") or {}).get("candles")) or []
     record(
         "cli fixture candles honor --limit (latest rows)",
-        proc.returncode == 0 and len(rows) == 1 and rows[0].get("close") == "46803.100000",
+        proc.returncode == 0 and len(rows) == 1 and rows[0].get("close") == "46803.1",
         json.dumps(rows),
     )
 
@@ -411,8 +448,8 @@ def main():
     null_frame = responses.get(None) or {}
     record(
         "mcp garbage frames get protocol errors",
-        bogus_frame.get("error") is not None and null_frame.get("error") is not None,
-        f"bogus={'error' in bogus_frame} null={'error' in null_frame}",
+        bogus_frame.get("error") is not None and null_frame.get("error") is not None and not raw_error_frames,
+        f"bogus={'error' in bogus_frame} null={'error' in null_frame} raw={raw_error_frames[:2]}",
     )
     record("mcp survived garbage frames", responses.get(10) is not None, "")
 

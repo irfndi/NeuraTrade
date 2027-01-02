@@ -19,7 +19,7 @@ Every operator and agent action flows through a single typed operation boundary 
 
 ### Shared Envelope & Conventions
 - **Identifiers:** Every stateful command accepts opaque `connection_id` (DEX/CEX/wallet) and `profile_id` (strategy config) owned by the profiles/templates workstream. Risk caps are loaded from a separate risk policy, never merged into strategy parameters.
-- **Money & Precision:** All monetary amounts, prices, and quantities are serialized as decimal strings (never JSON floats), preserving the `decimal.js` invariant from `services/neuratrade-cli-ts/src/utils/money.ts`.
+- **Money & Precision:** All monetary amounts, prices, and quantities are serialized as decimal strings (never JSON floats), preserving the `decimal.js` invariant from `services/neuratrade-cli-ts/src/utils/money.ts`. Monetary USDT amounts use fixed micro-USDT internally; prices, quantities, marks, and market-data volumes use scale-preserving exact decimals rather than micro rounding.
 - **Execution Modes:** `read` | `backtest` | `paper` | `testnet` | `live`. Default is `read` or `paper`; `live` is never implicit.
 - **Error Envelope:** Structured `{ code, category, message, retryable, details }` across all three interfaces (`category`: `usage` | `auth` | `risk_gate` | `venue` | `state` | `internal`).
 - **Advisory Isolation:** Research sidecars (e.g., TimesFM in `services/timesfm-forecast/`) are exposed only as optional advisory operations, never on the order-placement or risk-guard path.

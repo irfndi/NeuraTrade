@@ -146,7 +146,7 @@ pub fn execute(request: OpRequest) -> OpOutcome needs { std.sys.Env, std.sys.Fs,
                 } else {
                     let count = panel.len()
                     let latest = match panel.latest_close() {
-                        .Some(close) => neuratrade.contract.money_text(close),
+                        .Some(close) => close.to_str(),
                         .None => "none",
                     }
                     let result = neuratrade.ops.candles_result(request.venue.clone(), request.symbol.clone() ?? "", request.timeframe.clone(), panel)

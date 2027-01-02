@@ -48,11 +48,11 @@ priv fn observe_candles(input: str) -> str fails { std.Malformed, std.Overflow }
             if fields.len() != 6u64 { fail std.Malformed { at: 0u64 } }
             candles.push(neuratrade.candles.Candle {
                 open_ts_ms: i64_field(fields[0u64])?,
-                open: micros(fields[1u64])?,
-                high: micros(fields[2u64])?,
-                low: micros(fields[3u64])?,
-                close: micros(fields[4u64])?,
-                volume_base_micros: i64_field(fields[5u64])?,
+                open: micros(fields[1u64])?.decimal(),
+                high: micros(fields[2u64])?.decimal(),
+                low: micros(fields[3u64])?.decimal(),
+                close: micros(fields[4u64])?.decimal(),
+                volume_base: micros(fields[5u64])?.decimal(),
             })
         }
     }
