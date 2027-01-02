@@ -598,8 +598,8 @@ describe("kit: property tests", () => {
     return { cmd, argv, expected };
   }
 
-  it("generated option tables round-trip parse", () => {
-    fc.assert(
+  it("generated option tables round-trip parse", async () => {
+    await fc.assert(
       fc.property(
         fc
           .array(nameArb, { minLength: 1, maxLength: 6 })

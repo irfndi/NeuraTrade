@@ -4,7 +4,7 @@
 
 `services/neuratrade-cli-ts/` is the active TypeScript/Effect-TS gateway CLI. It is a process manager and control interface for the NeuraTrade platform, and the home of the futures scalping engine (signal composer, backtester, optimizer, paper trading) targeting Bitget USDT-M perpetuals. (The former Go CLI it replaced was deleted with the Go backend on 2026-08-10.)
 
-**The entire package runs on Effect v4** (`effect@4.1.0`, pinned exactly) + `@effect/platform-bun@4.1.0` — see `package.json`. There is no `@effect/cli` and no `@effect/platform` (v3) — the CLI is a hand-rolled kit and platform services come from core `effect`.
+**The entire package runs on Effect v4** (`effect@4.2.2`, pinned exactly) + `@effect/platform-bun@4.2.2` — see `package.json`. There is no `@effect/cli` and no `@effect/platform` (v3) — the CLI is a hand-rolled kit and platform services come from core `effect`.
 
 ## STRUCTURE
 
@@ -113,7 +113,7 @@ Thresholds live in `src/scalping/readiness.ts` (`defaultReadinessThresholds`). T
 - Schema defaults: `X.pipe(S.withDecodingDefault(Effect.succeed(v)))` — no `S.optional` wrapper.
 - **Wire-tolerant parsing (zod `.catch` replacement)**: zod is gone. For boundary
   parsing with `.catch(fallback)` semantics use `S.optional(schema.pipe(S.catchDecoding(()
-=> Effect.succeed(Option.some(fallback)))))` — see `tolerantMember` in
+  => Effect.succeed(Option.some(fallback)))))` — see `tolerantMember` in
   `src/exchange/adapters/bybit-futures.ts`. A bare filter (type-only check, no
   fallback) is `S.String.check(S.makeFilter<string>(pred, { message: "..." }))`. Do
   not hand-write `S.refine(...)` curried calls: their inference collapses to
@@ -170,7 +170,7 @@ The composer supports an optional contrarian funding-rate component for perpetua
 
 `alchemy.run.ts` + `src/cloudflare/` deploy part of the TS port to Cloudflare
 Workers via [alchemy](https://github.com/alchemy-run/alchemy) (Infrastructure-
-as-Effects, requires `effect >= 4.0.0` — this package is on `effect@4.1.0`).
+as-Effects, requires `effect >= 4.0.0` — this package is on `effect@4.2.2`).
 
 - `bun run deploy:cf` / `dev:cf` / `destroy:cf` / `logs:cf` / `tail:cf`.
 - First deploy: interactive Cloudflare OAuth (no tokens needed); saved to
@@ -192,4 +192,4 @@ as-Effects, requires `effect >= 4.0.0` — this package is on `effect@4.1.0`).
   implementation replaces it later without touching the scanner.
 - Does NOT migrate: local SQLite storage (Cloudflare D1 pending), the Bitget leverage
   probe (needs creds; skip or bind as secrets), telegram-service (on
-  `effect@4.0.5` per its `package.json` — not part of this alchemy stack).
+  `effect@4.2.2` per its `package.json` — not part of this alchemy stack).

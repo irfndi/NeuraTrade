@@ -99,9 +99,9 @@ lint: ## Run lints
 	fi; \
 	if command -v bun >/dev/null 2>&1; then \
 		echo "$(GREEN)Running Telegram lint...$(NC)"; \
-		(cd services/telegram-service && bunx oxlint .) || exit $$?; \
+		(cd services/telegram-service && bunx effect-tsgo oxlint .) || exit $$?; \
 		echo "$(GREEN)Running TypeScript CLI lint...$(NC)"; \
-		(cd services/neuratrade-cli-ts && bunx oxlint .) || exit $$?; \
+		(cd services/neuratrade-cli-ts && bunx effect-tsgo oxlint .) || exit $$?; \
 	elif [ -n "$$CI" ] && [ "$$ALLOW_SKIP" != "1" ]; then \
 		echo "$(RED)bun not found: lint cannot run, refusing a false green (ALLOW_SKIP=1 to skip)$(NC)" >&2; exit 1; \
 	else \

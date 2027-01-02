@@ -10,8 +10,8 @@ NeuraTrade is a multi-service crypto trading platform. The Go backend was remove
 
 **Active tree:**
 
-- `services/neuratrade-cli-ts/` — Bun + Effect-TS gateway CLI (`effect@4.1.0`, `@effect/platform-bun@4.1.0` in its `package.json`). Home of the scalping/paper-trading/grid engines, market-data gateways, rule registry, pre-trade risk guards, and the Cloudflare Worker scaffold via alchemy. pm2 configs (`ecosystem.*.config.cjs`) live here; `make champion-*` / `make autoresearch-parallel` start them.
-- `services/telegram-service/` — Bun service (`effect@4.0.5` in its `package.json`): grammY bot (polling/webhook) + Hono HTTP + gRPC delivery (`grpc-server.ts`, generated bindings in `proto/`).
+- `services/neuratrade-cli-ts/` — Bun + Effect-TS gateway CLI (`effect@4.2.2`, `@effect/platform-bun@4.2.2` in its `package.json`). Home of the scalping/paper-trading/grid engines, market-data gateways, rule registry, pre-trade risk guards, and the Cloudflare Worker scaffold via alchemy. pm2 configs (`ecosystem.*.config.cjs`) live here; `make champion-*` / `make autoresearch-parallel` start them.
+- `services/telegram-service/` — Bun service (`effect@4.2.2` in its `package.json`): grammY bot (polling/webhook) + Hono HTTP + gRPC delivery (`grpc-server.ts`, generated bindings in `proto/`).
 - `services/ccxt/` — **docs-only.** The directory contains only its `AGENTS.md`; there is no code, `package.json`, or build. Real exchange integration lives in `neuratrade-cli-ts` (`src/exchange/`, `src/market-data/`).
 - `services/timesfm-forecast/` — Python 3.12 / uv research sidecar (TimesFM forecast). Research-only and advisory: isolated from order placement and risk decisions (its `README.md`). Managed with `uv`, not Bun.
 - `crates/` — Rust workspace (`crates/Cargo.toml`): `nt-cli`, `nt-risk`, `nt-execution`, `nt-ledger`, `nt-market`, `nt-grid`, `nt-ladder`. Native gate is `make native-check`; the box binary is cross-built with zig (`make native-box`).
@@ -95,8 +95,8 @@ make all              # alias for typecheck
 
 | File | Triggers | What it does |
 | --- | --- | --- |
-| `validation.yml` | push/PR to main/develop/development (ignores `docs/**`, `**/*.md`), manual | Bun 1.4.2: `oxfmt@0.62.0 --check` + `oxlint` + telegram build + CLI `tsc --noEmit` + CLI compile to `bin/neuratrade-ts`; `bun test` in both services; `scripts/bun-audit-gate.sh` (high/critical) for both. |
-| `autofix.yml` | PR opened/synchronize/reopened (same-repo PRs only), manual | `oxfmt@0.62.0` + `oxlint@1.89.0 --fix` on telegram-service, `shfmt` on `*.sh`, auto-commits as `autofix-ci[bot]`. |
+| `validation.yml` | push/PR to main/develop/development (ignores `docs/**`, `**/*.md`), manual | Bun 1.5.0: `oxfmt@0.84.0 --check` + `effect-tsgo oxlint` + telegram build + CLI `tsc --noEmit` + CLI compile to `bin/neuratrade-ts`; `bun test` in both services; `scripts/bun-audit-gate.sh` (high/critical) for both. |
+| `autofix.yml` | PR opened/synchronize/reopened (same-repo PRs only), manual | `oxfmt@0.84.0` + `effect-tsgo oxlint --fix` on both Bun services, `shfmt` on `*.sh`, auto-commits as `autofix-ci[bot]`. |
 | `native.yml` | push/PR touching `crates/**`, `bend/**`, `LAWS.bend`, `PROOF.bend`, `scripts/zig/**`, `.zig-version`, or itself; manual | Rust fmt + clippy (`-D warnings`) + crate example checks + `cargo test --workspace` + grid parity vs frozen TS fixture; Bend gate (`bend PROOF.bend`) + kernel checksums; zig cross-build of `nt-cli`/`nt-search` artifacts. |
 | `bend-verdict.yml` | Mondays 05:00 UTC, manual, push touching itself | Lean-kernel recheck: `bend PROOF.bend --verdict` must print `ALL PROOFS CHECK`. |
 | `test-ccxt-native.yml` | push | Installs both Bun services (frozen lockfile), then `make test`. No exchange credentials needed. |

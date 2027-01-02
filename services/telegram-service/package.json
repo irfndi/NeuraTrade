@@ -14,29 +14,28 @@
     "build:bun": "bun build index.ts --outdir ./dist --target bun",
     "test": "bun test",
     "typecheck": "tsc --noEmit",
-    "lint": "bunx oxlint .",
+    "lint": "bunx effect-tsgo oxlint .",
     "fmt:check": "bunx oxfmt --check .",
     "fmt": "bunx oxfmt"
   },
   "dependencies": {
-    "@bufbuild/protobuf": "^2.17.0",
-    "@grpc/grpc-js": "^1.14.7",
-    "@sentry/bun": "11.27.0",
-    "effect": "4.2.1",
-    "grammy": "^1.48.0",
-    "hono": "4.13.24"
+    "@bufbuild/protobuf": "2.17.0",
+    "@grpc/grpc-js": "1.14.7",
+    "effect": "4.2.2",
+    "grammy": "1.48.1",
+    "hono": "5.0.5"
   },
   "devDependencies": {
-    "@effect/tsgo": "0.77.1",
-    "@oxlint/plugins": "1.97.0",
-    "@types/bun": "1.4.5",
-    "oxfmt": "0.62.0",
-    "oxlint": "1.97.0",
-    "oxlint-tsgolint": "7.0.2009",
-    "typescript": "7.0.2"
+    "@effect/tsgo": "0.80.0",
+    "@oxlint/plugins": "1.99.0",
+    "@types/bun": "1.5.0",
+    "oxfmt": "0.84.0",
+    "oxlint": "1.99.0",
+    "oxlint-tsgolint": "7.1.2000",
+    "typescript": "7.1.2"
   },
   "overrides": {
-    "tinypool": "^2.2.0"
+    "tinypool": "2.2.0"
   },
   "keywords": [
     "telegram",

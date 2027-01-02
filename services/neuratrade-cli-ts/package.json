@@ -13,7 +13,7 @@
     "test:coverage": "bun test --coverage",
     "typecheck": "tsrs --noEmit",
     "typecheck:fast": "bunx tsrs --noEmit",
-    "lint": "bunx oxlint .",
+    "lint": "bunx effect-tsgo oxlint .",
     "fmt:check": "bunx oxfmt --check .",
     "fmt": "bunx oxfmt",
     "deploy:cf": "alchemy deploy",
@@ -28,23 +28,23 @@
   },
   "dependencies": {
     "@alchemy.run/cloudflare": "2.0.0-beta.88",
-    "@effect/platform-bun": "4.2.1",
+    "@effect/platform-bun": "4.2.2",
     "alchemy": "2.0.0-beta.88",
-    "decimal.js": "^10.6.0",
-    "effect": "4.2.1"
+    "decimal.js": "10.6.0",
+    "effect": "4.2.2"
   },
   "devDependencies": {
-    "@effect/tsgo": "0.77.1",
-    "@oxlint/plugins": "1.97.0",
-    "@types/bun": "1.4.5",
-    "fast-check": "^4.10.2",
-    "hyparquet": "1.35.1",
-    "hyparquet-writer": "0.18.9",
-    "oxfmt": "0.62.0",
-    "oxlint": "1.97.0",
-    "oxlint-tsgolint": "7.0.2009",
-    "tsrs": "^0.20.1-ts7.1.0-beta",
-    "typescript": "7.0.2"
+    "@effect/tsgo": "0.80.0",
+    "@oxlint/plugins": "1.99.0",
+    "@types/bun": "1.5.0",
+    "fast-check": "5.0.1",
+    "hyparquet": "1.35.3",
+    "hyparquet-writer": "0.18.12",
+    "oxfmt": "0.84.0",
+    "oxlint": "1.99.0",
+    "oxlint-tsgolint": "7.1.2000",
+    "tsrs": "7.1.0",
+    "typescript": "7.1.2"
   },
   "keywords": [
     "neuratrade",
@@ -56,8 +56,8 @@
   "author": "NeuraTrade",
   "license": "MIT",
   "overrides": {
-    "sharp": ">=0.35.5",
-    "tinypool": "^2.2.0",
+    "sharp": "0.35.6",
+    "tinypool": "2.2.0",
     "ws": "8.23.4"
   }
 }

@@ -2,6 +2,7 @@ import { Bot, GrammyError, HttpError } from "grammy";
 import { Hono } from "hono";
 import { cors } from "hono/cors";
 import { secureHeaders } from "hono/secure-headers";
+import { Option, Predicate, Schema } from "effect";
 import { withRetryThrow } from "./retry";
 import { classifyError } from "./telegram-errors";
 import { config } from "./src/config";
@@ -18,6 +19,20 @@ import { safeCredentialEqual, startGrpcServer } from "./grpc-server";
 const bot = new Bot(config.botToken, {
   client: { timeoutSeconds: 120 },
 });
+
+const sendMessageBodySchema = Schema.Struct({
+  chatId: Schema.Union([Schema.String, Schema.Number]),
+  text: Schema.String,
+  parseMode: Schema.optional(
+    Schema.Union([
+      Schema.Literal("HTML"),
+      Schema.Literal("Markdown"),
+      Schema.Literal("MarkdownV2"),
+    ]),
+  ),
+});
+const decodeSendMessageBody = Schema.decodeUnknownOption(sendMessageBodySchema);
+const decodeUpdateId = Schema.decodeUnknownOption(Schema.Number);
 
 const api = new BackendApiClient({
   baseUrl: config.apiBaseUrl,
@@ -121,13 +136,16 @@ app.post("/send-message", async (c) => {
     return c.json({ error: "Unauthorized" }, 401);
   }
 
-  const body = await c.req.json();
-  const { chatId, text, parseMode } = body;
-
-  if (!chatId || !text) {
+  const bodyOption = decodeSendMessageBody(await c.req.json());
+  if (Option.isNone(bodyOption)) {
     return c.json({ error: "Missing chatId or text" }, 400);
   }
-  if (!(text.length <= 4096)) {
+  const body = bodyOption.value;
+
+  if (!body.chatId || !body.text) {
+    return c.json({ error: "Missing chatId or text" }, 400);
+  }
+  if (!(body.text.length <= 4096)) {
     return c.json(
       { error: "Message text must be a string of at most 4096 characters" },
       400,
@@ -136,13 +154,18 @@ app.post("/send-message", async (c) => {
 
   try {
     await withRetryThrow(
-      () => bot.api.sendMessage(chatId, text, { parse_mode: parseMode }),
+      () =>
+        bot.api.sendMessage(body.chatId, body.text, {
+          parse_mode: body.parseMode,
+        }),
       classifyError,
       { maxRetries: 2, initialDelayMs: 250, maxDelayMs: 5000 },
     );
     return c.json({ ok: true });
   } catch (error) {
-    logger.error("Failed to send message", error as Error, { chatId });
+    logger.error("Failed to send message", error as Error, {
+      chatId: body.chatId,
+    });
     return c.json(
       { error: "Failed to send message", details: String(error) },
       500,
@@ -168,12 +191,22 @@ if (!config.usePolling && bot) {
     }
 
     const update = await c.req.json();
+    if (!Predicate.isObject(update) || !("update_id" in update)) {
+      logger.warn("Ignoring malformed Telegram webhook update");
+      return c.json({ ok: true });
+    }
+    const updateId = decodeUpdateId(update.update_id);
+    if (Option.isNone(updateId)) {
+      logger.warn("Ignoring malformed Telegram webhook update");
+      return c.json({ ok: true });
+    }
+    const telegramUpdate = { ...update, update_id: updateId.value };
     // Bound the ack: a slow handler must not hold Telegram's webhook
     // response open (Telegram retries/redelivers on timeout → duplicate
     // command execution). Processing continues in the background;
     // handler errors surface via bot.catch. Race only — no cancellation.
     await Promise.race([
-      bot.handleUpdate(update).catch((error) => {
+      bot.handleUpdate(telegramUpdate).catch((error) => {
         logger.error("Webhook update handling failed", error as Error);
       }),
       new Promise((resolve) => setTimeout(resolve, 5000)),
