@@ -1,0 +1,4 @@
+.git
+**/.blood
+**/node_modules
+crates/target

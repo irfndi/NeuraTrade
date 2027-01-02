@@ -1,0 +1,33 @@
+namespace neuratrade.bridge_subprocess
+
+// Benchmark-only subprocess candidate: each stdin frame is u32 little-endian
+// length followed by a bridge request frame; stdout uses the same framing for
+// the bridge response. Malformed input exits nonzero instead of guessing.
+priv const MAX_FRAME_LEN: u64 = 16_777_216
+
+pub fn main() -> u8 needs { std.sys.Stdio } {
+    let input = std.bytes.Bytes.with_capacity(65_536)
+    loop {
+        if input.len() >= 4u64 {
+            let frame_len = std.bytes.load_u32_le(input, 0u64).to_u64()
+            if frame_len > MAX_FRAME_LEN { return 2u8 }
+            if input.len() >= frame_len + 4u64 {
+                let output = std.bytes.Bytes.zeroed(frame_len + 16u64)
+                let written = neuratrade.bridge.invoke_frame(
+                    input.view_range(4u64, frame_len + 4u64),
+                    mut output.slice_mut(0u64, output.len()),
+                )
+                if written < 0i64 { return 3u8 }
+                let response_len = written.to_u64()
+                let response = std.bytes.Bytes.with_capacity(response_len + 4u64)
+                response.push_u32_le(response_len.to_u32())
+                response.push_bytes(output.view_range(0u64, response_len))
+                std.sys.Stdio.write_out(response) ?? return 1u8
+                input.consume(frame_len + 4u64)
+                continue
+            }
+        }
+        let count = std.sys.Stdio.read_in(mut input) ?? return 1u8
+        if count == 0u64 { return 0u8 }
+    }
+}

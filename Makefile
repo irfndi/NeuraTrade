@@ -196,7 +196,7 @@ native-ship: ## Print the box deploy recipe (set BOX_HOST; prints only)
 	@echo "scp crates/target/x86_64-unknown-linux-gnu/release/nt-cli $${BOX_HOST:?set BOX_HOST}:/opt/neuratrade/bin/nt-cli"
 	@echo "ssh $${BOX_HOST:?set BOX_HOST} 'pm2 restart nt-cli'"
 
-.PHONY: blood-check blood-test blood-build blood-parity blood-grid-parity migration-status scalping-signal-fixtures
+.PHONY: blood-check blood-test blood-build blood-bridge-build blood-bridge-subprocess-build blood-bridge-check-binary blood-bridge-parity blood-bridge-bench blood-bridge-package blood-grid-parity blood-parity migration-status scalping-signal-fixtures
 
 PARITY_FIXTURES_DIR ?= fixtures/money-risk-parity
 
@@ -237,6 +237,27 @@ blood-parity: ## Compare the isolated Blood port to the frozen TS parity fixture
 		python3 scripts/check-blood-money-risk-parity.py -- "$$PARITY_FIXTURES_DIR" > "$$tmp/inputs"; \
 		"$$tmp/blood-parity" < "$$tmp/inputs" > "$$tmp/observed"; \
 		python3 scripts/check-blood-money-risk-parity.py --observed "$$tmp/observed" -- "$$PARITY_FIXTURES_DIR"
+
+blood-bridge-build: ## Build the Blood shared library used by bun:ffi
+	@$(pinned-blood) "$$tool" build neuratrade.main --emit cdylib --emit-header ./neuratrade-blood.h -o ./libneuratrade-blood.so
+
+blood-bridge-subprocess-build: ## Build the benchmark-only Blood subprocess candidate
+	@$(pinned-blood) "$$tool" build neuratrade.bridge_subprocess.main -o ./neuratrade-blood-subprocess
+
+blood-bridge-check-binary: ## Compile the standalone Blood bridge parity checker
+	@mkdir -p bin
+	@bun build scripts/check-blood-bridge-parity.ts --compile --outfile bin/neuratrade-blood-bridge-check
+
+blood-bridge-parity: blood-bridge-build ## Run the TypeScript-to-Blood bridge parity and fail-closed check
+	@bun scripts/check-blood-bridge-parity.ts
+
+blood-bridge-bench: blood-bridge-build blood-bridge-subprocess-build ## Measure bun:ffi versus long-lived subprocess bridge latency
+	@bun scripts/bench-blood-bridge.ts
+
+blood-bridge-package: blood-bridge-build build-ts blood-bridge-check-binary ## Build the CLI Docker image and run the bridge smoke image
+	@docker build -f packaging/neuratrade-cli.Dockerfile --target runtime -t neuratrade-cli-blood:local .
+	@docker build -f packaging/neuratrade-cli.Dockerfile --target bridge-smoke -t neuratrade-cli-blood:bridge-smoke .
+	@docker run --rm neuratrade-cli-blood:bridge-smoke
 
 migration-status: ## Measure progress against the frozen Blood migration baseline
 	@python3 scripts/blood-migration-counter.py

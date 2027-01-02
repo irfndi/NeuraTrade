@@ -1,0 +1,71 @@
+name: Blood bridge
+
+on:
+  pull_request:
+    paths: &blood-bridge-paths
+      - ".blood-version"
+      - ".dockerignore"
+      - ".github/workflows/blood-bridge.yml"
+      - "Makefile"
+      - "blood/**"
+      - "packaging/neuratrade-cli.Dockerfile"
+      - "scripts/bench-blood-bridge.ts"
+      - "scripts/check-blood-bridge-parity.ts"
+      - "services/neuratrade-cli-ts/src/blood/**"
+      - "services/neuratrade-cli-ts/src/scalping/indicators.ts"
+  push:
+    branches: [main]
+    paths: *blood-bridge-paths
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  BUN_VERSION: "1.4.5"
+
+jobs:
+  parity-and-package:
+    name: Blood bridge parity and Docker smoke
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.2.2
+        with:
+          persist-credentials: false
+
+      - name: Read Blood toolchain pin
+        id: pins
+        run: |
+          blood_version="$(<.blood-version)"
+          [[ "$blood_version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]
+          echo "blood_version=$blood_version" >> "$GITHUB_OUTPUT"
+
+      - name: Install pinned Blood
+        env:
+          BLOOD_VERSION: ${{ steps.pins.outputs.blood_version }}
+        run: |
+          installer="$RUNNER_TEMP/blood-install.sh"
+          curl -fsSL "https://raw.githubusercontent.com/anomalyco/blood/v${BLOOD_VERSION}/tools/install/install.sh" -o "$installer"
+          sh "$installer" --version "$BLOOD_VERSION"
+          "$HOME/.blood/bin/blood" --version
+
+      - name: Set up Bun
+        uses: oven-sh/setup-bun@ecf28ddc73e819eb6fa29df6b34ef8921c743461 # v2
+        with:
+          bun-version: ${{ env.BUN_VERSION }}
+
+      - name: Install TypeScript CLI dependencies
+        run: cd services/neuratrade-cli-ts && bun install --frozen-lockfile
+
+      - name: Check Blood package
+        run: make blood-check blood-test
+
+      - name: Run TypeScript-to-Blood parity check
+        run: make blood-bridge-parity
+
+      - name: Measure bridge boundary latency
+        run: make blood-bridge-bench
+
+      - name: Build Docker package and run bridge smoke
+        run: make blood-bridge-package
