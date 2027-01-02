@@ -17,13 +17,13 @@ fi
 kernel="$(uname -s)"
 machine="$(uname -m)"
 case "$kernel/$machine" in
-Linux/x86_64) host="linux-x86_64" ;;
-Linux/aarch64 | Linux/arm64) host="linux-arm64" ;;
-Darwin/arm64) host="macos-arm64" ;;
-*)
-  echo "unsupported Blood host: $kernel/$machine" >&2
-  exit 1
-  ;;
+  Linux/x86_64) host="linux-x86_64" ;;
+  Linux/aarch64 | Linux/arm64) host="linux-arm64" ;;
+  Darwin/arm64) host="macos-arm64" ;;
+  *)
+    echo "unsupported Blood host: $kernel/$machine" >&2
+    exit 1
+    ;;
 esac
 
 archive_name="blood-$version-$host.tar.gz"
@@ -75,11 +75,11 @@ validate_archive() {
   local path
   while IFS= read -r line; do
     case "${line:0:1}" in
-    - | d) ;;
-    *)
-      echo "Blood archive contains a non-regular entry" >&2
-      return 1
-      ;;
+      - | d) ;;
+      *)
+        echo "Blood archive contains a non-regular entry" >&2
+        return 1
+        ;;
     esac
     count=$((count + 1))
   done < <(tar -tzvf "$archive")
@@ -93,10 +93,10 @@ validate_archive() {
       return 1
     fi
     case "/$path/" in
-    */../*)
-      echo "Blood archive contains a parent-directory path: $path" >&2
-      return 1
-      ;;
+      */../*)
+        echo "Blood archive contains a parent-directory path: $path" >&2
+        return 1
+        ;;
     esac
   done < <(tar -tzf "$archive")
 }
@@ -131,10 +131,10 @@ write_links() {
 }
 
 if [[ -e "$target" || -L "$target" ]]; then
-  if [[ ! -L "$target" && -x "$target/blood" && -f "$target/.archive-sha256" && -f "$target/.source-repo" ]] &&
-    [[ "$(cat "$target/.archive-sha256")" == "$archive_sha" ]] &&
-    [[ "$(cat "$target/.source-repo")" == "anomalyco/blood" ]] &&
-    [[ "$("$target/blood" --version 2>/dev/null)" == blood\ "$version"* ]]; then
+  if [[ ! -L "$target" && -x "$target/blood" && -f "$target/.archive-sha256" && -f "$target/.source-repo" ]] \
+    && [[ "$(cat "$target/.archive-sha256")" == "$archive_sha" ]] \
+    && [[ "$(cat "$target/.source-repo")" == "anomalyco/blood" ]] \
+    && [[ "$("$target/blood" --version 2>/dev/null)" == blood\ "$version"* ]]; then
     write_links
     echo "Blood $version is already installed at $target"
     exit 0
